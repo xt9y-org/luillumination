@@ -549,7 +549,8 @@ namespace init
             const bool native_rt =
                 env_uint("LUILLUMINATION_NATIVE_RT", native_default, 0u, 1u) != 0u;
 
-            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry, native_rt, unified);
+            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry, native_rt, unified,
+                unified && env_uint("LUILLUMINATION_GEOMETRIC_SHIFT", 0u, 0u, 1u) != 0u);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);

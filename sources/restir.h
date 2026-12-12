@@ -658,8 +658,10 @@ namespace research::restir
     struct PathReservoir {
         Reservoir ris;
         PathEvent selected;
+        PathShift shift;
 
-        void add(UInt seed, Float3 rgb, const PathEvent &event, Float w, UInt m, Float u)
+        void add(UInt seed, Float3 rgb, const PathEvent &event, Float w, UInt m, Float u,
+            const PathShift *record = nullptr)
         {
             Float weight = reservoir::merge_weight(target(rgb), w, cast<float>(m));
             Float total = ris.sum + weight;
@@ -670,6 +672,7 @@ namespace research::restir
                 selected.kind = event.kind;
                 selected.position = event.position;
                 selected.primitive = event.primitive;
+                if (record) shift = *record;
             });
             ris.sum = total;
             ris.count += m;
@@ -680,9 +683,10 @@ namespace research::restir
         Buffer<luisa::float4> surface, current_value, final_value;
         Buffer<luisa::uint2> current_meta, final_meta, current_event, final_event;
         Buffer<luisa::float4> current_endpoint, final_endpoint;
+        Buffer<luisa::float4> current_shift, final_shift, current_vertex, final_vertex;
         Buffer<uint32_t> neighbors, duplication;
 
-        PathHistory(Device &gpu, luisa::uint2 size)
+        PathHistory(Device &gpu, luisa::uint2 size, bool geometric)
         {
             size_t n = size_t(size.x) * size.y;
             surface = gpu.create_buffer<luisa::float4>(2 * n);
@@ -694,6 +698,13 @@ namespace research::restir
             final_event = gpu.create_buffer<luisa::uint2>(n);
             current_endpoint = gpu.create_buffer<luisa::float4>(n);
             final_endpoint = gpu.create_buffer<luisa::float4>(n);
+            if (geometric)
+            {
+                current_shift = gpu.create_buffer<luisa::float4>(n);
+                final_shift = gpu.create_buffer<luisa::float4>(n);
+                current_vertex = gpu.create_buffer<luisa::float4>(n);
+                final_vertex = gpu.create_buffer<luisa::float4>(n);
+            }
             neighbors = gpu.create_buffer<uint32_t>(n);
             duplication = gpu.create_buffer<uint32_t>(n);
         }
@@ -724,6 +735,80 @@ namespace research::restir
             event.primitive != 0xffffffffu));
     }
 
+    static Float4 pack_shift(const PathShift &shift)
+    {
+        return make_float4(shift.uv.x, shift.uv.y,
+            select(-1.f, cast<float>(shift.depth), shift.depth != 0xffffffffu), shift.density);
+    }
+
+    static Float4 pack_vertex(const PathShift &shift)
+    {
+        return make_float4(shift.position,
+            select(-1.f, cast<float>(shift.primitive), shift.primitive != 0xffffffffu));
+    }
+
+    static PathShift unpack_shift(Float4 parameters, Float4 vertex)
+    {
+        PathShift result;
+        result.uv = parameters.xy();
+        result.density = parameters.w;
+        result.position = vertex.xyz();
+        if_(parameters.z >= 0.f, [&] { result.depth = cast<uint32_t>(parameters.z); });
+        if_(vertex.w >= 0.f, [&] { result.primitive = cast<uint32_t>(vertex.w); });
+        return result;
+    }
+
+    // GRIS merge with a partial change of variables. Reverse support is
+    // evaluated for the canonical sample as well as forward support for the
+    // incoming sample. Invalid shifts leave canonical support intact.
+    static void merge_geometric(const GpuScene &scene, PathReservoir &reservoir,
+        UInt2 xy, UInt2 size, Float3 camera, Float3 forward, Float3 right,
+        Float3 up, Float fov, const PrimarySurface &primary,
+        UInt2 other_xy, Float3 other_camera, Float3 other_forward, Float3 other_right,
+        Float3 other_up, Float other_fov, const PrimarySurface &other,
+        UInt max_depth, Float environment, UInt incoming_seed, Float incoming_weight,
+        UInt incoming_count, const PathShift &incoming_shift, Float coin)
+    {
+        Float reverse_j = 0.f;
+        Float forward_j = 0.f;
+        PathShift reverse = reservoir.shift;
+        PathShift shifted = incoming_shift;
+        PathEvent reverse_event, event;
+        Float3 value = make_float3(0.f);
+
+        if_(reservoir.shift.density > 0.f, [&] {
+            sample_material_path(scene, other_xy, size, other_camera, other_forward,
+                other_right, other_up, other_fov, reservoir.ris.seed,
+                max_depth, environment, &reverse_event, &other,
+                &reverse, &reservoir.shift, true);
+            if_(reverse.density > 0.f, [&] {
+                reverse_j = reverse.density / reservoir.shift.density;
+            });
+        });
+
+        if_(incoming_shift.density > 0.f, [&] {
+            value = sample_material_path(scene, xy, size, camera, forward,
+                right, up, fov, incoming_seed, max_depth, environment, &event, &primary,
+                &shifted, &incoming_shift);
+            if_(shifted.density > 0.f, [&] {
+                forward_j = shifted.density / incoming_shift.density;
+            });
+        });
+
+        Float a = cast<float>(reservoir.ris.count);
+        Float b = cast<float>(incoming_count);
+        Float own_scale = research::reservoir::canonical_scale(a, b, reverse_j);
+        Float other_scale = research::reservoir::shifted_scale(a, b, forward_j);
+
+        PathReservoir combined;
+        combined.add(reservoir.ris.seed, reservoir.ris.rgb, reservoir.selected,
+            reservoir.ris.weight() * own_scale, reservoir.ris.count, 0.f, &reservoir.shift);
+        combined.add(incoming_seed, value, event, incoming_weight * other_scale,
+            incoming_count, coin, &shifted);
+
+        reservoir = combined;
+    }
+
     static auto path_temporal_shader(Device &gpu, const GpuScene &scene, PathHistory &history)
     {
         auto &surface = history.surface;
@@ -733,13 +818,17 @@ namespace research::restir
         auto &cp = history.current_endpoint;
         auto &fm = history.final_meta;
         auto &fv = history.final_value;
+        auto &cs = history.current_shift;
+        auto &vs = history.current_vertex;
+        auto &fs = history.final_shift;
+        auto &vf = history.final_vertex;
         auto &duplication = history.duplication;
 
         return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right, Float3 up,
             Float tan_fov, Float environment, UInt max_depth, Float3 old_camera,
             Float3 old_forward, Float3 old_right, Float3 old_up, Float old_fov,
             UInt frame, UInt seed, UInt reset, UInt moved, UInt limit,
-            UInt reprojection, UInt duplicate_cap, UInt initial_candidates) {
+            UInt reprojection, UInt duplicate_cap, UInt initial_candidates, UInt geometric) {
 
             auto xy = dispatch_id().xy();
             auto size = dispatch_size().xy();
@@ -762,9 +851,14 @@ namespace research::restir
             {
                 UInt path_seed = hash(key ^ hash(k + 0x9e3779b9u));
                 PathEvent event;
+                PathShift shift;
+                if (scene.geometric_shifts)
+                    shift = initial_shift(path_seed, hash(key ^ hash(k + 0xa511e9b3u)), max_depth);
                 Float3 rgb = sample_material_path(scene, xy, size, camera, forward, right, up,
-                    tan_fov, path_seed, max_depth, environment, &event, &primary);
-                reservoir.add(path_seed, rgb, event, 1.f, 1u, uniform(key ^ hash(k + 0x43f629adu)));
+                    tan_fov, path_seed, max_depth, environment, &event, &primary,
+                    scene.geometric_shifts ? &shift : nullptr);
+                reservoir.add(path_seed, rgb, event, 1.f, 1u, uniform(key ^ hash(k + 0x43f629adu)),
+                    scene.geometric_shifts ? &shift : nullptr);
             }
 
             if_((reset == 0u) & (limit > initial_candidates), [&] {
@@ -790,10 +884,35 @@ namespace research::restir
                         if_(duplicate_cap != 0u, [&] {
                             m = max(1u, m / max(duplication->read(j), 1u));
                         });
-                        PathEvent event;
-                        Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
-                            right, up, tan_fov, meta.x, max_depth, environment, &event, &primary);
-                        reservoir.add(meta.x, shifted, event, value.w, m, uniform(key ^ 0x682f3e6du));
+                        PathShift shift;
+                        if (scene.geometric_shifts)
+                            shift = unpack_shift(fs->read(j), vf->read(j));
+
+                        auto replay = [&] {
+                            PathEvent event;
+                            Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
+                                right, up, tan_fov, meta.x, max_depth, environment, &event, &primary,
+                                scene.geometric_shifts ? &shift : nullptr);
+                            reservoir.add(meta.x, shifted, event, value.w, m, uniform(key ^ 0x682f3e6du),
+                                scene.geometric_shifts ? &shift : nullptr);
+                        };
+
+                        if (scene.geometric_shifts)
+                        {
+                            // Mode choice is independent of selected paths;
+                            // both the identity and partial geometric estimator
+                            // separately cover the complete target integral.
+                            if_((geometric != 0u) & (uniform(key ^ 0xd192e819u) < .5f), [&] {
+                                PrimarySurface other = unpack_surface(surface->read(previous + j));
+                                merge_geometric(scene, reservoir, xy, size, camera, forward, right,
+                                    up, tan_fov, primary, make_uint2(cast<uint32_t>(p.x), cast<uint32_t>(p.y)),
+                                    old_camera, old_forward, old_right, old_up, old_fov, other,
+                                    max_depth, environment, meta.x, value.w, m, shift,
+                                    uniform(key ^ 0x682f3e6du));
+                            }).else_(replay);
+                        }
+                        else
+                            replay();
                     });
                 });
             });
@@ -802,6 +921,11 @@ namespace research::restir
             cv->write(index, make_float4(reservoir.ris.rgb, reservoir.ris.weight()));
             ce->write(index, make_uint2(reservoir.selected.depth, reservoir.selected.kind));
             cp->write(index, pack_event(reservoir.selected));
+            if (scene.geometric_shifts)
+            {
+                cs->write(index, pack_shift(reservoir.shift));
+                vs->write(index, pack_vertex(reservoir.shift));
+            }
         });
     }
 
@@ -816,11 +940,15 @@ namespace research::restir
         auto &fv = history.final_value;
         auto &fe = history.final_event;
         auto &fp = history.final_endpoint;
+        auto &cs = history.current_shift;
+        auto &vs = history.current_vertex;
+        auto &fs = history.final_shift;
+        auto &vf = history.final_vertex;
         auto &neighbors = history.neighbors;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
-            UInt frame, UInt seed, UInt enabled, UInt gate, UInt limit) {
+            UInt frame, UInt seed, UInt enabled, UInt gate, UInt limit, UInt geometric) {
 
             auto xy = dispatch_id().xy();
             auto size = dispatch_size().xy();
@@ -833,7 +961,11 @@ namespace research::restir
             auto value = cv->read(index);
             PathEvent own = unpack_event(ce->read(index), cp->read(index));
             PathReservoir reservoir;
-            reservoir.add(meta.x, value.xyz(), own, value.w, meta.y, 0.f);
+            PathShift own_shift;
+            if (scene.geometric_shifts)
+                own_shift = unpack_shift(cs->read(index), vs->read(index));
+            reservoir.add(meta.x, value.xyz(), own, value.w, meta.y, 0.f,
+                scene.geometric_shifts ? &own_shift : nullptr);
 
             if_(enabled != 0u, [&] {
                 UInt neighbor = neighbors->read(index);
@@ -849,14 +981,33 @@ namespace research::restir
                     if_(reuse, [&] {
                         auto incoming = cm->read(neighbor);
                         auto old = cv->read(neighbor);
-                        PathEvent event;
-                        // Shared random dimensions replay the prefix and
-                        // reconnect the same emitter-area sample at its depth.
-                        // Different terminal events remain exact seed replay.
-                        Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
-                            right, up, tan_fov, incoming.x, max_depth, environment, &event, &primary);
-                        reservoir.add(incoming.x, shifted, event, old.w, incoming.y,
-                            uniform(key ^ 0x91e10da5u));
+                        PathShift shift;
+                        if (scene.geometric_shifts)
+                            shift = unpack_shift(cs->read(neighbor), vs->read(neighbor));
+
+                        auto replay = [&] {
+                            PathEvent event;
+                            Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
+                                right, up, tan_fov, incoming.x, max_depth, environment, &event, &primary,
+                                scene.geometric_shifts ? &shift : nullptr);
+                            reservoir.add(incoming.x, shifted, event, old.w, incoming.y,
+                                uniform(key ^ 0x91e10da5u), scene.geometric_shifts ? &shift : nullptr);
+                        };
+
+                        if (scene.geometric_shifts)
+                        {
+                            UInt pair_key = hash(min(index, neighbor) ^ hash(frame + seed) ^ 0xd192e819u);
+                            if_((geometric != 0u) & (uniform(pair_key) < .5f), [&] {
+                                PrimarySurface other = unpack_surface(surface->read(current + neighbor));
+                                UInt2 other_xy = make_uint2(neighbor % size.x, neighbor / size.x);
+                                merge_geometric(scene, reservoir, xy, size, camera, forward, right,
+                                    up, tan_fov, primary, other_xy, camera, forward, right, up, tan_fov,
+                                    other, max_depth, environment, incoming.x, old.w, incoming.y,
+                                    shift, uniform(key ^ 0x91e10da5u));
+                            }).else_(replay);
+                        }
+                        else
+                            replay();
                     });
                 });
             });
@@ -866,6 +1017,11 @@ namespace research::restir
             fv->write(index, make_float4(reservoir.ris.rgb, w));
             fe->write(index, make_uint2(reservoir.selected.depth, reservoir.selected.kind));
             fp->write(index, pack_event(reservoir.selected));
+            if (scene.geometric_shifts)
+            {
+                fs->write(index, pack_shift(reservoir.shift));
+                vf->write(index, pack_vertex(reservoir.shift));
+            }
             output.write(xy, make_float4(reservoir.ris.rgb * w, 1.f));
         });
     }
@@ -919,24 +1075,27 @@ namespace research::restir
         bool compatibility = true;
         bool reprojection = true;
         bool duplication_cap = false;
+        bool geometric_available = false;
+        bool geometric_reuse = true;
         int initial_candidates = 1;
         int history_limit = 16;
 
     public:
 
         Unified(Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
-            : history(gpu, resolution),
+            : history(gpu, resolution, scene.geometric_shifts),
               temporal(path_temporal_shader(gpu, scene, history)),
               spatial(path_spatial_shader(gpu, scene, history)),
               neighbors(neighbor_shader(gpu, scene, history)),
               duplicate(path_duplication_shader(gpu, history)),
-              size(resolution)
+              size(resolution), geometric_available(scene.geometric_shifts)
         {
         }
 
         const char *name() const override
         {
-            return "ReSTIR PT | Unified single-event replay";
+            return geometric_available ? "ReSTIR PT | Unified hybrid shifts" :
+                "ReSTIR PT | Unified single-event replay";
         }
 
         bool controls() override
@@ -947,9 +1106,11 @@ namespace research::restir
             changed |= ImGui::Checkbox("Compatibility-guided matching", &compatibility);
             changed |= ImGui::Checkbox("Temporal reprojection", &reprojection);
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
+            if (geometric_available)
+                changed |= ImGui::Checkbox("Geometric interior shifts (experimental)", &geometric_reuse);
             changed |= ImGui::SliderInt("Initial path candidates", &initial_candidates, 1, 4);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * 136. / 1048576.);
+            ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * (geometric_available ? 200. : 136.) / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -965,7 +1126,8 @@ namespace research::restir
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
                 previous.position, previous.forward, previous.right, previous.up,
                 previous.tan_half_fov, frame.frame, frame.seed, reset, moved,
-                limit, uint32_t(reprojection), uint32_t(duplication_cap), count).dispatch(size);
+                limit, uint32_t(reprojection), uint32_t(duplication_cap), count,
+                uint32_t(geometric_available && geometric_reuse)).dispatch(size);
 
             if (spatial_reuse)
                 stream << neighbors(frame.position, frame.frame, frame.seed,
@@ -974,7 +1136,8 @@ namespace research::restir
             stream << spatial(output, frame.position, frame.forward, frame.right,
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
                 frame.frame, frame.seed, uint32_t(spatial_reuse),
-                uint32_t(compatibility), limit).dispatch(size);
+                uint32_t(compatibility), limit,
+                uint32_t(geometric_available && geometric_reuse)).dispatch(size);
 
             if (duplication_cap)
                 stream << duplicate().dispatch(size);

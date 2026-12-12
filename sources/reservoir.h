@@ -27,6 +27,20 @@ namespace research::reservoir
         return target_density / (target_density + other_density);
     }
 
+    // MIS normalization for a partial bijective primary-space shift.
+    // J is d(destination primary dimensions) / d(source dimensions).
+    template<typename A, typename B, typename C>
+    static constexpr auto canonical_scale(const A &canonical, const B &incoming, const C &reverse_j)
+    {
+        return (canonical + incoming) / (canonical + incoming * reverse_j);
+    }
+
+    template<typename A, typename B, typename C>
+    static constexpr auto shifted_scale(const A &canonical, const B &incoming, const C &forward_j)
+    {
+        return (canonical + incoming) * forward_j / (canonical * forward_j + incoming);
+    }
+
     // Exhaustively enumerate two proposals with partial overlap. The third
     // and fourth endpoints are exclusive to one receiver; the fifth has
     // incompatible orientation and must not be shared even though visible.

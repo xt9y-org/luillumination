@@ -22,12 +22,13 @@ namespace research
         lcompute::Accel accel;
         bool native_rt = false;
         bool unified_transport = true;
+        bool geometric_shifts = false;
         uint32_t node_count{}, light_count{};
         size_t bytes{};
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream,
-            const Geometry &geometry, bool native, bool unified)
-            : native_rt(native), unified_transport(unified)
+            const Geometry &geometry, bool native, bool unified, bool geometric)
+            : native_rt(native), unified_transport(unified), geometric_shifts(geometric)
         {
             std::vector<luisa::float4> t, b;
             std::vector<luisa::uint4> n;
