@@ -12,7 +12,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee;
+        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -25,6 +25,7 @@ namespace research
         virtual uint32_t samples() const { return 0; }
         virtual std::array<uint64_t, 4> ray_counts() const { return {}; }
         virtual size_t working_bytes() const { return 0; }
+        virtual std::array<double, 4> pass_times() const { return {}; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -56,6 +57,7 @@ namespace research
         size_t pixels;
         std::vector<luisa::uint4> readback;
         std::array<uint64_t, 4> counts{};
+        std::array<double, 4> times{};
 
     public:
         RealtimePathTracer(lcompute::Device &device, SoftwareScene &geometry, luisa::uint2 resolution)
@@ -66,6 +68,7 @@ namespace research
         const char *name() const override { return "Path tracing"; }
         uint32_t samples() const override { return spp; }
         std::array<uint64_t, 4> ray_counts() const override { return counts; }
+        std::array<double, 4> pass_times() const override { return times; }
         size_t working_bytes() const override
         {
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
@@ -89,6 +92,15 @@ namespace research
                 guides_ready = true;
             }
 
+            times = {};
+            auto pass_start = std::chrono::steady_clock::now();
+            auto finish_pass = [&](size_t pass) {
+                if (!frame.profile_time) return;
+                stream.synchronize();
+                auto end = std::chrono::steady_clock::now();
+                times[pass] = std::chrono::duration<double, std::milli>(end - pass_start).count();
+                pass_start = end;
+            };
             if (frame.wavefront)
             {
                 if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene, buffers);
@@ -107,6 +119,7 @@ namespace research
                     frame.solid_angle, frame.environment_nee).dispatch(output.size());
             }
 
+            finish_pass(0);
             if (denoise)
             {
                 float pixel_angle = 2.f * frame.tan_half_fov / float(output.size().y);
@@ -117,7 +130,9 @@ namespace research
                         buffers.direct[i & 1u], buffers.indirect[i & 1u],
                         1u << i, pixel_angle).dispatch(output.size());
 
+                finish_pass(1);
                 stream << compose(output, buffers.direct[0], buffers.indirect[0]).dispatch(output.size());
+                finish_pass(2);
             }
 
             counts = {};
@@ -131,6 +146,7 @@ namespace research
                     counts[2] += v.z; counts[3] += v.w;
                 }
             }
+            finish_pass(3);
             return true;
         }
     };
