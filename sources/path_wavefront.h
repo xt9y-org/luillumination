@@ -145,7 +145,7 @@ namespace research
                                     Float pdf = selection_pdf * dist2 / (normal_area.w * cl);
                                     Float bsdf = cs * .31830988618f, mis = 1.f;
                                     if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
-                                    auto so = point + n * eps;
+                                    auto so = offset_ray(point, n);
                                     auto sd = lp - so;
                                     Float distance = length(sd);
                                     shadow_origin->write(slot, make_float4(so, 0.f));
@@ -168,10 +168,11 @@ namespace research
                                     Float r = sqrt(rng(dim + 5u)), phi = 6.28318530718f * rng(dim + 6u);
                                     Float3 axis = make_float3(0.f, 1.f, 0.f);
                                     if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-                                    auto tangent = normalize(cross(axis, n)), bitangent = cross(n, tangent);
+                                    auto tangent = normalize(cross(axis, n));
+                                    auto bitangent = cross(n, tangent);
                                     Float3 nd = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
                                         n * sqrt(max(0.f, 1.f - r * r)));
-                                    origin->write(slot, make_float4(point + n * eps, 0.f));
+                                    origin->write(slot, make_float4(offset_ray(point, n), 0.f));
                                     direction->write(slot, make_float4(nd, 0.f));
                                     throughput->write(slot, make_float4(beta, 0.f));
                                     previous->write(slot, make_float4(point, max(dot(n, nd), 0.f) * .31830988618f));
