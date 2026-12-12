@@ -10,7 +10,7 @@ namespace research
         luisa::float3 position, forward, right, up;
         float tan_half_fov, environment;
         uint64_t revision;
-        uint32_t frame, seed, max_depth;
+        uint32_t frame, seed, max_depth, samples_per_frame;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
@@ -34,7 +34,6 @@ namespace research
         ));
 
         Shader shader;
-        uint64_t revision = 0;
         uint32_t spp = 0;
 
     public:
@@ -47,17 +46,17 @@ namespace research
         bool render(lcompute::Stream &stream, const Frame &frame,
             lcompute::Image<float> &output) override
         {
-            if (revision != frame.revision)
-            {
-                revision = frame.revision;
-                spp = 0;
-            }
+            // Sample zero overwrites the previous frame. Only samples in this
+            // batch contribute to the output, even when the camera is stationary.
+            spp = frame.samples_per_frame;
+            uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
 
-            stream << shader(output, frame.position, frame.forward, frame.right,
-                frame.up, frame.tan_half_fov, spp, frame.seed, frame.max_depth,
-                frame.environment).dispatch(output.size());
-
-            ++spp;
+            auto commands = stream.command_buffer();
+            for (uint32_t i = 0; i < spp; ++i)
+                commands << shader(output, frame.position, frame.forward, frame.right,
+                    frame.up, frame.tan_half_fov, i, seed, frame.max_depth,
+                    frame.environment).dispatch(output.size());
+            commands << lcompute::commit();
             return true;
         }
     };
