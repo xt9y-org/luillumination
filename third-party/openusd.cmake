@@ -32,6 +32,20 @@ set(options
     --build-args
     "USD,-DPXR_BUILD_EXEC=OFF")
 
+# Avoid exhausting Windows commit memory when MSBuild launches large USD
+# translation units concurrently. Allow explicit overrides on every host.
+if(DEFINED ENV{LUILLUMINATION_USD_JOBS} AND NOT "$ENV{LUILLUMINATION_USD_JOBS}" STREQUAL "")
+    set(usd_jobs "$ENV{LUILLUMINATION_USD_JOBS}")
+elseif(CMAKE_HOST_WIN32)
+    set(usd_jobs 2)
+endif()
+if(DEFINED usd_jobs)
+    if(NOT usd_jobs MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "LUILLUMINATION_USD_JOBS must be a positive integer")
+    endif()
+    list(APPEND options --jobs "${usd_jobs}")
+endif()
+
 if(CMAKE_HOST_APPLE)
     # OpenUSD's build script defaults to signing on Apple Silicon and queries
     # xcodebuild for a signing identity. An ad-hoc identity works with CLT.
@@ -39,7 +53,8 @@ if(CMAKE_HOST_APPLE)
 endif()
 
 execute_process(
-    COMMAND "${Python3_EXECUTABLE}" "${source}/build_scripts/build_usd.py"
+    COMMAND "${Python3_EXECUTABLE}" -u "${source}/build_scripts/build_usd.py"
+        -v -v
         ${options}
         --build "${build}"
         --src "${downloads}"
