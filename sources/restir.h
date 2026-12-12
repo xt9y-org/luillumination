@@ -954,75 +954,141 @@ namespace research::restir
             auto size = dispatch_size().xy();
             UInt index = xy.x + xy.y * size.x;
             UInt current = (frame & 1u) * size.x * size.y;
-            UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
-            Float4 receiver = surface->read(current + index);
-            PrimarySurface primary = unpack_surface(receiver);
-            auto meta = cm->read(index);
-            auto value = cv->read(index);
-            PathEvent own = unpack_event(ce->read(index), cp->read(index));
-            PathReservoir reservoir;
-            PathShift own_shift;
-            if (scene.geometric_shifts)
-                own_shift = unpack_shift(cs->read(index), vs->read(index));
-            reservoir.add(meta.x, value.xyz(), own, value.w, meta.y, 0.f,
-                scene.geometric_shifts ? &own_shift : nullptr);
 
-            if_(enabled != 0u, [&] {
-                UInt neighbor = neighbors->read(index);
+            auto read = [&](UInt j) {
+                auto meta = cm->read(j);
+                auto value = cv->read(j);
+                PathEvent event = unpack_event(ce->read(j), cp->read(j));
+                PathShift shift;
+                if (scene.geometric_shifts)
+                    shift = unpack_shift(cs->read(j), vs->read(j));
+                PathReservoir result;
+                result.add(meta.x, value.xyz(), event, value.w, meta.y, 0.f,
+                    scene.geometric_shifts ? &shift : nullptr);
+                return result;
+            };
+
+            auto write = [&](UInt j, PathReservoir &r) {
+                Float w = r.ris.weight();
+                fm->write(j, make_uint2(r.ris.seed, min(r.ris.count, limit)));
+                fv->write(j, make_float4(r.ris.rgb, w));
+                fe->write(j, make_uint2(r.selected.depth, r.selected.kind));
+                fp->write(j, pack_event(r.selected));
+                if (scene.geometric_shifts)
+                {
+                    fs->write(j, pack_shift(r.shift));
+                    vf->write(j, pack_vertex(r.shift));
+                }
+                output.write(make_uint2(j % size.x, j / size.x),
+                    make_float4(r.ris.rgb * w, 1.f));
+            };
+
+            UInt neighbor = index;
+            if_(enabled != 0u, [&] { neighbor = neighbors->read(index); });
+
+            auto reuse_allowed = [&](Float4 a, Float4 b) {
+                Bool reuse = true;
+                if_(gate != 0u, [&] {
+                    Float radius = min(footprint(a, camera, tan_fov, size.y),
+                        footprint(b, camera, tan_fov, size.y));
+                    reuse = compatible(scene, a, b, camera, camera, radius, 3.f);
+                });
+                return reuse;
+            };
+
+            // Identity shifts use one thread per receiver. No reverse trace
+            // is required for the uniform primary-space proposal.
+            auto replay = [&] {
+                PathReservoir own = read(index);
                 if_(neighbor != index, [&] {
-                    Bool reuse = true;
-                    if_(gate != 0u, [&] {
-                        Float4 other = surface->read(current + neighbor);
-                        Float radius = min(footprint(receiver, camera, tan_fov, size.y),
-                            footprint(other, camera, tan_fov, size.y));
-                        reuse = compatible(scene, receiver, other, camera, camera, radius, 3.f);
-                    });
+                    Float4 receiver = surface->read(current + index);
+                    Float4 other = surface->read(current + neighbor);
 
-                    if_(reuse, [&] {
-                        auto incoming = cm->read(neighbor);
-                        auto old = cv->read(neighbor);
-                        PathShift shift;
-                        if (scene.geometric_shifts)
-                            shift = unpack_shift(cs->read(neighbor), vs->read(neighbor));
-
-                        auto replay = [&] {
-                            PathEvent event;
-                            Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
-                                right, up, tan_fov, incoming.x, max_depth, environment, &event, &primary,
-                                scene.geometric_shifts ? &shift : nullptr);
-                            reservoir.add(incoming.x, shifted, event, old.w, incoming.y,
-                                uniform(key ^ 0x91e10da5u), scene.geometric_shifts ? &shift : nullptr);
-                        };
-
-                        if (scene.geometric_shifts)
-                        {
-                            UInt pair_key = hash(min(index, neighbor) ^ hash(frame + seed) ^ 0xd192e819u);
-                            if_((geometric != 0u) & (uniform(pair_key) < .5f), [&] {
-                                PrimarySurface other = unpack_surface(surface->read(current + neighbor));
-                                UInt2 other_xy = make_uint2(neighbor % size.x, neighbor / size.x);
-                                merge_geometric(scene, reservoir, xy, size, camera, forward, right,
-                                    up, tan_fov, primary, other_xy, camera, forward, right, up, tan_fov,
-                                    other, max_depth, environment, incoming.x, old.w, incoming.y,
-                                    shift, uniform(key ^ 0x91e10da5u));
-                            }).else_(replay);
-                        }
-                        else
-                            replay();
+                    if_(reuse_allowed(receiver, other), [&] {
+                        PrimarySurface primary = unpack_surface(receiver);
+                        PathReservoir incoming = read(neighbor);
+                        PathEvent event;
+                        PathShift shift = incoming.shift;
+                        Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
+                            right, up, tan_fov, incoming.ris.seed, max_depth, environment,
+                            &event, &primary, scene.geometric_shifts ? &shift : nullptr);
+                        Float coin = uniform(hash(index ^ hash(frame + seed) ^ 0xb5297a4du));
+                        own.add(incoming.ris.seed, shifted, event, incoming.ris.weight(),
+                            incoming.ris.count, coin, scene.geometric_shifts ? &shift : nullptr);
                     });
                 });
-            });
+                write(index, own);
+            };
 
-            Float w = reservoir.ris.weight();
-            fm->write(index, make_uint2(reservoir.ris.seed, min(reservoir.ris.count, limit)));
-            fv->write(index, make_float4(reservoir.ris.rgb, w));
-            fe->write(index, make_uint2(reservoir.selected.depth, reservoir.selected.kind));
-            fp->write(index, pack_event(reservoir.selected));
             if (scene.geometric_shifts)
             {
-                fs->write(index, pack_shift(reservoir.shift));
-                vf->write(index, pack_vertex(reservoir.shift));
+                UInt pair_key = hash(min(index, neighbor) ^ hash(frame + seed) ^ 0xd192e819u);
+                Bool use_geometry = (geometric != 0u) & (neighbor != index) &
+                    (uniform(pair_key) < .5f);
+
+                if_(use_geometry, [&] {
+                    // Exactly one owner writes both output reservoirs. The
+                    // two shifted paths supply forward and reverse support
+                    // and their Jacobians to both receiver estimators.
+                    if_(index < neighbor, [&] {
+                        PathReservoir a = read(index);
+                        PathReservoir b = read(neighbor);
+                        Float4 sa = surface->read(current + index);
+                        Float4 sb = surface->read(current + neighbor);
+
+                        if_(reuse_allowed(sa, sb), [&] {
+                            PrimarySurface pa = unpack_surface(sa);
+                            PrimarySurface pb = unpack_surface(sb);
+                            UInt2 bxy = make_uint2(neighbor % size.x, neighbor / size.x);
+                            PathShift ab = a.shift, ba = b.shift;
+                            PathEvent event_ab, event_ba;
+                            Float3 value_ab = make_float3(0.f), value_ba = make_float3(0.f);
+                            Float jab = 0.f, jba = 0.f;
+
+                            if_(a.shift.density > 0.f, [&] {
+                                value_ab = sample_material_path(scene, bxy, size, camera, forward,
+                                    right, up, tan_fov, a.ris.seed, max_depth, environment,
+                                    &event_ab, &pb, &ab, &a.shift);
+                                if_(ab.density > 0.f, [&] { jab = ab.density / a.shift.density; });
+                            });
+
+                            if_(b.shift.density > 0.f, [&] {
+                                value_ba = sample_material_path(scene, xy, size, camera, forward,
+                                    right, up, tan_fov, b.ris.seed, max_depth, environment,
+                                    &event_ba, &pa, &ba, &b.shift);
+                                if_(ba.density > 0.f, [&] { jba = ba.density / b.shift.density; });
+                            });
+
+                            Float ma = cast<float>(a.ris.count);
+                            Float mb = cast<float>(b.ris.count);
+                            Float wa = a.ris.weight(), wb = b.ris.weight();
+                            PathReservoir ra, rb;
+
+                            ra.add(a.ris.seed, a.ris.rgb, a.selected,
+                                wa * reservoir::canonical_scale(ma, mb, jab),
+                                a.ris.count, 0.f, &a.shift);
+                            ra.add(b.ris.seed, value_ba, event_ba,
+                                wb * reservoir::shifted_scale(ma, mb, jba),
+                                b.ris.count, uniform(hash(pair_key ^ 0x85ebca6bu)), &ba);
+
+                            rb.add(b.ris.seed, b.ris.rgb, b.selected,
+                                wb * reservoir::canonical_scale(mb, ma, jba),
+                                b.ris.count, 0.f, &b.shift);
+                            rb.add(a.ris.seed, value_ab, event_ab,
+                                wa * reservoir::shifted_scale(mb, ma, jab),
+                                a.ris.count, uniform(hash(pair_key ^ 0xc2b2ae35u)), &ab);
+
+                            a = ra;
+                            b = rb;
+                        });
+
+                        write(index, a);
+                        write(neighbor, b);
+                    });
+                }).else_(replay);
             }
-            output.write(xy, make_float4(reservoir.ris.rgb * w, 1.f));
+            else
+                replay();
         });
     }
 
