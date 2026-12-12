@@ -4,6 +4,7 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <utility>
+#include <tuple>
 
 namespace research
 {
@@ -32,13 +33,16 @@ namespace research
                 return luisa::make_float4(v[0], v[1], v[2], w);
             };
 
-            t.reserve(geometry.triangles.size() * 5);
+            t.reserve(geometry.triangles.size() * (native_rt ? 2 : 5));
 
             for (const auto &triangle : geometry.triangles)
             {
-                t.push_back(pack(triangle.a));
-                t.push_back(pack(sub(triangle.b, triangle.a)));
-                t.push_back(pack(sub(triangle.c, triangle.a)));
+                if (!native_rt)
+                {
+                    t.push_back(pack(triangle.a));
+                    t.push_back(pack(sub(triangle.b, triangle.a)));
+                    t.push_back(pack(sub(triangle.c, triangle.a)));
+                }
                 t.push_back(pack(triangle.color));
                 t.push_back(pack(triangle.emission));
             }
@@ -124,6 +128,29 @@ namespace research
         auto &nodes = scene.nodes;
         auto &lights = scene.lights;
         const uint32_t nn = scene.node_count, nl = scene.light_count;
+
+        auto read_geometry = [&](UInt id) -> std::tuple<Float3, Float3, Float3> {
+            if (scene.native_rt)
+            {
+                Float3 a = scene.vertices->read(id * 3u);
+                Float3 b = scene.vertices->read(id * 3u + 1u);
+                Float3 c = scene.vertices->read(id * 3u + 2u);
+                return {a, b - a, c - a};
+            }
+
+            return {tris->read(id * 5u).xyz(), tris->read(id * 5u + 1u).xyz(),
+                tris->read(id * 5u + 2u).xyz()};
+        };
+
+        auto read_color = [&](UInt id) -> Float3 {
+            if (scene.native_rt) return tris->read(id * 2u).xyz();
+            return tris->read(id * 5u + 3u).xyz();
+        };
+
+        auto read_emission = [&](UInt id) -> Float3 {
+            if (scene.native_rt) return tris->read(id * 2u + 1u).xyz();
+            return tris->read(id * 5u + 4u).xyz();
+        };
 
         UInt state = initial_state;
         auto rng = [&]() {
@@ -262,10 +289,9 @@ namespace research
                 break_();
             });
 
-            auto e1 = tris->read(id * 5u + 1u).xyz();
-            auto e2 = tris->read(id * 5u + 2u).xyz();
-            auto color = tris->read(id * 5u + 3u).xyz();
-            auto emission = tris->read(id * 5u + 4u).xyz();
+            auto [a, e1, e2] = read_geometry(id);
+            auto color = read_color(id);
+            auto emission = read_emission(id);
 
             Float3 point = origin + dir * t;
             Float3 n = normalize(cross(e1, e2));
@@ -295,10 +321,8 @@ namespace research
             if (nl > 0)
             {
                 UInt light_id = lights->read(min(cast<uint32_t>(rng() * float(nl)), nl - 1u));
-                auto la = tris->read(light_id * 5u).xyz();
-                auto le1 = tris->read(light_id * 5u + 1u).xyz();
-                auto le2 = tris->read(light_id * 5u + 2u).xyz();
-                auto le = tris->read(light_id * 5u + 4u).xyz();
+                auto [la, le1, le2] = read_geometry(light_id);
+                auto le = read_emission(light_id);
 
                 Float a = sqrt(rng()), b = rng();
                 auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
