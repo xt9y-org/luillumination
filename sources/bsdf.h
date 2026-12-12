@@ -30,7 +30,8 @@ namespace research::bsdf
     static Float distribution(Float alpha, Float nh)
     {
         Float a2 = alpha * alpha;
-        Float t = nh * nh * (a2 - 1.f) + 1.f;
+        Float nh2 = min(nh * nh, 1.f);
+        Float t = max(1.f - nh2, 0.f) + a2 * nh2;
         return a2 / max(3.14159265359f * t * t, 1e-20f);
     }
 
@@ -157,7 +158,7 @@ namespace research::bsdf
             // GGX NDF sampling. Rejected below-horizon samples have zero
             // contribution; evaluate() uses the same unconditioned PDF.
             Float a2 = m.alpha * m.alpha;
-            Float c = sqrt((1.f - u) / max(1.f + (a2 - 1.f) * u, 1e-12f));
+            Float c = sqrt((1.f - u) / max(1.f - u + a2 * u, 1e-12f));
             Float3 h = normalize(radial * sqrt(max(1.f - c * c, 0.f)) + n * c);
             result.direction = 2.f * dot(wo, h) * h - wo;
         }).else_([&] {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -39,6 +40,86 @@ namespace research::reservoir
     static constexpr auto shifted_scale(const A &canonical, const B &incoming, const C &forward_j)
     {
         return (canonical + incoming) * forward_j / (canonical * forward_j + incoming);
+    }
+
+    // Integrate a partial affine shift exactly. The source interval [0, L]
+    // maps to [0, J*L] and the remainder is canonical-only.
+    static bool geometric_mis_test()
+    {
+        for (double j : {.25, .5, 1., 2., 4.})
+        for (double a : {1., 4., 16.})
+        for (double b : {1., 3., 12.})
+        {
+            double length = .75 / std::max(1., j);
+            double covered = j * length;
+            auto integral = [](double x) { return x + x * x + x * x * x; };
+            double canonical = a / (a + b) * (
+                canonical_scale(a, b, 1. / j) * integral(covered) +
+                canonical_scale(a, b, 0.) * (integral(1.) - integral(covered)));
+            double shifted = b / (a + b) * shifted_scale(a, b, j) *
+                integral(covered) / j;
+            if (std::abs(canonical + shifted - integral(1.)) > 1e-10)
+                return false;
+        }
+        return true;
+    }
+
+    // One terminal event must reproduce the sum of all possible contributions,
+    // including the environment exit and an emitter-only final vertex.
+    static bool terminal_event_test()
+    {
+        constexpr std::array<double, 4> emission{0., 2., 0., 3.};
+        constexpr std::array<double, 4> nee{.5, 1.5, .2, 4.};
+        constexpr std::array<double, 4> throughput{1., .7, .35, .18};
+
+        for (int depth = 1; depth <= 4; ++depth)
+        for (bool lights : {false, true})
+        for (bool environment : {false, true})
+        {
+            double expected = 0., estimate = 0., reach = 1.;
+            for (int i = 0; i < depth; ++i)
+            {
+                if (environment && i == depth - 1)
+                {
+                    expected += throughput[i] * .3;
+                    estimate += reach * throughput[i] * .3 / reach;
+                    break;
+                }
+
+                double e = throughput[i] * emission[i];
+                double l = lights ? throughput[i] * nee[i] : 0.;
+                double pe = emission[i] > 0. ? .25 : 0.;
+                double pl = lights ? .25 : 0.;
+                expected += e + l;
+                if (i == depth - 1 && pe + pl > 0.)
+                {
+                    double total = pe + pl;
+                    pe /= total;
+                    pl /= total;
+                }
+                if (pe > 0.) estimate += reach * pe * e / (reach * pe);
+                if (pl > 0.) estimate += reach * pl * l / (reach * pl);
+                reach *= 1. - pe - pl;
+            }
+            if (std::abs(estimate - expected) > 1e-10) return false;
+        }
+        return true;
+    }
+
+    static bool bsdf_inverse_test()
+    {
+        for (double alpha : {.0025, .01, .1, .5, 1.})
+        for (int i = 1; i < 1000; ++i)
+        {
+            double u = double(i) / 1000.;
+            double c2 = (1. - u) / (1. - u + alpha * alpha * u);
+            double s2 = 1. - c2;
+            double reconstructed = s2 / (s2 + alpha * alpha * c2);
+            if (std::abs(reconstructed - u) > 1e-9) return false;
+            double diffuse_c = std::sqrt(1. - u);
+            if (std::abs(1. - diffuse_c * diffuse_c - u) > 1e-12) return false;
+        }
+        return true;
     }
 
     // Exhaustively enumerate two proposals with partial overlap. The third

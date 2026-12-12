@@ -762,11 +762,17 @@ int main(int argc, char **argv)
         const bool pair = research::reservoir::pair_test();
         const bool ownership = research::reservoir::pair_ownership_test();
         const bool lights = research::light_alias_test();
+        const bool geometric = research::reservoir::geometric_mis_test();
+        const bool terminal = research::reservoir::terminal_event_test();
+        const bool inverse = research::reservoir::bsdf_inverse_test();
         std::printf("Reservoir RIS: %s\n", ris ? "PASS" : "FAIL");
         std::printf("Partial-domain pair MIS: %s\n", pair ? "PASS" : "FAIL");
         std::printf("Reciprocal pair ownership: %s\n", ownership ? "PASS" : "FAIL");
         std::printf("Emitter alias sampling: %s\n", lights ? "PASS" : "FAIL");
-        return ris && pair && ownership && lights ? 0 : 1;
+        std::printf("Partial geometric Jacobian MIS: %s\n", geometric ? "PASS" : "FAIL");
+        std::printf("Single terminal-event estimator: %s\n", terminal ? "PASS" : "FAIL");
+        std::printf("GGX/diffuse inverse dimensions: %s\n", inverse ? "PASS" : "FAIL");
+        return ris && pair && ownership && lights && geometric && terminal && inverse ? 0 : 1;
     }
 
     if (argc != 2 || !argv[1][0])
