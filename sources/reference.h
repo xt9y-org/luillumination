@@ -559,9 +559,10 @@ namespace research
         return result;
     }
 
-    // The full reference sums every contribution. The unified experiment
-    // uses a single terminal event, with inverse probability for each decision.
-    // These estimators share BSDF, emitter PDF and MIS, not reservoir state.
+    // The reference sums the path contributions. For the unified experiment,
+    // a local RIS selects one terminal event from ALL contributions evaluated
+    // along the same continuation. This removes stochastic early termination
+    // on occluded NEE samples while keeping a replayable single-event record.
     struct PathEvent {
         lcompute::UInt depth = 0u;
         lcompute::UInt kind = 0u; // 0: null, 1: environment, 2: emission, 3: NEE
@@ -616,6 +617,30 @@ namespace research
 
         Float3 throughput = make_float3(1.f);
         Float3 radiance = make_float3(0.f);
+        Float event_sum = 0.f;
+        Float selected_target = 0.f;
+
+        auto contribute = [&](Float3 value, UInt kind, UInt depth, Float3 position,
+            UInt primitive, Float coin) {
+            if (event)
+            {
+                Float target = dot(max(value, make_float3(0.f)),
+                    make_float3(.2126f, .7152f, .0722f));
+                Float total = event_sum + target;
+                if_((target > 0.f) & (coin * total < target), [&] {
+                    radiance = value;
+                    selected_target = target;
+                    event->kind = kind;
+                    event->depth = depth;
+                    event->position = position;
+                    event->primitive = primitive;
+                });
+                event_sum = total;
+            }
+            else
+                radiance += value;
+        };
+
         Float3 previous_point = camera;
         Float previous_pdf = 0.f;
         Float shift_pdf = 0.f;
@@ -647,12 +672,8 @@ namespace research
                 intersect();
 
             if_(id == 0xffffffffu, [&] {
-                radiance += throughput * environment;
-                if (event)
-                {
-                    event->kind = 1u;
-                    event->depth = depth;
-                }
+                contribute(throughput * environment, 1u, depth, make_float3(0.f),
+                    0xffffffffu, path_random(initial_state, dimension));
                 break_();
             });
 
@@ -711,6 +732,8 @@ namespace research
             });
 
             Bool last = depth + 1u >= max_depth;
+            Float3 light_position = make_float3(0.f);
+            UInt light_primitive = 0xffffffffu;
             auto nee = [&]() {
                 Float3 value = make_float3(0.f);
                 if (scene.light_count)
@@ -746,52 +769,24 @@ namespace research
                     });
                     if (event)
                     {
-                        event->position = lp;
-                        event->primitive = light_id;
+                        light_position = lp;
+                        light_primitive = light_id;
                     }
                 }
                 return value;
             };
 
-            if (event)
+            contribute(throughput * light.xyz() * emission_mis, 2u, depth,
+                point, id, path_random(initial_state, dimension));
+
+            if (scene.light_count)
             {
-                // A fixed mixture over emission, NEE and continuation.
-                // All nonzero terms have support, including the last bounce.
-                Bool emissive = dot(light.xyz(), make_float3(1.f)) > 0.f;
-                Float pe = select(0.f, .25f, emissive);
-                Float pl = scene.light_count ? .25f : 0.f;
-                if_(last, [&] {
-                    Float total = pe + pl;
-                    pe = pe / max(total, 1e-20f);
-                    pl = pl / max(total, 1e-20f);
-                });
-                Float choice = path_random(initial_state, dimension);
-
-                if_(choice < pe, [&] {
-                    radiance = throughput * light.xyz() * (emission_mis / max(pe, 1e-20f));
-                    event->kind = 2u;
-                    event->depth = depth;
-                    event->position = point;
-                    event->primitive = id;
-                    break_();
-                });
-
-                if_(choice < pe + pl, [&] {
-                    radiance = throughput * nee() / max(pl, 1e-20f);
-                    event->kind = 3u;
-                    event->depth = depth;
-                    break_();
-                });
-
-                if_(last, [&] { break_(); });
-                throughput /= max(1.f - pe - pl, 1e-20f);
+                Float3 value = throughput * nee();
+                contribute(value, 3u, depth, light_position, light_primitive,
+                    path_random(initial_state, dimension + 0x40000000u));
             }
-            else
-            {
-                radiance += throughput * light.xyz() * emission_mis;
-                if (scene.light_count) radiance += throughput * nee();
-                if_(last, [&] { break_(); });
-            }
+
+            if_(last, [&] { break_(); });
 
             Float choice = path_random(initial_state, dimension + 5u);
             Float u = path_random(initial_state, dimension + 6u);
@@ -823,20 +818,22 @@ namespace research
             throughput *= sample.weight;
             if_(max(throughput.x, max(throughput.y, throughput.z)) <= 0.f, [&] { break_(); });
 
-            // Reference roulette only; the single-event strategy already
-            // performs stochastic termination at every scattering vertex.
-            if (!event)
-                if_(depth >= 3u, [&] {
-                    Float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
-                    if_(path_random(initial_state, dimension + 8u) >= survival, [&] { break_(); });
-                    throughput /= survival;
-                });
+            // Both estimators use identical continuation roulette. A light
+            // sample with zero visibility never terminates the continuation.
+            if_(depth >= 3u, [&] {
+                Float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
+                if_(path_random(initial_state, dimension + 8u) >= survival, [&] { break_(); });
+                throughput /= survival;
+            });
 
             direction = sample.direction;
             previous_pdf = sample.pdf;
             previous_point = point;
             origin = point + n * epsilon(point);
         }
+
+        if (event)
+            return radiance * (event_sum / max(selected_target, 1e-30f));
 
         return radiance;
     }

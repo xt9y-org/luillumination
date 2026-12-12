@@ -1160,8 +1160,8 @@ namespace research::restir
 
         const char *name() const override
         {
-            return geometric_available ? "ReSTIR PT | Unified hybrid shifts" :
-                "ReSTIR PT | Unified single-event replay";
+            return geometric_available ? "ReSTIR PT | Unified path-event RIS + shifts" :
+                "ReSTIR PT | Unified path-event RIS";
         }
 
         bool controls() override
