@@ -12,7 +12,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays, wavefront, hierarchical_lights;
+        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -102,7 +102,7 @@ namespace research
                 auto &raw = denoise ? buffers.raw : output;
                 stream << trace(raw, frame.position, frame.forward, frame.right,
                     frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
-                    frame.environment, frame.profile_rays, frame.hierarchical_lights).dispatch(output.size());
+                    frame.environment, frame.profile_rays, frame.hierarchical_lights, frame.adaptive).dispatch(output.size());
             }
 
             if (denoise)
