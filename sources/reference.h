@@ -20,12 +20,13 @@ namespace research
         lcompute::Mesh mesh;
         lcompute::Accel accel;
         bool native_rt = false;
+        bool unified_transport = true;
         uint32_t node_count{}, light_count{};
         size_t bytes{};
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream,
-            const Geometry &geometry, bool native)
-            : native_rt(native)
+            const Geometry &geometry, bool native, bool unified)
+            : native_rt(native), unified_transport(unified)
         {
             std::vector<luisa::float4> t, b;
             std::vector<luisa::uint4> n;
@@ -71,7 +72,11 @@ namespace research
                     t.push_back(pack(sub(triangle.b, triangle.a)));
                     t.push_back(pack(sub(triangle.c, triangle.a)));
                 }
-                t.push_back(pack(triangle.color));
+                // Two 12-bit UNORM parameters in a numeric FP32 payload;
+                // every packed integer is exactly representable.
+                uint32_t metal = uint32_t(triangle.metallic * 4095.f + .5f);
+                uint32_t rough = uint32_t(triangle.roughness * 4095.f + .5f);
+                t.push_back(pack(triangle.color, float(metal | (rough << 12u))));
                 const size_t id = size_t(&triangle - geometry.triangles.data());
                 float probability = 0.f;
                 if (emitter < geometry.lights.size() && geometry.lights[emitter] == id)

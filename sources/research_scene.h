@@ -69,6 +69,7 @@ namespace research
     struct Triangle {
         V a, b, c;
         V color, emission;
+        float metallic{}, roughness{1.f};
 
         V center() const
         {
@@ -134,6 +135,7 @@ namespace research
         std::vector<uint32_t> lights;
         V lo{}, hi{};
         size_t unsupported_material_triangles = 0;
+        size_t transparent_triangles = 0;
 
         explicit Geometry(const scene::Data &data, size_t limit = 4000000)
         {
@@ -157,7 +159,8 @@ namespace research
                 V color{mat.base_color[0], mat.base_color[1], mat.base_color[2]};
                 V emission = mat.emission;
 
-                if (!finite(color) || !finite(emission))
+                if (!finite(color) || !finite(emission) ||
+                    !std::isfinite(mat.metallic) || !std::isfinite(mat.roughness))
                     throw std::runtime_error("Non-finite material");
 
                 for (auto &x : color) x = std::clamp(x, 0.f, 1.f);
@@ -185,7 +188,9 @@ namespace research
                         vertex(mesh.indices[j]),
                         vertex(mesh.indices[j + 1]),
                         vertex(mesh.indices[j + 2]),
-                        color, emission
+                        color, emission,
+                        std::clamp(mat.metallic, 0.f, 1.f),
+                        std::clamp(mat.roughness, 0.f, 1.f)
                     };
 
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
@@ -198,6 +203,8 @@ namespace research
 
                     if (mat.metallic > 0.f || mat.base_color[3] < .999f)
                         ++unsupported_material_triangles;
+                    if (mat.base_color[3] < .999f)
+                        ++transparent_triangles;
 
                     triangles.push_back(t);
                 }

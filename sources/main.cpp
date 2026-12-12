@@ -249,7 +249,8 @@ namespace renderer
                 REFERENCE.spp, (unsigned long long)REVISION);
 
             if (UNSUPPORTED)
-                ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
+                ImGui::TextWrapped("Warning: %zu triangles use unsupported materials (%s).", UNSUPPORTED,
+                    GEOMETRY->unified_transport ? "transparency" : "metallic/transparency");
 
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
@@ -400,7 +401,8 @@ namespace renderer
 
         if (opened)
         {
-            ImGui::Text("%u SPP | diffuse, NEE, MIS", REFERENCE.spp);
+            ImGui::Text("%u SPP | %s, NEE, MIS", REFERENCE.spp,
+                GEOMETRY->unified_transport ? "opaque GGX + diffuse" : "diffuse");
 
             if (REFERENCE.spp)
             {
@@ -532,7 +534,8 @@ namespace init
 
             ::renderer::TRIANGLES = geometry.triangles.size();
             ::renderer::NODES = geometry.nodes.size();
-            ::renderer::UNSUPPORTED = geometry.unsupported_material_triangles;
+            const bool unified = env_uint("LUILLUMINATION_UNIFIED_PT", 1u, 0u, 1u) != 0u;
+            ::renderer::UNSUPPORTED = unified ? geometry.transparent_triangles : geometry.unsupported_material_triangles;
 
             auto &info = ::renderer::SCENE_INFO;
             std::copy(geometry.lo.begin(), geometry.lo.end(), info.bounds_min);
@@ -546,7 +549,7 @@ namespace init
             const bool native_rt =
                 env_uint("LUILLUMINATION_NATIVE_RT", native_default, 0u, 1u) != 0u;
 
-            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry, native_rt);
+            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry, native_rt, unified);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
