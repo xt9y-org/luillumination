@@ -39,6 +39,8 @@ namespace research
             auto center_d = direct_in.read(xy);
             auto center_i = indirect_in.read(xy);
             Float4 result_d = center_d, result_i = center_i;
+            UInt sample_step = max(step, 1u);
+            Bool prefilter = step == 0u;
             if_(center_p.w > .5f, [&] {
                 Float3 sum_d = make_float3(0.f), sum_i = make_float3(0.f);
                 Float wd_sum = 0.f, wi_sum = 0.f, vd = 0.f, vi = 0.f;
@@ -53,8 +55,8 @@ namespace research
                 {
                     for (int x = -1; x <= 1; ++x)
                     {
-                        Int qx = cast<int>(xy.x) + x * cast<int>(step);
-                        Int qy = cast<int>(xy.y) + y * cast<int>(step);
+                        Int qx = cast<int>(xy.x) + x * cast<int>(sample_step);
+                        Int qy = cast<int>(xy.y) + y * cast<int>(sample_step);
                         if_((qx >= 0) & (qy >= 0) & (qx < cast<int>(size.x)) & (qy < cast<int>(size.y)), [&] {
                             auto q = make_uint2(cast<uint32_t>(qx), cast<uint32_t>(qy));
                             auto p = positions->read(q);
@@ -62,7 +64,7 @@ namespace research
                             auto a = albedos->read(q).xyz();
                             Float ndot = dot(center_n.xyz(), n.xyz());
                             Float plane = abs(dot(center_n.xyz(), p.xyz() - center_p.xyz()));
-                            Float tolerance = footprint * (1.f + .5f * cast<float>(step));
+                            Float tolerance = footprint * (1.f + .5f * cast<float>(sample_step));
                             Float adiff = max(abs(a.x - center_a.x), max(abs(a.y - center_a.y), abs(a.z - center_a.z)));
                             if_((p.w > .5f) & (ndot > .85f) & (plane <= tolerance * 2.f) & (adiff <= .08f), [&] {
                                 Float geometric = pow(max(ndot, 0.f), 32.f) * exp(-plane / max(tolerance, 1e-6f));
@@ -75,17 +77,27 @@ namespace research
                                 Float scale_i = 4.f * max(sigma_i, sqrt(max(i.w, 0.f))) + .04f * max(lum_i, .01f);
                                 Float wd = kernel * geometric * exp(-dd / max(scale_d, 1e-5f));
                                 Float wi = kernel * geometric * exp(-di / max(scale_i, 1e-5f));
-                                sum_d += d.xyz() * wd; wd_sum += wd; vd += d.w * wd * wd;
-                                sum_i += i.xyz() * wi; wi_sum += wi; vi += i.w * wi * wi;
+                                sum_d += d.xyz() * wd; wd_sum += wd;
+                                sum_i += i.xyz() * wi; wi_sum += wi;
+                                if_(prefilter, [&] { vd += d.w * wd; vi += i.w * wi; })
+                                    .else_([&] { vd += d.w * wd * wd; vi += i.w * wi * wi; });
                             });
                         });
                     }
                 }
-                if_((step < 4u) & (wd_sum > 0.f), [&] {
-                    result_d = make_float4(sum_d / wd_sum, vd / (wd_sum * wd_sum));
-                });
-                if_(wi_sum > 0.f, [&] {
-                    result_i = make_float4(sum_i / wi_sum, vi / (wi_sum * wi_sum));
+                if_(prefilter, [&] {
+                    // Only smooth the uncertainty estimate, not the radiance.
+                    if_(wd_sum > 0.f, [&] { result_d.w = vd / wd_sum; });
+                    if_(wi_sum > 0.f, [&] { result_i.w = vi / wi_sum; });
+                }).else_([&] {
+                    Bool noisy_d = sigma_d > .005f + .02f * max(lum_d, 0.f);
+                    Bool noisy_i = sigma_i > .003f + .015f * max(lum_i, 0.f);
+                    if_((step < 4u) & noisy_d & (wd_sum > 0.f), [&] {
+                        result_d = make_float4(sum_d / wd_sum, vd / (wd_sum * wd_sum));
+                    });
+                    if_(noisy_i & (wi_sum > 0.f), [&] {
+                        result_i = make_float4(sum_i / wi_sum, vi / (wi_sum * wi_sum));
+                    });
                 });
             });
             direct_out.write(xy, result_d);
