@@ -582,7 +582,7 @@ namespace init
         catch (const std::exception &error)
         {
             ::renderer::EXPERIMENT_ERROR = error.what();
-            std::fprintf(stderr, "Photon mapper unavailable: %s\\n", error.what());
+            std::fprintf(stderr, "Photon mapper unavailable: %s\n", error.what());
         }
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 

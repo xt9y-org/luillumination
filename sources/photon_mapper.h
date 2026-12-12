@@ -208,7 +208,7 @@ namespace research
             const uint64_t max_cells = budget > metadata ? (budget - metadata) / 24u : 0u;
 
             std::fprintf(stderr,
-                "Photon atlas budget: %zu triangles, minimum %.2f MiB, %s %.2f MiB\\n",
+                "Photon atlas budget: %zu triangles, minimum %.2f MiB, %s %.2f MiB\n",
                 triangles, double(minimum) / mib,
                 config.memory_mib ? "explicit cap" : "automatic budget", double(budget) / mib);
 
