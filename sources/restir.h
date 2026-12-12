@@ -1143,8 +1143,8 @@ namespace research::restir
         bool duplication_cap = false;
         bool geometric_available = false;
         bool geometric_reuse = true;
-        int initial_candidates = 1;
-        int history_limit = 16;
+        int initial_candidates = 16;
+        int history_limit = 32;
 
     public:
 
@@ -1174,7 +1174,7 @@ namespace research::restir
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             if (geometric_available)
                 changed |= ImGui::Checkbox("Geometric interior shifts (experimental)", &geometric_reuse);
-            changed |= ImGui::SliderInt("Initial path candidates", &initial_candidates, 1, 4);
+            changed |= ImGui::SliderInt("Initial path candidates", &initial_candidates, 1, 16);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
             ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * (geometric_available ? 200. : 136.) / 1048576.);
             dirty |= changed;

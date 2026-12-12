@@ -55,8 +55,8 @@ typedef struct Reference {
     lcompute::Image<float> image;
     uint32_t spp = 0;
     int target = 2048;
-    int per_frame = 1;
-    int depth = 8;
+    int per_frame = 16;
+    int depth = 3;
     bool paused = false;
     double milliseconds = 0.0;
 
