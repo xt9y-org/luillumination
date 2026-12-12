@@ -386,6 +386,10 @@ namespace openusd
                 auto opacityInput = shader.GetInput(TfToken("opacity"));
                 if (opacityInput) opacityInput.Get(&opacity);
                 imported.base_color[3] = opacity;
+                GfVec3f emitted;
+                auto emission = shader.GetInput(TfToken("emissiveColor"));
+                if (emission && emission.Get(&emitted))
+                    imported.emission = {emitted[0], emitted[1], emitted[2]};
                 auto metallic = shader.GetInput(TfToken("metallic"));
                 if (metallic) metallic.Get(&imported.metallic);
                 auto roughness = shader.GetInput(TfToken("roughness"));
