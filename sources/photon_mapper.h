@@ -1,0 +1,560 @@
+#pragma once
+
+#include "sources/experiment.h"
+#include <bit>
+#include <cstdio>
+#include <tuple>
+
+namespace research
+{
+    static auto photon_trace(const GpuScene &scene, lcompute::Float3 origin,
+        lcompute::Float3 direction, lcompute::Float far_t)
+    {
+        using namespace lcompute;
+        auto &tris = scene.triangles;
+        auto &boxes = scene.bounds;
+        auto &nodes = scene.nodes;
+        const uint32_t nn = scene.node_count;
+        Float best = far_t;
+        UInt hit = 0xffffffffu;
+        Float bu = 0.f, bv = 0.f;
+        UInt node = 0u;
+
+        loop([&] {
+            if_(node >= nn, [&] { break_(); });
+
+            auto meta = nodes->read(node);
+            auto lo = boxes->read(node * 2u).xyz();
+            auto hi = boxes->read(node * 2u + 1u).xyz();
+
+            Float near_t = 0.f;
+            Float end_t = best;
+            Bool valid = true;
+
+            for (uint32_t a = 0; a < 3; ++a)
+            {
+                if_(abs(direction[a]) < 1e-20f, [&] {
+                    valid = valid & (origin[a] >= lo[a]) & (origin[a] <= hi[a]);
+                }).else_([&] {
+                    Float a0 = (lo[a] - origin[a]) / direction[a];
+                    Float a1 = (hi[a] - origin[a]) / direction[a];
+
+                    near_t = max(near_t, min(a0, a1));
+                    end_t = min(end_t, max(a0, a1));
+                });
+            }
+
+            if_(valid & (near_t <= end_t), [&] {
+                if_(meta.z == 0u, [&] {
+                    node += 1u;
+                }).else_([&] {
+                    for (auto i : dynamic_range(meta.y, meta.y + meta.z))
+                    {
+                        auto a = tris->read(i * 5u).xyz();
+                        auto e1 = tris->read(i * 5u + 1u).xyz();
+                        auto e2 = tris->read(i * 5u + 2u).xyz();
+                        auto p = cross(direction, e2);
+                        Float det = dot(e1, p);
+
+                        if_(abs(det) > 1e-12f, [&] {
+                            Float inv = 1.f / det;
+                            auto q0 = origin - a;
+                            Float u = dot(q0, p) * inv;
+                            auto q = cross(q0, e1);
+                            Float v = dot(direction, q) * inv;
+                            Float t = dot(e2, q) * inv;
+
+                            if_((u >= 0.f) & (v >= 0.f) & (u + v <= 1.f) &
+                                (t > 0.f) & (t < best), [&] {
+                                best = t;
+                                hit = i;
+                                bu = u;
+                                bv = v;
+                            });
+                        });
+                    }
+
+                    node = meta.x;
+                });
+            }).else_([&] {
+                node = meta.x;
+            });
+        });
+
+        return std::tuple{best, hit, bu, bv};
+    }
+
+    // Equal-area triangular subdivision. Each triangle has n*n cells.
+    // The packed offset is shared by the two independent surface sides.
+    static lcompute::UInt photon_cell(lcompute::UInt packed, lcompute::Float u,
+        lcompute::Float v)
+    {
+        using namespace lcompute;
+        UInt n = (packed >> 26u) + 1u;
+        Float x = clamp(u, 0.f, 1.f) * cast<float>(n);
+        Float y = clamp(v, 0.f, 1.f) * cast<float>(n);
+        UInt i = min(cast<uint32_t>(x), n - 1u);
+        UInt j = min(cast<uint32_t>(y), n - i - 1u);
+        UInt second = 0u;
+        if_((i + j + 1u < n) &
+            (x - cast<float>(i) + y - cast<float>(j) > 1.f), [&] {
+            second = 1u;
+        });
+        return (packed & 0x03ffffffu) + i * (2u * n - i) + 2u * j + second;
+    }
+
+    static lcompute::Float photon_random(lcompute::UInt &state)
+    {
+        using namespace lcompute;
+        state = state * 747796405u + 2891336453u;
+        UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        word = (word >> 22u) ^ word;
+        return cast<float>(word >> 8u) * (1.f / 16777216.f);
+    }
+
+    static lcompute::Float3 photon_tangent(lcompute::Float3 n)
+    {
+        using namespace lcompute;
+        Float3 axis = make_float3(0.f, 1.f, 0.f);
+        if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+        return normalize(cross(axis, n));
+    }
+
+    static lcompute::Float3 photon_cosine(lcompute::Float3 n, lcompute::UInt &state)
+    {
+        using namespace lcompute;
+        Float r = sqrt(photon_random(state)), phi = 6.28318530718f * photon_random(state);
+        Float3 t = photon_tangent(n), b = cross(n, t);
+        return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) +
+            n * sqrt(max(0.f, 1.f - r * r)));
+    }
+
+    struct PhotonConfig {
+        uint32_t paths = 4096;
+        uint32_t batches = 4096;
+        uint32_t cells = 262144;
+        uint32_t memory_mib = 64;
+        uint32_t primary_samples = 1;
+    };
+
+    class PhotonMapper final : public Experiment
+    {
+    private:
+        PhotonConfig config;
+        lcompute::Buffer<uint32_t> atlas, layout;
+        lcompute::Buffer<luisa::uint2> light_alias, receivers;
+        lcompute::Shader1D<> clear;
+        lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, float> shoot;
+        lcompute::Shader2D<luisa::float3, luisa::float3, luisa::float3,
+            luisa::float3, float> primary;
+        lcompute::Shader2D<lcompute::Image<float>, float, float> shade;
+        uint32_t cell_count = 0, batch_count = 0, light_count = 0;
+        uint64_t transport_revision = 0, image_revision = 0, primary_revision = 0;
+        bool image_valid = false, primary_valid = false;
+        uint64_t paths = 0;
+        size_t bytes = 0, receiver_bytes = 0;
+        char info[192]{};
+
+        // Use integer CAS on float bits: no Vulkan float-atomic extension
+        // or shader int64 requirement, and no fixed-point quantization.
+        void add_flux(lcompute::UInt index, lcompute::Float value)
+        {
+            using namespace lcompute;
+            if_(value > 0.f, [&] {
+                UInt old = atlas->atomic(index).fetch_add(0u);
+                loop([&] {
+                    Float sum = old.as<float>() + value;
+                    UInt desired = sum.as<uint32_t>();
+                    UInt seen = atlas->atomic(index).compare_exchange(old, desired);
+                    if_(seen == old, [&] { break_(); });
+                    old = seen;
+                });
+            });
+        }
+
+        static float triangle_area(const Triangle &t)
+        {
+            V n = cross(sub(t.b, t.a), sub(t.c, t.a));
+            return .5f * std::sqrt(dot(n, n));
+        }
+
+    public:
+        PhotonMapper(lcompute::Device &gpu, lcompute::Stream &stream,
+            const GpuScene &scene, const Geometry &geometry, luisa::uint2 resolution,
+            PhotonConfig settings)
+            : config(settings), light_count(scene.light_count)
+        {
+            using namespace lcompute;
+
+            if (config.primary_samples != 1u && config.primary_samples != 4u)
+                throw std::runtime_error("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES must be 1 or 4");
+
+            const uint32_t samples = config.primary_samples;
+            const size_t receiver_count = size_t(resolution.x) * resolution.y * samples;
+            receiver_bytes = receiver_count * sizeof(luisa::uint2);
+
+            const size_t triangles = geometry.triangles.size();
+            const uint64_t budget = uint64_t(config.memory_mib) * 1024u * 1024u;
+            const uint64_t metadata = triangles * sizeof(uint32_t) +
+                std::max<size_t>(1, light_count) * sizeof(luisa::uint2) + receiver_bytes;
+            // Six scalar FP32 accumulators per cell: RGB on each side.
+            const uint64_t max_cells = budget > metadata ? (budget - metadata) / 24u : 0u;
+            if (max_cells < triangles)
+                throw std::runtime_error(
+                    "Photon atlas budget cannot hold one cell per triangle; increase LUILLUMINATION_PHOTON_MEMORY_MIB"
+                );
+
+            const uint64_t target = std::min<uint64_t>(
+                max_cells, std::max<uint64_t>(triangles, config.cells)
+            );
+
+            std::vector<float> areas(triangles);
+            float max_area = 0.f;
+
+            for (size_t i = 0; i < triangles; ++i)
+            {
+                areas[i] = triangle_area(geometry.triangles[i]);
+                if (!(areas[i] > 0.f) || !std::isfinite(areas[i]))
+                    throw std::runtime_error("Invalid photon atlas triangle area");
+                max_area = std::max(max_area, areas[i]);
+            }
+
+            auto subdivisions = [](float area, double desired) {
+                double n = std::sqrt(double(area) / std::max(desired, 1e-30));
+                return static_cast<uint32_t>(std::clamp(std::ceil(n), 1., 32.));
+            };
+
+            // Spend additional cells on larger triangles. Never drop triangles
+            // or merge disconnected geometry to make the budget fit.
+            double low = 0., high = max_area;
+            for (uint32_t iteration = 0; target > triangles && iteration < 32u; ++iteration)
+            {
+                double mid = .5 * (low + high);
+                uint64_t count = 0;
+                for (float area : areas)
+                {
+                    uint32_t n = subdivisions(area, mid);
+                    count += n * n;
+                    if (count > target) break;
+                }
+                if (count > target) low = mid;
+                else high = mid;
+            }
+
+            std::vector<uint32_t> map(triangles);
+            for (size_t i = 0; i < triangles; ++i)
+            {
+                uint32_t n = subdivisions(areas[i], high);
+                if (uint64_t(cell_count) + n * n > target ||
+                    uint64_t(cell_count) + n * n >= (1u << 26u))
+                    throw std::runtime_error("Photon atlas cell limit exceeded");
+
+                map[i] = cell_count | ((n - 1u) << 26u);
+                cell_count += n * n;
+            }
+
+            // Importance sample emissive triangles by area * max RGB emission.
+            // Two-sided cosine emission: total source power is 2*pi*A*Le.
+            std::vector<luisa::uint2> alias(std::max(1u, light_count),
+                luisa::make_uint2(0u, std::bit_cast<uint32_t>(1.f)));
+            std::vector<double> probability(light_count);
+            double total_weight = 0.;
+
+            for (uint32_t i = 0; i < light_count; ++i)
+            {
+                uint32_t id = geometry.lights[i];
+                auto e = geometry.triangles[id].emission;
+                probability[i] = double(areas[id]) * std::max({e[0], e[1], e[2]});
+                total_weight += probability[i];
+            }
+
+            if (light_count && (!(total_weight > 0.) || !std::isfinite(total_weight) ||
+                total_weight > std::numeric_limits<float>::max() / 6.28318530718))
+                throw std::runtime_error("Invalid photon emitter power");
+
+            std::vector<uint32_t> small, large;
+            for (uint32_t i = 0; i < light_count; ++i)
+            {
+                probability[i] *= double(light_count) / total_weight;
+                (probability[i] < 1. ? small : large).push_back(i);
+            }
+
+            while (!small.empty() && !large.empty())
+            {
+                uint32_t a = small.back(), b = large.back();
+                small.pop_back();
+                large.pop_back();
+                alias[a] = luisa::make_uint2(b, std::bit_cast<uint32_t>(
+                    float(std::clamp(probability[a], 0., 1.))
+                ));
+                probability[b] -= 1. - probability[a];
+                (probability[b] < 1. ? small : large).push_back(b);
+            }
+
+            for (auto i : small) alias[i] = luisa::make_uint2(i, std::bit_cast<uint32_t>(1.f));
+            for (auto i : large) alias[i] = luisa::make_uint2(i, std::bit_cast<uint32_t>(1.f));
+
+            V c = scale(add(geometry.lo, geometry.hi), .5f);
+            V extent = sub(geometry.hi, geometry.lo);
+            const auto center = luisa::make_float3(c[0], c[1], c[2]);
+            const float radius = std::max(1e-4f, .501f * std::sqrt(dot(extent, extent)));
+            const float emitter_power = float(total_weight * 6.28318530718);
+            const float inv_paths = 1.f / float(config.paths);
+
+            const double env_power = 39.4784176044 * double(radius) * radius;
+            if (!std::isfinite(radius) ||
+                (double(emitter_power) + 4. * env_power) * config.batches * 64. >
+                    std::numeric_limits<float>::max())
+                throw std::runtime_error("Photon flux exceeds FP32 accumulation range");
+
+            atlas = gpu.create_buffer<uint32_t>(size_t(cell_count) * 6u);
+            layout = gpu.create_buffer<uint32_t>(map.size());
+            light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
+            receivers = gpu.create_buffer<luisa::uint2>(receiver_count);
+            bytes = size_t(cell_count) * 24u + size_t(metadata);
+
+            stream << layout.copy_from(map.data()) << light_alias.copy_from(alias.data())
+                << lcompute::synchronize();
+
+            auto &tris = scene.triangles;
+            auto &lights = scene.lights;
+            const uint32_t nl = light_count;
+
+            clear = gpu.compile<1>([&] {
+                atlas->write(dispatch_id().x, 0u);
+            });
+
+            shoot = gpu.compile<1>([&](UInt seed, UInt first, UInt source, UInt depth, Float environment) {
+                UInt state = first + dispatch_id().x + 1u;
+                state ^= seed;
+                Float3 origin = make_float3(0.f);
+                Float3 dir = make_float3(0.f, 1.f, 0.f);
+                Float3 flux = make_float3(0.f);
+                UInt limit = depth;
+
+                if_(source == 0u, [&] {
+                    if (nl > 0)
+                    {
+                        UInt index = min(cast<uint32_t>(photon_random(state) * float(nl)), nl - 1u);
+                        auto entry = light_alias->read(index);
+                        if_(photon_random(state) >= entry.y.as<float>(), [&] { index = entry.x; });
+                        UInt id = lights->read(index);
+                        auto a = tris->read(id * 5u).xyz();
+                        auto e1 = tris->read(id * 5u + 1u).xyz();
+                        auto e2 = tris->read(id * 5u + 2u).xyz();
+                        auto emission = tris->read(id * 5u + 4u).xyz();
+                        Float u = sqrt(photon_random(state)), v = photon_random(state);
+                        Float3 p = a + e1 * (u * (1.f - v)) + e2 * (u * v);
+                        Float3 n = normalize(cross(e1, e2));
+                        if_(photon_random(state) < .5f, [&] { n = -n; });
+                        dir = photon_cosine(n, state);
+                        Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
+                        origin = p + n * eps;
+                        flux = emission / max(emission.x, max(emission.y, emission.z)) *
+                            (emitter_power * inv_paths);
+                    }
+                }).else_([&] {
+                    // Isotropic constant environment: uniform direction and
+                    // uniform disk covering the scene projected onto that direction.
+                    Float z = 2.f * photon_random(state) - 1.f;
+                    Float phi = 6.28318530718f * photon_random(state);
+                    Float r = sqrt(max(0.f, 1.f - z * z));
+                    dir = make_float3(r * cos(phi), z, r * sin(phi));
+                    Float3 t = photon_tangent(dir), b = cross(dir, t);
+                    Float disk = radius * sqrt(photon_random(state));
+                    Float angle = 6.28318530718f * photon_random(state);
+                    origin = center - dir * (radius * 1.001f) +
+                        disk * (t * cos(angle) + b * sin(angle));
+                    flux = make_float3(environment * (39.4784176044f * radius * radius * inv_paths));
+                    // A camera path must reach the environment before the depth
+                    // limit; unlike mesh-light NEE, it has no last-bounce connection.
+                    limit = depth - 1u;
+                });
+
+                for (auto bounce : dynamic_range(limit))
+                {
+                    if_(max(flux.x, max(flux.y, flux.z)) <= 0.f, [&] { break_(); });
+                    auto [distance, id, u, v] = photon_trace(scene, origin, dir, 1e30f);
+                    if_(id == 0xffffffffu, [&] { break_(); });
+
+                    auto e1 = tris->read(id * 5u + 1u).xyz();
+                    auto e2 = tris->read(id * 5u + 2u).xyz();
+                    auto color = tris->read(id * 5u + 3u).xyz();
+                    Float3 p = origin + dir * distance;
+                    Float3 n = normalize(cross(e1, e2));
+                    UInt side = 0u;
+
+                    if_(dot(n, dir) > 0.f, [&] {
+                        side = 1u;
+                        n = -n;
+                    });
+
+                    UInt cell = photon_cell(layout->read(id), u, v);
+                    UInt address = (cell * 2u + side) * 3u;
+                    add_flux(address, flux.x);
+                    add_flux(address + 1u, flux.y);
+                    add_flux(address + 2u, flux.z);
+
+                    flux *= color;
+                    Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
+                    origin = p + n * eps;
+                    dir = photon_cosine(n, state);
+                }
+            });
+
+            // Exact primary surface correspondence, cached independently of
+            // photon batches. Fixed subpixel positions keep the result stable.
+            primary = gpu.compile<2>([&](Float3 camera, Float3 forward,
+                Float3 right, Float3 up, Float tan_fov) {
+                auto xy = dispatch_id().xy();
+                auto size = dispatch_size().xy();
+                UInt pixel = xy.x + xy.y * size.x;
+
+                for (auto sample : dynamic_range(samples))
+                {
+                    Float jx = .5f, jy = .5f;
+                    if (samples == 4u)
+                    {
+                        jx = .25f + .5f * cast<float>(sample & 1u);
+                        jy = .25f + .5f * cast<float>(sample >> 1u);
+                    }
+
+                    Float sx = (2.f * (cast<float>(xy.x) + jx) / cast<float>(size.x) - 1.f) *
+                        cast<float>(size.x) / cast<float>(size.y);
+                    Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(size.y);
+                    Float3 dir = normalize(forward + tan_fov * (sx * right + sy * up));
+                    auto [distance, id, u, v] = photon_trace(scene, camera, dir, 1e30f);
+                    UInt address = 0u;
+
+                    if_(id != 0xffffffffu, [&] {
+                        auto e1 = tris->read(id * 5u + 1u).xyz();
+                        auto e2 = tris->read(id * 5u + 2u).xyz();
+                        UInt side = 0u;
+                        if_(dot(cross(e1, e2), dir) > 0.f, [&] { side = 1u; });
+                        address = (photon_cell(layout->read(id), u, v) * 2u + side) * 3u;
+                    });
+
+                    receivers->write(pixel * samples + sample, make_uint2(id, address));
+                }
+            });
+
+            // No ray queries, photon gathering or reference reads in shading.
+            shade = gpu.compile<2>([&](ImageFloat output, Float environment, Float inv_batches) {
+                auto xy = dispatch_id().xy();
+                auto size = dispatch_size().xy();
+                UInt pixel = xy.x + xy.y * size.x;
+                Float3 radiance = make_float3(0.f);
+
+                for (auto sample : dynamic_range(samples))
+                {
+                    auto receiver = receivers->read(pixel * samples + sample);
+                    UInt id = receiver.x;
+                    Float3 value = make_float3(environment);
+
+                    if_(id != 0xffffffffu, [&] {
+                        auto e1 = tris->read(id * 5u + 1u).xyz();
+                        auto e2 = tris->read(id * 5u + 2u).xyz();
+                        auto color = tris->read(id * 5u + 3u).xyz();
+                        auto emission = tris->read(id * 5u + 4u).xyz();
+                        UInt n = (layout->read(id) >> 26u) + 1u;
+                        Float area = .5f * length(cross(e1, e2)) / cast<float>(n * n);
+                        UInt address = receiver.y;
+                        Float3 flux = make_float3(
+                            atlas->read(address).as<float>(),
+                            atlas->read(address + 1u).as<float>(),
+                            atlas->read(address + 2u).as<float>()
+                        );
+
+                        value = emission + color * flux *
+                            (inv_batches * .31830988618f / area);
+                    });
+
+                    radiance += value;
+                }
+
+                output.write(xy, make_float4(radiance / float(samples), 1.f));
+            });
+
+            std::fprintf(stderr, "Photon flux: %u cells, %zu triangles, %.2f MiB total (%.2f MiB receivers), %u paths/source/batch\n",
+                cell_count, triangles, bytes / 1048576., receiver_bytes / 1048576., config.paths);
+        }
+
+        const char *name() const override
+        {
+            return "Photon mapper";
+        }
+
+        const char *status() const override
+        {
+            return info;
+        }
+
+        bool render(lcompute::Stream &stream, const Frame &frame,
+            lcompute::Image<float> &output) override
+        {
+            if (transport_revision != frame.transport_revision)
+            {
+                stream << clear().dispatch(cell_count * 6u);
+                transport_revision = frame.transport_revision;
+                batch_count = 0;
+                paths = 0;
+                image_valid = false;
+            }
+
+            bool changed = false;
+
+            if (batch_count < config.batches)
+            {
+                uint32_t first = batch_count * config.paths;
+                uint32_t seed = frame.seed;
+                if (light_count)
+                {
+                    stream << shoot(seed, first, 0u, frame.max_depth, frame.environment).dispatch(config.paths);
+                    paths += config.paths;
+                }
+                if (frame.environment > 0.f && frame.max_depth > 1u)
+                {
+                    stream << shoot(seed ^ 0x85ebca6bu, first, 1u, frame.max_depth, frame.environment).dispatch(config.paths);
+                    paths += config.paths;
+                }
+
+                ++batch_count;
+                changed = true;
+
+                if (!light_count && (frame.environment <= 0.f || frame.max_depth <= 1u))
+                    batch_count = config.batches;
+            }
+
+            if (!primary_valid || primary_revision != frame.revision)
+            {
+                stream << primary(frame.position, frame.forward, frame.right, frame.up,
+                    frame.tan_half_fov).dispatch(output.size());
+                primary_valid = true;
+                primary_revision = frame.revision;
+            }
+
+            if (changed || !image_valid || image_revision != frame.revision)
+            {
+                stream << shade(output, frame.environment,
+                    1.f / float(std::max(1u, batch_count))).dispatch(output.size());
+                image_valid = true;
+                image_revision = frame.revision;
+            }
+
+            std::snprintf(info, sizeof(info), "%llu paths | %u/%u batches | %u cells | %.2f MiB%s",
+                (unsigned long long)paths, batch_count, config.batches, cell_count,
+                bytes / 1048576., batch_count == config.batches ? " | frozen" : "");
+
+            return true;
+        }
+    };
+
+    static std::vector<std::unique_ptr<Experiment>> make_experiments(
+        lcompute::Device &gpu, lcompute::Stream &stream, const GpuScene &scene,
+        const Geometry &geometry, luisa::uint2 resolution, PhotonConfig config)
+    {
+        std::vector<std::unique_ptr<Experiment>> experiments;
+        experiments.push_back(std::make_unique<PhotonMapper>(gpu, stream, scene, geometry, resolution, config));
+        return experiments;
+    }
+}

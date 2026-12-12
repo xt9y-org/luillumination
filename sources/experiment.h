@@ -11,6 +11,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth;
+        uint64_t transport_revision;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
@@ -20,15 +21,11 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
+        virtual const char *status() const { return ""; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
         ) = 0;
     };
 
-    static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &, const GpuScene &, luisa::uint2)
-    {
-        return {};
-    }
 }

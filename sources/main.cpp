@@ -1,7 +1,7 @@
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
-#include "sources/experiment.h"
+#include "sources/photon_mapper.h"
 #include "sources/research_metrics.h"
 #include <luisa/gui/imgui_window.h>
 #define GLFW_INCLUDE_NONE
@@ -186,7 +186,7 @@ namespace renderer
 
     static size_t TRIANGLES = 0, NODES = 0, UNSUPPORTED = 0;
     static uint32_t FRAME = 0, CHECK_SPP = 0;
-    static uint64_t REVISION = 1;
+    static uint64_t REVISION = 1, TRANSPORT_REVISION = 1;
     static constexpr uint32_t REFERENCE_SEED = 0x9d872b31u;
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
@@ -200,11 +200,12 @@ namespace renderer
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
-    static void reset()
+    static void reset(bool transport = true)
     {
         REFERENCE.spp = 0;
         CHECK_SPP = 0;
         ++REVISION;
+        if (transport) ++TRANSPORT_REVISION;
 
         for (auto &experiment : EXPERIMENTS)
             experiment->valid = false;
@@ -226,7 +227,7 @@ namespace renderer
 
         if (pos.x != CAMERA->pos.x || pos.y != CAMERA->pos.y ||
             pos.z != CAMERA->pos.z || yaw != CAMERA->yaw || pitch != CAMERA->pitch)
-            reset();
+            reset(false);
     }
 
     static void controls()
@@ -294,7 +295,7 @@ namespace renderer
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
+            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth), TRANSPORT_REVISION
         };
     }
 
@@ -433,6 +434,7 @@ namespace renderer
             if (opened)
             {
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
+                else ImGui::TextUnformatted(experiment.algorithm->status());
                 if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms", experiment.milliseconds);
 
                 if (experiment.valid)
@@ -509,28 +511,30 @@ namespace renderer
 
 namespace init
 {
-    static void renderer()
+    static std::unique_ptr<research::Geometry> renderer()
     {
         ::renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
 
+        std::unique_ptr<research::Geometry> geometry;
         {
             auto data = ::renderer::SCENE->data();
-            research::Geometry geometry(data,
+            geometry = std::make_unique<research::Geometry>(data,
                 env_uint("LUILLUMINATION_MAX_TRIANGLES", 4000000u, 1u, 10000000u));
 
-            ::renderer::TRIANGLES = geometry.triangles.size();
-            ::renderer::NODES = geometry.nodes.size();
-            ::renderer::UNSUPPORTED = geometry.unsupported_material_triangles;
+            ::renderer::TRIANGLES = geometry->triangles.size();
+            ::renderer::NODES = geometry->nodes.size();
+            ::renderer::UNSUPPORTED = geometry->unsupported_material_triangles;
 
             auto &info = ::renderer::SCENE_INFO;
-            std::copy(geometry.lo.begin(), geometry.lo.end(), info.bounds_min);
-            std::copy(geometry.hi.begin(), geometry.hi.end(), info.bounds_max);
+            std::copy(geometry->lo.begin(), geometry->lo.end(), info.bounds_min);
+            std::copy(geometry->hi.begin(), geometry->hi.end(), info.bounds_max);
 
-            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry);
+            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, *geometry);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
+        return geometry;
     }
 
     static void shaders()
@@ -555,9 +559,17 @@ namespace init
         );
     }
 
-    static void experiments()
+    static void experiments(const research::Geometry &geometry)
     {
-        auto algorithms = research::make_experiments(GPU, *::renderer::GEOMETRY, RESOLUTION);
+        research::PhotonConfig config;
+        config.paths = env_uint("LUILLUMINATION_PHOTON_PATHS", 4096u, 1u, 65536u);
+        config.batches = env_uint("LUILLUMINATION_PHOTON_BATCHES", 4096u, 1u, 65536u);
+        config.cells = env_uint("LUILLUMINATION_PHOTON_CELLS", 262144u, 1u, 10000000u);
+        config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 64u, 1u, 256u);
+        config.primary_samples = env_uint("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES", 1u, 1u, 4u);
+
+        auto algorithms = research::make_experiments(GPU, STREAM, *::renderer::GEOMETRY,
+            geometry, RESOLUTION, config);
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 
         for (auto &algorithm : algorithms)
@@ -745,9 +757,10 @@ int main(int argc, char **argv)
         init::luisa(argv);
         init::imgui();
         model::register_usd_plugins(argv[0]);
-        init::renderer();
+        auto geometry = init::renderer();
         init::shaders();
-        init::experiments();
+        init::experiments(*geometry);
+        geometry.reset();
 
         while (!init::WINDOW->should_close())
         {
