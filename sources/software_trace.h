@@ -4,6 +4,35 @@
 
 namespace research
 {
+    // Offset by a few representable FP32 positions along the surface normal.
+    // The small-coordinate branch avoids cancellation near the origin.
+    static lcompute::Float3 offset_ray(lcompute::Float3 point, lcompute::Float3 normal)
+    {
+        using namespace lcompute;
+        Float3 result = point;
+        for (uint32_t a = 0; a < 3; ++a)
+        {
+            Float p = point[a], n = normal[a];
+            if_(abs(p) < .03125f, [&] {
+                result[a] = p + n * 1.5258789e-5f;
+            }).else_([&] {
+                Int delta = cast<int>(n * 16.f);
+                Int bits = as<int>(p);
+                if_(p < 0.f, [&] { bits -= delta; }).else_([&] { bits += delta; });
+                result[a] = as<float>(bits);
+            });
+        }
+        return result;
+    }
+
+    static lcompute::Float edge_difference(lcompute::Float a, lcompute::Float b,
+        lcompute::Float c, lcompute::Float d)
+    {
+        using namespace lcompute;
+        Float cd = c * d;
+        return fma(a, b, -cd) + fma(-c, d, cd);
+    }
+
     static auto trace_software(SoftwareScene &scene, lcompute::Float3 origin,
         lcompute::Float3 direction, lcompute::Float far_t, bool any_hit,
         lcompute::Bool profile, lcompute::UInt &path_rays, lcompute::UInt &shadow_rays,
@@ -54,9 +83,9 @@ namespace research
                 auto a = project(tris->read(i * 3u).xyz() - origin);
                 auto b = project(tris->read(i * 3u + 1u).xyz() - origin);
                 auto c = project(tris->read(i * 3u + 2u).xyz() - origin);
-                Float u = c.x * b.y - c.y * b.x;
-                Float v = a.x * c.y - a.y * c.x;
-                Float w = b.x * a.y - b.y * a.x;
+                Float u = edge_difference(c.x, b.y, c.y, b.x);
+                Float v = edge_difference(a.x, c.y, a.y, c.x);
+                Float w = edge_difference(b.x, a.y, b.y, a.x);
                 Bool mixed = ((u < 0.f) | (v < 0.f) | (w < 0.f)) &
                     ((u > 0.f) | (v > 0.f) | (w > 0.f));
                 Float det = u + v + w;
