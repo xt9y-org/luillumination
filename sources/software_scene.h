@@ -1,0 +1,253 @@
+#pragma once
+
+#include "sources/reference.h"
+#include <chrono>
+#include <numeric>
+#include <cstring>
+
+namespace research
+{
+    // Candidate-owned geometry. The reference keeps its original triangle order
+    // and hierarchy so that measurements remain independent.
+    struct SoftwareScene
+    {
+        static constexpr uint32_t invalid = 0xffffffffu;
+        static constexpr uint32_t leaf_bit = 0x80000000u;
+        static constexpr uint32_t first_mask = 0x00ffffffu;
+        static constexpr uint32_t bins = 16u;
+
+        struct Bounds {
+            V lo{INFINITY, INFINITY, INFINITY};
+            V hi{-INFINITY, -INFINITY, -INFINITY};
+            void grow(V p) { lo = lower(lo, p); hi = upper(hi, p); }
+            void grow(const Bounds &b) { lo = lower(lo, b.lo); hi = upper(hi, b.hi); }
+            float area() const
+            {
+                auto d = sub(hi, lo);
+                if (d[0] < 0.f || d[1] < 0.f || d[2] < 0.f) return 0.f;
+                return 2.f * (d[0] * d[1] + d[1] * d[2] + d[2] * d[0]);
+            }
+        };
+        struct Primitive { Bounds bounds; V center; uint32_t id; };
+        struct Binary { Bounds bounds; uint32_t first, count, left, right; };
+        struct Bin { Bounds bounds; uint32_t count = 0; };
+
+        lcompute::Buffer<luisa::float4> vertices, materials, normals, boxes;
+        lcompute::Buffer<luisa::uint4> children;
+        lcompute::Buffer<luisa::uint2> parents;
+        lcompute::Buffer<luisa::uint2> light_alias;
+        lcompute::Buffer<float> light_probability;
+        uint32_t light_count = 0, wide_count = 0, binary_count = 0;
+        size_t bytes = 0;
+        double build_ms = 0.0;
+
+        SoftwareScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
+        {
+            auto start = std::chrono::steady_clock::now();
+            std::vector<Primitive> primitives;
+            std::vector<Binary> tree;
+            primitives.reserve(geometry.triangles.size());
+            for (uint32_t i = 0; i < geometry.triangles.size(); ++i)
+            {
+                const auto &t = geometry.triangles[i];
+                Bounds b;
+                b.grow(t.a); b.grow(t.b); b.grow(t.c);
+                primitives.push_back({b, t.center(), i});
+            }
+            auto build = [&](auto &&self, uint32_t first, uint32_t end, uint32_t depth) -> uint32_t {
+                Bounds bounds, centers;
+                for (uint32_t i = first; i < end; ++i)
+                {
+                    bounds.grow(primitives[i].bounds);
+                    centers.grow(primitives[i].center);
+                }
+                uint32_t id = uint32_t(tree.size()), count = end - first;
+                tree.push_back({bounds, first, count, invalid, invalid});
+                if (count <= 4u) return id;
+
+                float best = std::numeric_limits<float>::infinity();
+                int axis = -1;
+                uint32_t split = 0;
+                V extent = sub(centers.hi, centers.lo);
+                auto bin_id = [&](const Primitive &p, int a) {
+                    return std::min(bins - 1u, uint32_t(std::max(0.f,
+                        (p.center[a] - centers.lo[a]) / extent[a] * float(bins))));
+                };
+                if (depth < 48u)
+                {
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        if (!(extent[a] > 1e-12f)) continue;
+                        std::array<Bin, bins> hist{};
+                        for (uint32_t i = first; i < end; ++i)
+                        {
+                            auto &b = hist[bin_id(primitives[i], a)];
+                            b.bounds.grow(primitives[i].bounds); ++b.count;
+                        }
+                        std::array<Bounds, bins> suffix{};
+                        std::array<uint32_t, bins> counts{};
+                        Bounds b; uint32_t n = 0;
+                        for (int i = int(bins) - 1; i >= 0; --i)
+                        {
+                            if (hist[i].count) b.grow(hist[i].bounds);
+                            n += hist[i].count; suffix[i] = b; counts[i] = n;
+                        }
+                        b = Bounds{}; n = 0;
+                        for (uint32_t i = 0; i + 1 < bins; ++i)
+                        {
+                            if (hist[i].count) b.grow(hist[i].bounds);
+                            n += hist[i].count;
+                            if (!n || !counts[i + 1]) continue;
+                            float cost = b.area() * float(n) +
+                                suffix[i + 1].area() * float(counts[i + 1]);
+                            if (cost < best) { best = cost; axis = a; split = i; }
+                        }
+                    }
+                }
+                // Compare split cost to a leaf, but keep a bounded leaf size.
+                if (count <= 8u && (axis < 0 || best + bounds.area() >= bounds.area() * float(count)))
+                    return id;
+
+                uint32_t mid = first;
+                if (axis >= 0)
+                    mid = uint32_t(std::partition(primitives.begin() + first, primitives.begin() + end,
+                        [&](const Primitive &p) { return bin_id(p, axis) <= split; }) - primitives.begin());
+                if (mid == first || mid == end)
+                {
+                    int a = extent[1] > extent[0] ? 1 : 0;
+                    if (extent[2] > extent[a]) a = 2;
+                    mid = first + count / 2;
+                    std::nth_element(primitives.begin() + first, primitives.begin() + mid,
+                        primitives.begin() + end, [a](const Primitive &p, const Primitive &q) {
+                            return p.center[a] < q.center[a];
+                        });
+                }
+                uint32_t left = self(self, first, mid, depth + 1);
+                uint32_t right = self(self, mid, end, depth + 1);
+                tree[id].count = 0; tree[id].left = left; tree[id].right = right;
+                return id;
+            };
+            build(build, 0u, uint32_t(primitives.size()), 0u);
+            binary_count = uint32_t(tree.size());
+
+            auto pack = [](V v, float w = 0.f) { return luisa::make_float4(v[0], v[1], v[2], w); };
+            std::vector<luisa::float4> v, m, normals_cpu, b;
+            std::vector<luisa::uint4> c;
+            std::vector<luisa::uint2> p;
+            std::vector<uint32_t> emitters;
+            std::vector<double> weights;
+            std::vector<float> probability(primitives.size(), 0.f);
+            v.reserve(primitives.size() * 3); m.reserve(primitives.size() * 2);
+            normals_cpu.reserve(primitives.size());
+            for (uint32_t i = 0; i < primitives.size(); ++i)
+            {
+                const auto &t = geometry.triangles[primitives[i].id];
+                auto e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), n = cross(e1, e2);
+                float len = std::sqrt(dot(n, n)), area = .5f * len;
+                // Keep original vertices for shared-edge intersection consistency.
+                v.push_back(pack(t.a)); v.push_back(pack(t.b)); v.push_back(pack(t.c));
+                m.push_back(pack(t.color)); m.push_back(pack(t.emission));
+                normals_cpu.push_back(pack(scale(n, 1.f / len), area));
+                double power = double(area) * (.2126 * t.emission[0] + .7152 * t.emission[1] + .0722 * t.emission[2]);
+                if (power > 0.0) { emitters.push_back(i); weights.push_back(power); }
+            }
+
+            // Collapse the binary hierarchy into eight-way nodes. Expand the
+            // largest frontier first; every child stores three packed 16-bit slabs.
+            auto wide = [&](auto &&self, uint32_t source, uint32_t parent, uint32_t slot) -> uint32_t {
+                uint32_t id = uint32_t(p.size());
+                p.push_back(luisa::make_uint2(parent, slot));
+                auto bounds = tree[source].bounds;
+                V extent = sub(bounds.hi, bounds.lo);
+                b.push_back(pack(bounds.lo)); b.push_back(pack(extent));
+                c.resize(c.size() + 8, luisa::make_uint4(0u, 0u, 0u, invalid));
+                std::vector<uint32_t> frontier{source};
+                while (frontier.size() < 8)
+                {
+                    size_t largest = frontier.size(); float area = -1.f;
+                    for (size_t j = 0; j < frontier.size(); ++j)
+                    {
+                        const auto &n = tree[frontier[j]];
+                        if (!n.count && n.bounds.area() > area)
+                        { area = n.bounds.area(); largest = j; }
+                    }
+                    if (largest == frontier.size()) break;
+                    auto n = tree[frontier[largest]];
+                    frontier[largest] = n.left;
+                    frontier.insert(frontier.begin() + largest + 1, n.right);
+                }
+                for (uint32_t j = 0; j < frontier.size(); ++j)
+                {
+                    auto n = tree[frontier[j]];
+                    uint32_t ref = n.count ? leaf_bit | (n.count << 24u) | n.first : self(self, frontier[j], id, j);
+                    uint32_t q[3]{};
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        if (!(extent[a] > 0.f)) { q[a] = 0xffff0000u; continue; }
+                        double f = 65535.0 / double(extent[a]);
+                        uint32_t lo = uint32_t(std::clamp(std::floor((double(n.bounds.lo[a]) - bounds.lo[a]) * f) - 1.0, 0.0, 65535.0));
+                        uint32_t hi = uint32_t(std::clamp(std::ceil((double(n.bounds.hi[a]) - bounds.lo[a]) * f) + 1.0, 0.0, 65535.0));
+                        q[a] = lo | (hi << 16u);
+                    }
+                    c[id * 8 + j] = luisa::make_uint4(q[0], q[1], q[2], ref);
+                }
+                return id;
+            };
+            wide(wide, 0u, invalid, 0u);
+            wide_count = uint32_t(p.size());
+
+            // Vose alias table. Store actual per-triangle selection probability
+            // independently so that both light sampling and emitter-hit MIS agree.
+            light_count = uint32_t(emitters.size());
+            std::vector<luisa::uint2> alias(std::max(1u, light_count) * 2u);
+            if (light_count)
+            {
+                double sum = std::accumulate(weights.begin(), weights.end(), 0.0);
+                std::vector<double> scaled(light_count);
+                std::vector<uint32_t> small, large;
+                for (uint32_t i = 0; i < light_count; ++i)
+                {
+                    probability[emitters[i]] = float(weights[i] / sum);
+                    scaled[i] = weights[i] * light_count / sum;
+                    (scaled[i] < 1.0 ? small : large).push_back(i);
+                }
+                std::vector<uint32_t> other(light_count);
+                std::vector<float> cutoff(light_count, 1.f);
+                std::iota(other.begin(), other.end(), 0u);
+                while (!small.empty() && !large.empty())
+                {
+                    uint32_t s = small.back(), l = large.back();
+                    small.pop_back(); large.pop_back();
+                    cutoff[s] = float(scaled[s]); other[s] = l;
+                    scaled[l] += scaled[s] - 1.0;
+                    (scaled[l] < 1.0 ? small : large).push_back(l);
+                }
+                for (uint32_t i = 0; i < light_count; ++i)
+                {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &cutoff[i], sizeof(bits));
+                    alias[i * 2] = luisa::make_uint2(emitters[i], bits);
+                    alias[i * 2 + 1] = luisa::make_uint2(emitters[other[i]], 0u);
+                }
+            }
+
+            vertices = gpu.create_buffer<luisa::float4>(v.size());
+            materials = gpu.create_buffer<luisa::float4>(m.size());
+            normals = gpu.create_buffer<luisa::float4>(normals_cpu.size());
+            boxes = gpu.create_buffer<luisa::float4>(b.size());
+            children = gpu.create_buffer<luisa::uint4>(c.size());
+            parents = gpu.create_buffer<luisa::uint2>(p.size());
+            light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
+            light_probability = gpu.create_buffer<float>(probability.size());
+            bytes = (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
+                c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
+                probability.size() * sizeof(float);
+            stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
+                << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
+                << children.copy_from(c.data()) << parents.copy_from(p.data())
+                << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
+                << lcompute::synchronize();
+            build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+    };
+}
