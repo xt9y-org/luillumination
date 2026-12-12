@@ -15,8 +15,7 @@ c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 Sponza is the reference scene. Supply the USD model path as the executable's only argument. There is no built-in scene, default model path, or scene environment-variable fallback. The Sponza assets must be present locally. The initial resolution is 640x360; the window is 1280x720. Use WASD, right mouse look and Space to rise while hovering a render viewport. Independent reference self-check enables the error window without an experimental algorithm.
 
 ```sh
-LUILLUMINATION_WIDTH=1280 LUILLUMINATION_HEIGHT=720 c build run
-LUISA_SCENE_PATH=/absolute/path/to/scene.usda c build run
+LUILLUMINATION_WIDTH=1280 LUILLUMINATION_HEIGHT=720 c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 ```
 
 The first build also configures/builds the dependency SDKs. macOS accepts LUISA_VULKAN_LIBRARY pointing to libMoltenVK.dylib.
@@ -29,6 +28,10 @@ The first build also configures/builds the dependency SDKs. macOS accepts LUISA_
 - **Error | Linear HDR:** selected candidate versus current reference; absolute-error heatmap, explicit readback of MSE/RMSE, normalized RMSE, signed RGB energy bias and nonfinite pixel count. No comparison across different camera/scene revisions.
 - **Research controls:** synchronized camera, environment, exposure, reference sample budget, and optional synchronized CPU+GPU timing.
 - **Nanite | Cluster visibility:** optional virtual-geometry preview from the same USD source geometry.
+
+## Application conventions
+
+Follow the existing Luisa project's main.cpp: PascalCase resource structs/classes, uppercase static namespace state, named init::shader() construction, static renderer functions, four-space indentation and braces on their own lines for functions and namespaces. Keep the main frame loop limited to prepare_frame, renderer update/dispatch/UI, and render_frame. Keep shared reference transport independent from algorithm branches.
 
 ## Branch policy
 

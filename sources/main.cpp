@@ -263,7 +263,7 @@ namespace renderer
             ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
             ImGui::Checkbox("Nanite geometry preview", &SHOW_NANITE);
 
-            if (ImGui::SliderFloat("Nanite LOD", &LOD, .5f, 16.f) && init::NANITE)
+            if (ImGui::SliderFloat("Nanite LOD", &LOD, .5f, 16.f) && init::NANITE && init::NANITE->renderer)
                 nanite_set_lod_pixels(init::NANITE->renderer, LOD);
 
             ImGui::Checkbox("Synchronous integrator timings", &PROFILE);
@@ -538,11 +538,16 @@ namespace init
         PATH_SHADER = research::reference_shader(GPU, *::renderer::GEOMETRY);
 
         REFERENCE_SHADER = shader<lc::Image<float>, float>(
-            "Reference | Path tracing", research::display
+            "Reference | Path tracing", [](lc::ImageFloat image, lc::ImageFloat source, lc::Float exposure) {
+                research::display(image, source, exposure);
+            }
         );
 
         ERROR_SHADER = shader<lc::Image<float>, lc::Image<float>, float>(
-            "Error | Linear HDR", research::error
+            "Error | Linear HDR", [](lc::ImageFloat image, lc::ImageFloat reference,
+                lc::ImageFloat candidate, lc::Float gain) {
+                research::error(image, reference, candidate, gain);
+            }
         );
     }
 
@@ -566,7 +571,9 @@ namespace init
             experiment->image = GPU.create_image<float>(lc::PixelStorage::FLOAT4, RESOLUTION);
 
             experiment->shader = shader<lc::Image<float>, float>(
-                experiment->name.c_str(), research::display
+                experiment->name.c_str(), [](lc::ImageFloat image, lc::ImageFloat source, lc::Float exposure) {
+                    research::display(image, source, exposure);
+                }
             );
 
             ::renderer::EXPERIMENTS.push_back(std::move(experiment));
