@@ -178,6 +178,7 @@ namespace renderer
 {
     static model::Scene *SCENE = nullptr;
     static research::GpuScene *GEOMETRY = nullptr;
+    static research::SoftwareScene *SOFTWARE_GEOMETRY = nullptr;
     static nanite_scene_info SCENE_INFO{};
     static Camera *CAMERA = nullptr;
     static Reference REFERENCE;
@@ -243,6 +244,9 @@ namespace renderer
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
             ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
                 GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
+            ImGui::Text("Software BVH8: %u nodes | %.1f MiB",
+                SOFTWARE_GEOMETRY->wide_count, SOFTWARE_GEOMETRY->bytes / 1048576.0);
+            ImGui::Text("SAH build + upload: %.1f ms", SOFTWARE_GEOMETRY->build_ms);
             ImGui::Text("Reference: %u SPP | revision %llu",
                 REFERENCE.spp, (unsigned long long)REVISION);
 
@@ -536,6 +540,7 @@ namespace init
             std::copy(geometry.hi.begin(), geometry.hi.end(), info.bounds_max);
 
             ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry);
+            ::renderer::SOFTWARE_GEOMETRY = new research::SoftwareScene(GPU, STREAM, geometry);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
@@ -566,7 +571,7 @@ namespace init
 
     static void experiments()
     {
-        auto algorithms = research::make_experiments(GPU, *::renderer::GEOMETRY, RESOLUTION);
+        auto algorithms = research::make_experiments(GPU, *::renderer::SOFTWARE_GEOMETRY, RESOLUTION);
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 
         for (auto &algorithm : algorithms)
@@ -722,12 +727,14 @@ namespace init
             NANITE = nullptr;
         }
 
+        delete ::renderer::SOFTWARE_GEOMETRY;
         delete ::renderer::GEOMETRY;
         delete ::renderer::SCENE;
         delete ::renderer::CAMERA;
         delete WINDOW;
 
         WINDOW = nullptr;
+        ::renderer::SOFTWARE_GEOMETRY = nullptr;
         ::renderer::GEOMETRY = nullptr;
         ::renderer::SCENE = nullptr;
         ::renderer::CAMERA = nullptr;
