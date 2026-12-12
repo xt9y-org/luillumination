@@ -240,8 +240,10 @@ namespace renderer
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
+            ImGui::Text("Emitters: %u | GPU buffers: %.1f MiB",
                 GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
+            ImGui::TextUnformatted(GEOMETRY->native_rt ?
+                "Traversal: Luisa acceleration structure" : "Traversal: software BVH");
             ImGui::Text("Reference: %u SPP | revision %llu",
                 REFERENCE.spp, (unsigned long long)REVISION);
 
@@ -535,7 +537,15 @@ namespace init
             std::copy(geometry.lo.begin(), geometry.lo.end(), info.bounds_min);
             std::copy(geometry.hi.begin(), geometry.hi.end(), info.bounds_max);
 
-            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry);
+#ifdef _WIN32
+            constexpr uint32_t native_default = 1u;
+#else
+            constexpr uint32_t native_default = 0u;
+#endif
+            const bool native_rt =
+                env_uint("LUILLUMINATION_NATIVE_RT", native_default, 0u, 1u) != 0u;
+
+            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry, native_rt);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);

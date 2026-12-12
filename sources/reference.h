@@ -13,10 +13,17 @@ namespace research
         lcompute::Buffer<luisa::float4> triangles, bounds;
         lcompute::Buffer<luisa::uint4> nodes;
         lcompute::Buffer<uint32_t> lights;
+        lcompute::Buffer<luisa::float3> vertices;
+        lcompute::Buffer<lcompute::Triangle> indices;
+        lcompute::Mesh mesh;
+        lcompute::Accel accel;
+        bool native_rt = false;
         uint32_t node_count{}, light_count{};
         size_t bytes{};
 
-        GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
+        GpuScene(lcompute::Device &gpu, lcompute::Stream &stream,
+            const Geometry &geometry, bool native)
+            : native_rt(native)
         {
             std::vector<luisa::float4> t, b;
             std::vector<luisa::uint4> n;
@@ -36,11 +43,14 @@ namespace research
                 t.push_back(pack(triangle.emission));
             }
 
-            for (const auto &node : geometry.nodes)
+            if (!native_rt)
             {
-                b.push_back(pack(node.lo));
-                b.push_back(pack(node.hi));
-                n.push_back(luisa::make_uint4(node.escape, node.first, node.count, 0u));
+                for (const auto &node : geometry.nodes)
+                {
+                    b.push_back(pack(node.lo));
+                    b.push_back(pack(node.hi));
+                    n.push_back(luisa::make_uint4(node.escape, node.first, node.count, 0u));
+                }
             }
 
             node_count = static_cast<uint32_t>(n.size());
@@ -50,16 +60,52 @@ namespace research
             if (light_ids.empty()) light_ids.push_back(0);
 
             triangles = gpu.create_buffer<luisa::float4>(t.size());
-            bounds = gpu.create_buffer<luisa::float4>(b.size());
-            nodes = gpu.create_buffer<luisa::uint4>(n.size());
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
                 n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t);
 
-            stream << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
-                << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
-                << lcompute::synchronize();
+            stream << triangles.copy_from(t.data()) << lights.copy_from(light_ids.data());
+
+            if (native_rt)
+            {
+                // Preserve BVH-sorted primitive IDs: the native primitive ID
+                // indexes exactly the same material and emitter buffers.
+                std::vector<luisa::float3> v;
+                std::vector<lcompute::Triangle> ix;
+                v.reserve(geometry.triangles.size() * 3);
+                ix.reserve(geometry.triangles.size());
+
+                auto vertex = [](V p) { return luisa::make_float3(p[0], p[1], p[2]); };
+
+                for (const auto &triangle : geometry.triangles)
+                {
+                    const uint32_t first = static_cast<uint32_t>(v.size());
+                    v.push_back(vertex(triangle.a));
+                    v.push_back(vertex(triangle.b));
+                    v.push_back(vertex(triangle.c));
+                    ix.push_back({first, first + 1u, first + 2u});
+                }
+
+                vertices = gpu.create_buffer<luisa::float3>(v.size());
+                indices = gpu.create_buffer<lcompute::Triangle>(ix.size());
+                bytes += v.size() * sizeof(v[0]) + ix.size() * sizeof(ix[0]);
+
+                stream << vertices.copy_from(v.data()) << indices.copy_from(ix.data())
+                    << lcompute::synchronize();
+
+                mesh = gpu.create_mesh(vertices, indices);
+                accel = gpu.create_accel();
+                accel.emplace_back(mesh);
+                stream << mesh.build() << accel.build() << lcompute::synchronize();
+            }
+            else
+            {
+                bounds = gpu.create_buffer<luisa::float4>(b.size());
+                nodes = gpu.create_buffer<luisa::uint4>(n.size());
+                stream << bounds.copy_from(b.data()) << nodes.copy_from(n.data())
+                    << lcompute::synchronize();
+            }
         }
     };
 
@@ -88,13 +134,46 @@ namespace research
             return cast<float>(word >> 8u) * (1.f / 16777216.f);
         };
 
-        auto trace = [&](Float3 origin, Float3 direction, Float far_t) {
+        auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit = false) {
             Float best = far_t;
             UInt hit = 0xffffffffu;
+
+            if (scene.native_rt)
+            {
+                auto ray = make_ray(origin, direction, 0.f, far_t);
+
+                if (any_hit)
+                {
+                    if_(scene.accel->intersect_any(ray, {}), [&] { hit = 0u; });
+                }
+                else
+                {
+                    auto result = scene.accel->intersect(ray, {});
+                    if_(!result->miss(), [&] {
+                        hit = result.prim;
+                        best = result.committed_ray_t;
+                    });
+                }
+
+                return std::pair{best, hit};
+            }
+
+            // Precompute reciprocal direction once, rather than doing six
+            // divisions per visited node. Parallel axes retain the exact test.
+            Float3 reciprocal = make_float3(0.f);
+            for (uint32_t a = 0; a < 3; ++a)
+            {
+                if_(abs(direction[a]) >= 1e-20f, [&] {
+                    reciprocal[a] = 1.f / direction[a];
+                });
+            }
+
             UInt node = 0u;
 
             loop([&] {
                 if_(node >= nn, [&] { break_(); });
+                if (any_hit)
+                    if_(hit != 0xffffffffu, [&] { break_(); });
 
                 auto meta = nodes->read(node);
                 auto lo = boxes->read(node * 2u).xyz();
@@ -109,8 +188,8 @@ namespace research
                     if_(abs(direction[a]) < 1e-20f, [&] {
                         valid = valid & (origin[a] >= lo[a]) & (origin[a] <= hi[a]);
                     }).else_([&] {
-                        Float a0 = (lo[a] - origin[a]) / direction[a];
-                        Float a1 = (hi[a] - origin[a]) / direction[a];
+                        Float a0 = (lo[a] - origin[a]) * reciprocal[a];
+                        Float a1 = (hi[a] - origin[a]) * reciprocal[a];
 
                         near_t = max(near_t, min(a0, a1));
                         end_t = min(end_t, max(a0, a1));
@@ -142,6 +221,8 @@ namespace research
                                     best = t;
                                     hit = i;
                                 });
+                                if (any_hit)
+                                    if_(hit != 0xffffffffu, [&] { break_(); });
                             });
                         }
 
@@ -239,7 +320,7 @@ namespace research
                     Float shadow_dist = length(shadow_delta);
                     auto [st, blocker] = trace(
                         shadow_o, shadow_delta / max(shadow_dist, 1e-12f),
-                        max(shadow_dist - eps, 0.f)
+                        max(shadow_dist - eps, 0.f), true
                     );
 
                     if_(blocker == 0xffffffffu, [&] {
