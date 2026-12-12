@@ -53,9 +53,9 @@ typedef struct Nanite {
 typedef struct Reference {
     lcompute::Image<float> image;
     uint32_t spp = 0;
-    int target = 2048;
+    int target = 8;
     int per_frame = 1;
-    int depth = 8;
+    int depth = 3;
     bool paused = false;
     double milliseconds = 0.0;
 
@@ -573,6 +573,7 @@ namespace init
         config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 0u, 0u, 512u);
         config.primary_samples = env_uint("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES", 1u, 1u, 4u);
         config.reconstruct = env_uint("LUILLUMINATION_PHOTON_RECONSTRUCTION", 1u, 0u, 1u) != 0u;
+        config.direct_samples = env_uint("LUILLUMINATION_PHOTON_DIRECT_SAMPLES", 32u, 1u, 256u);
 
         std::vector<std::unique_ptr<research::Experiment>> algorithms;
         try
