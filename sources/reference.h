@@ -114,7 +114,7 @@ inline auto reference_shader(lc::Device &gpu,GpuScene &scene){
                 if_((bounce>0u)&(dot(emission,make_float3(1.f))>0.f),[&]{
                     auto delta=point-previous_point;
                     Float area=.5f*length(cross(e1,e2));
-                    Float pdf=dot(delta,delta)/(cast<float>(UInt(nl))*area*max(abs(dot(n,dir)),1e-12f));
+                    Float pdf=dot(delta,delta)/(float(nl)*area*max(abs(dot(n,dir)),1e-12f));
                     weight=power(previous_pdf,pdf);
                 });
             }
@@ -148,7 +148,7 @@ inline auto reference_shader(lc::Device &gpu,GpuScene &scene){
             }
             if_(bounce+1u>=max_depth,[&]{break_();});
             throughput*=color;
-            // Roulette is applied after NEE; continuation PDF includes its survival probability.
+            // Roulette is applied after NEE; surviving paths carry inverse survival weight.
             Float survival=1.f;
             if_(bounce>=3u,[&]{
                 survival=clamp(max(throughput.x,max(throughput.y,throughput.z)),.05f,.95f);

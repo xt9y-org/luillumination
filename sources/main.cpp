@@ -39,6 +39,15 @@ struct View {
     ~View(){window.unregister_texture(texture);}
     View(const View&)=delete;View&operator=(const View&)=delete;
 };
+struct Slot {
+    std::unique_ptr<lab::Experiment> algorithm;
+    lc::Image<float> hdr;
+    View view;
+    bool valid=false;
+    Slot(lc::Device &gpu,lc::ImGuiWindow &window,luisa::uint2 size,std::unique_ptr<lab::Experiment> a)
+        :algorithm(std::move(a)),hdr(gpu.create_image<float>(lc::PixelStorage::FLOAT4,size)),view(gpu,window,size){}
+    const char *name()const{return algorithm?algorithm->name():"Reference self-check";}
+};
 static auto make_nanite(const scene::Data &data,lc::Device &gpu,lc::Stream &stream,luisa::uint2 size){
     std::unique_ptr<nanite_scene,decltype(&nanite_scene_destroy)> builder(nanite_scene_create(),nanite_scene_destroy);
     model::check(bool(builder));
@@ -101,18 +110,24 @@ int main(int argc,char **argv){
         auto size=luisa::make_uint2(env_uint("LUILLUMINATION_WIDTH",640,16,3840),
                                    env_uint("LUILLUMINATION_HEIGHT",360,16,2160));
         auto reference=gpu.create_image<float>(lc::PixelStorage::FLOAT4,size);
-        auto candidate=gpu.create_image<float>(lc::PixelStorage::FLOAT4,size);
-        View reference_view(gpu,window,size),candidate_view(gpu,window,size),error_view(gpu,window,size),nanite_view(gpu,window,size);
+        View reference_view(gpu,window,size),error_view(gpu,window,size),nanite_view(gpu,window,size);
         auto trace=lab::reference_shader(gpu,scene);
         auto display=lab::display_shader(gpu);
         auto error=lab::error_shader(gpu);
         auto clear=gpu.compile<2>([](lc::ImageFloat out){
             out.write(lc::dispatch_id().xy(),lc::make_float4(.03f,.03f,.03f,1.f));
         });
-        auto experiment=lab::make_experiment(gpu,scene,size);
+        std::vector<std::unique_ptr<Slot>> slots;
+        // Slot zero is an independent-seed reference sanity check, not an experimental GI.
+        slots.push_back(std::make_unique<Slot>(gpu,window,size,nullptr));
+        for(auto &algorithm:lab::make_experiments(gpu,scene,size))
+            if(algorithm)slots.push_back(std::make_unique<Slot>(gpu,window,size,std::move(algorithm)));
+        int error_slot=slots.size()>1?1:0;
+        uint32_t check_spp=0;
+        bool self_check=false;
         std::unique_ptr<nanite_renderer,decltype(&nanite_destroy)> nanite(nullptr,nanite_destroy);
         lc::Shader2D<lc::Image<float>> nanite_shader;
-        bool show_nanite=false,paused=false,reference_hover=false,experiment_hover=false,candidate_valid=false;
+        bool show_nanite=false,paused=false,reference_hover=false,experiment_hover=false;
         bool have_metrics=false;std::string nanite_error_message;
         lab::Metrics metrics{};
         uint32_t spp=0,frame=0;uint64_t revision=1;
@@ -130,7 +145,8 @@ int main(int argc,char **argv){
             }
             bool reset=prev_pos.x!=camera.pos.x||prev_pos.y!=camera.pos.y||prev_pos.z!=camera.pos.z||
                        prev_yaw!=camera.yaw||prev_pitch!=camera.pitch;
-            ImGui::SetNextWindowSize({365,470},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowPos({5,345},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize({400,370},ImGuiCond_FirstUseEver);
             ImGui::Begin("Research controls");
             ImGui::Text("%s",builtin?"Cornell box":path);
             ImGui::Text("%u x %u | %.1f FPS",size.x,size.y,ImGui::GetIO().Framerate);
@@ -139,6 +155,9 @@ int main(int argc,char **argv){
             ImGui::Text("Reference: %u SPP | revision %llu",spp,(unsigned long long)revision);
             if(unsupported)ImGui::TextWrapped("Warning: %zu triangles use metallic/transparent materials; reference treats these as diffuse opaque.",unsupported);
             ImGui::Checkbox("Pause reference",&paused);
+            if(ImGui::Checkbox("Independent reference self-check",&self_check)){
+                check_spp=0;slots[0]->valid=false;have_metrics=false;
+            }
             ImGui::SliderInt("Reference SPP target",&target,1,16384);
             ImGui::SliderInt("SPP per frame",&per_frame,1,16);
             reset|=ImGui::SliderInt("Maximum path depth",&depth,1,64);
@@ -154,9 +173,9 @@ int main(int argc,char **argv){
             ImGui::Text("Yaw %.3f | pitch %.3f",camera.yaw,camera.pitch);
             ImGui::TextWrapped("Hover a render window; right mouse to look, WASD to move, Space to rise.");
             ImGui::End();
-            if(reset){spp=0;++revision;candidate_valid=false;have_metrics=false;}
+            if(reset){spp=0;check_spp=0;++revision;for(auto &slot:slots)slot->valid=false;have_metrics=false;}
             auto view=camera.view();auto f=camera.forward(),r=camera.right(),u=cross3(r,f);
-            auto clear_target=window.framebuffer();
+            auto &clear_target=window.framebuffer();
             stream << clear(clear_target).dispatch(clear_target.size());
             if(!paused&&spp<uint32_t(target)){
                 if(profile)stream.synchronize();
@@ -168,15 +187,24 @@ int main(int argc,char **argv){
                 if(profile){stream.synchronize();sync_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
                 have_metrics=false;
             }
-            if(experiment){
-                lab::Frame inputs{camera.pos,f,r,u,view.tan_half_fov_y,environment,revision,frame,candidate_seed};
-                candidate_valid=experiment->render(stream,inputs,candidate);
+            if(self_check&&!paused&&check_spp<uint32_t(target)){
+                auto &slot=*slots[0];
+                for(int i=0;i<per_frame&&check_spp<uint32_t(target);++i){
+                    stream << trace(slot.hdr,camera.pos,f,r,u,view.tan_half_fov_y,check_spp,candidate_seed,uint32_t(depth),environment).dispatch(size);
+                    ++check_spp;
+                }
+                slot.valid=true;have_metrics=false;
+            }
+            for(size_t i=1;i<slots.size();++i){
+                auto &slot=*slots[i];
+                lab::Frame inputs{camera.pos,f,r,u,view.tan_half_fov_y,environment,revision,frame,candidate_seed+uint32_t(i)*0x9e3779b9u,uint32_t(depth)};
+                slot.valid=slot.algorithm->render(stream,inputs,slot.hdr);
                 have_metrics=false;
             }
             if(spp)stream << display(reference,reference_view.display,exposure).dispatch(size);
-            if(candidate_valid)stream << display(candidate,candidate_view.display,exposure).dispatch(size);
-            if(spp&&candidate_valid)stream << error(reference,candidate,error_view.display,gain).dispatch(size);
-            ImGui::SetNextWindowSize({455,340},ImGuiCond_FirstUseEver);
+            for(auto &slot:slots)if(slot->valid)stream << display(slot->hdr,slot->view.display,exposure).dispatch(size);
+            ImGui::SetNextWindowPos({5,5},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize({620,335},ImGuiCond_FirstUseEver);
             bool ref_open=ImGui::Begin("Reference | Path tracing");
             reference_hover=ImGui::IsWindowHovered();
             if(ref_open){
@@ -184,21 +212,46 @@ int main(int argc,char **argv){
                 if(spp)image(reference_view.texture,size);else ImGui::TextUnformatted("No samples for current revision.");
             }
             ImGui::End();
-            ImGui::SetNextWindowSize({455,340},ImGuiCond_FirstUseEver);
-            bool exp_open=ImGui::Begin("Realtime | Experiment");
-            experiment_hover=ImGui::IsWindowHovered();
-            if(exp_open){
-                ImGui::TextUnformatted(experiment?experiment->name():"No experimental GI on main");
-                if(candidate_valid)image(candidate_view.texture,size);
-                else ImGui::TextWrapped("Implement research::Experiment on a new branch to provide a linear HDR image.");
+            experiment_hover=false;
+            if(slots.size()==1){
+                ImGui::SetNextWindowPos({630,5},ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize({645,335},ImGuiCond_FirstUseEver);
+                if(ImGui::Begin("Realtime | Experiment"))
+                    ImGui::TextWrapped("No experimental GI on main. Branch from this commit and register an Experiment.");
+                ImGui::End();
             }
-            ImGui::End();
-            ImGui::SetNextWindowSize({455,340},ImGuiCond_FirstUseEver);
+            for(size_t i=0;i<slots.size();++i){
+                auto &slot=*slots[i];
+                if(i==0&&!self_check)continue;
+                std::string label=(i==0?"Validation | ":i==1?"Realtime | ":"Comparison | ")+std::string(slot.name())+"###algorithm"+std::to_string(i);
+                ImGui::SetNextWindowPos(i==1?ImVec2(630,5):ImVec2(430+float(i%3)*25,355+float(i%3)*20),ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize({620,335},ImGuiCond_FirstUseEver);
+                bool opened=ImGui::Begin(label.c_str());
+                experiment_hover|=ImGui::IsWindowHovered();
+                if(opened){
+                    if(i==0)ImGui::Text("%u independent SPP (variance check only)",check_spp);
+                    if(slot.valid)image(slot.view.texture,size);
+                    else ImGui::TextUnformatted("No current output.");
+                }
+                ImGui::End();
+            }
+            ImGui::SetNextWindowPos({410,345},ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowSize({865,370},ImGuiCond_FirstUseEver);
             if(ImGui::Begin("Error | Linear HDR")){
-                if(spp&&candidate_valid){
+                if(ImGui::BeginCombo("Compared to reference",slots[error_slot]->name())){
+                    for(size_t i=0;i<slots.size();++i){
+                        if(ImGui::Selectable(slots[i]->name(),error_slot==int(i))){
+                            error_slot=int(i);have_metrics=false;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                auto &slot=*slots[error_slot];
+                if(spp&&slot.valid){
+                    stream << error(reference,slot.hdr,error_view.display,gain).dispatch(size);
                     if(ImGui::Button("Measure current images")){
                         std::vector<float4> a(size_t(size.x)*size.y),b(a.size());
-                        stream << reference.copy_to(a.data()) << candidate.copy_to(b.data()) << lc::synchronize();
+                        stream << reference.copy_to(a.data()) << slot.hdr.copy_to(b.data()) << lc::synchronize();
                         metrics=lab::compare(a.data(),b.data(),a.size());have_metrics=true;
                     }
                     if(have_metrics){
@@ -207,7 +260,7 @@ int main(int argc,char **argv){
                         ImGui::Text("Invalid pixels: %zu / %zu",metrics.invalid,metrics.valid+metrics.invalid);
                     }
                     image(error_view.texture,size);
-                }else ImGui::TextWrapped("Comparison unavailable until both renderers have valid samples of the same scene revision.");
+                }else ImGui::TextWrapped("Comparison unavailable. Enable independent reference self-check or register a candidate; both images must match the current revision.");
             }
             ImGui::End();
             if(show_nanite){
