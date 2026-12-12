@@ -70,7 +70,11 @@ void build(C_Build *b)
         snprintf(path, sizeof(path), "build/openusd-sdk/lib/%s.lib", usd_libs[i]);
         c_link_flag(app, path);
     }
-    c_link_flag(app, "build/openusd-deps/lib/tbb.lib");
+    // oneTBB's Windows headers emit /DEFAULTLIB:tbb12.lib.
+    // Explicit paths alone do not add a directory to lld-link's search path.
+    c_link_flag(app, "-Lbuild/openusd-deps/lib");
+    c_link_flag(app, "-Lbuild/openusd-sdk/lib");
+    c_link_flag(app, "build/openusd-deps/lib/tbb12.lib");
     c_link_flag(app, "build/openusd-deps/lib/tbbmalloc.lib");
 #else
     c_define(app, "LUISA_PLATFORM_UNIX=1");
