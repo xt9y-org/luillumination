@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/realtime_path.h"
+#include "sources/path_wavefront.h"
 #include <memory>
 #include <vector>
 
@@ -11,7 +12,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays;
+        bool denoise, profile_rays, wavefront;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -43,26 +44,33 @@ namespace research
             std::declval<lcompute::Device &>(), std::declval<PathBuffers &>()
         ));
 
+        lcompute::Device &gpu;
+        SoftwareScene &scene;
         PathBuffers buffers;
         Shader shader, guided_shader;
         Filter filter;
         Compose compose;
+        std::unique_ptr<PathWavefront> queued;
+        bool guides_ready = false;
         uint32_t spp = 0;
         size_t pixels;
         std::vector<luisa::uint4> readback;
         std::array<uint64_t, 4> counts{};
 
     public:
-        RealtimePathTracer(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution)
-            : buffers(gpu, resolution), shader(realtime_path_shader(gpu, scene, buffers, false)),
-              guided_shader(realtime_path_shader(gpu, scene, buffers, true)),
-              filter(spatial_filter_shader(gpu, buffers)), compose(compose_path_shader(gpu, buffers)),
+        RealtimePathTracer(lcompute::Device &device, SoftwareScene &geometry, luisa::uint2 resolution)
+            : gpu(device), scene(geometry), buffers(gpu, resolution),
+              shader(realtime_path_shader(gpu, scene, buffers, false)),
               pixels(size_t(resolution.x) * resolution.y) {}
 
         const char *name() const override { return "Path tracing"; }
         uint32_t samples() const override { return spp; }
         std::array<uint64_t, 4> ray_counts() const override { return counts; }
-        size_t working_bytes() const override { return pixels * sizeof(luisa::float4) * 9 + pixels * sizeof(luisa::uint4); }
+        size_t working_bytes() const override
+        {
+            return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
+                pixels * sizeof(luisa::uint4) + (queued ? queued->working_bytes() : 0u);
+        }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
             lcompute::Image<float> &output) override
@@ -70,14 +78,33 @@ namespace research
             // Each dispatch writes an independent frame from local sample sums.
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
-            auto &trace = frame.denoise ? guided_shader : shader;
-            auto &raw = frame.denoise ? buffers.raw : output;
+            bool denoise = frame.denoise && !frame.wavefront;
+            // Allocate and compile optional modes once, on explicit activation.
+            if (denoise && !guides_ready)
+            {
+                buffers.allocate_guides(gpu, output.size());
+                guided_shader = realtime_path_shader(gpu, scene, buffers, true);
+                filter = spatial_filter_shader(gpu, buffers);
+                compose = compose_path_shader(gpu, buffers);
+                guides_ready = true;
+            }
 
-            stream << trace(raw, frame.position, frame.forward, frame.right,
-                frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
-                frame.environment, frame.profile_rays).dispatch(output.size());
+            if (frame.wavefront)
+            {
+                if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene, buffers);
+                queued->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
+                    frame.tan_half_fov, spp, seed, frame.max_depth, frame.environment, frame.profile_rays);
+            }
+            else
+            {
+                auto &trace = denoise ? guided_shader : shader;
+                auto &raw = denoise ? buffers.raw : output;
+                stream << trace(raw, frame.position, frame.forward, frame.right,
+                    frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
+                    frame.environment, frame.profile_rays).dispatch(output.size());
+            }
 
-            if (frame.denoise)
+            if (denoise)
             {
                 float pixel_angle = 2.f * frame.tan_half_fov / float(output.size().y);
                 for (uint32_t i = 0; i < 3u; ++i)
