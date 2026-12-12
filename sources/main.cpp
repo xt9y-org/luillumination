@@ -1,7 +1,7 @@
 #include "sources/init.h"
 #include "sources/model.h"
 #include "sources/cam.h"
-#include "sources/experiment.h"
+#include "sources/restir.h"
 #include "sources/research_metrics.h"
 #include <luisa/gui/imgui_window.h>
 #define GLFW_INCLUDE_NONE
@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -273,6 +274,14 @@ namespace renderer
             ImGui::Checkbox("Synchronous integrator timings", &PROFILE);
             if (PROFILE)
                 ImGui::Text("Reference batch (CPU+GPU): %.3f ms", REFERENCE.milliseconds);
+
+            for (size_t i = 1; i < EXPERIMENTS.size(); ++i)
+            {
+                ImGui::PushID(static_cast<int>(i));
+                if (EXPERIMENTS[i]->algorithm->controls())
+                    COMPARISON.measured = false;
+                ImGui::PopID();
+            }
 
             ImGui::Text("Camera: %.3f %.3f %.3f", CAMERA->pos.x, CAMERA->pos.y, CAMERA->pos.z);
             ImGui::Text("Yaw %.3f | pitch %.3f", CAMERA->yaw, CAMERA->pitch);
@@ -732,6 +741,13 @@ namespace init
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--restir-test") == 0)
+    {
+        const bool passed = research::reservoir::self_test();
+        std::printf("ReSTIR reservoir estimator: %s\n", passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
+
     if (argc != 2 || !argv[1][0])
     {
         std::fprintf(stderr, "Usage: %s <model.usd|model.usda|model.usdc>\n", argv[0]);
