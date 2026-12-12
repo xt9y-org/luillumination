@@ -8,8 +8,6 @@ namespace research::restir
 {
     using namespace lcompute;
 
-    // Positive everywhere: a sample with zero radiance at the source may
-    // have nonzero radiance after replay at another pixel.
     static Float target(Float3 radiance)
     {
         return max(dot(radiance, make_float3(.2126f, .7152f, .0722f)), 0.f) + 1e-4f;
@@ -22,7 +20,6 @@ namespace research::restir
         x ^= x >> 15u;
         x *= 0x846ca68bu;
         x ^= x >> 16u;
-
         return x;
     }
 
@@ -31,186 +28,469 @@ namespace research::restir
         return cast<float>(hash(seed) >> 8u) * (1.f / 16777216.f);
     }
 
-    // Per pixel: seed + M (8 bytes), selected RGB + W (16 bytes).
-    // History stays at its original pixel; spatial results never feed it.
-    struct History {
-        Buffer<luisa::uint2> meta;
-        Buffer<luisa::float4> sample;
+    struct Reservoir {
+        UInt seed = 0u;
+        UInt count = 0u;
+        Float3 rgb = make_float3(0.f);
+        Float sum = 0.f;
 
-        History(Device &gpu, luisa::uint2 size)
+        void add(UInt candidate, Float3 value, Float w, UInt m, Float u)
         {
-            const size_t count = size_t(size.x) * size.y;
-            meta = gpu.create_buffer<luisa::uint2>(count);
-            sample = gpu.create_buffer<luisa::float4>(count);
+            Float weight = reservoir::merge_weight(target(value), w, cast<float>(m));
+            Float total = sum + weight;
+            if_(u * total < weight, [&] {
+                seed = candidate;
+                rgb = value;
+            });
+            sum = total;
+            count += m;
+        }
+
+        Float weight()
+        {
+            return reservoir::contribution_weight(sum, max(cast<float>(count), 1.f), target(rgb));
         }
     };
 
+    // Double-buffered geometry and direct-light reservoirs permit safe reprojection.
+    // Residual-path history is pixel-local, and spatial reuse is never fed back.
+    struct History {
+        Buffer<luisa::float4> surface, direct_sample, indirect_sample, filtered;
+        Buffer<luisa::uint2> direct_meta, indirect_meta;
+        Buffer<uint32_t> duplication;
+
+        History(Device &gpu, luisa::uint2 size)
+        {
+            size_t n = size_t(size.x) * size.y;
+            surface = gpu.create_buffer<luisa::float4>(2 * n);
+            direct_sample = gpu.create_buffer<luisa::float4>(2 * n);
+            direct_meta = gpu.create_buffer<luisa::uint2>(2 * n);
+            indirect_sample = gpu.create_buffer<luisa::float4>(n);
+            indirect_meta = gpu.create_buffer<luisa::uint2>(n);
+            duplication = gpu.create_buffer<uint32_t>(n);
+            filtered = gpu.create_buffer<luisa::float4>(2 * n);
+        }
+    };
+
+    static Float4 pack_surface(PrimarySurface &surface)
+    {
+        return make_float4(surface.position, select(-1.f, cast<float>(surface.id),
+            surface.id != 0xffffffffu));
+    }
+
+    static Float3 normal(const GpuScene &scene, Float4 surface, Float3 camera)
+    {
+        auto [a, e1, e2] = transport::read_geometry(scene, cast<uint32_t>(surface.w));
+        Float3 n = normalize(cross(e1, e2));
+        if_(dot(n, surface.xyz() - camera) > 0.f, [&] { n = -n; });
+        return n;
+    }
+
+    // Global emitter-area domain: shifting a stored light sample to a new
+    // receiver has unit domain Jacobian. Visibility and MIS are recomputed.
+    static Float3 reconnect(const GpuScene &scene, Float4 surface, Float3 camera,
+        UInt seed, UInt max_depth)
+    {
+        Float3 result = make_float3(0.f);
+        if (scene.light_count)
+        {
+            if_(surface.w >= 0.f, [&] {
+                UInt light_id = transport::sample_light(scene, uniform(seed ^ 0x37a4d931u),
+                    uniform(seed ^ 0xb5297a4du));
+                Float2 uv = make_float2(uniform(seed ^ 0x8c4d93b1u),
+                    uniform(seed ^ 0x91e10da5u));
+                result = transport::direct(scene, surface.xyz(), normal(scene, surface, camera),
+                    transport::read_color(scene, cast<uint32_t>(surface.w)),
+                    light_id, uv, max_depth > 1u);
+            });
+        }
+        return result;
+    }
+
+    static Bool compatible(const GpuScene &scene, Float4 a, Float4 b,
+        Float3 camera, Float3 other_camera, Float footprint, Float tolerance)
+    {
+        Bool good = false;
+        if_((a.w >= 0.f) & (b.w >= 0.f), [&] {
+            auto delta = b.xyz() - a.xyz();
+            Float3 na = normal(scene, a, camera);
+            Float3 nb = normal(scene, b, other_camera);
+            auto ca = transport::read_color(scene, cast<uint32_t>(a.w));
+            auto cb = transport::read_color(scene, cast<uint32_t>(b.w));
+            Float color_delta = length(ca - cb);
+            good = (dot(na, nb) > .9f) & (color_delta < .25f) &
+                (length(delta) < tolerance * footprint) &
+                (abs(dot(na, delta)) < max(.5f * footprint, 1e-4f));
+        });
+        return good;
+    }
+
+    static Float footprint(Float4 surface, Float3 camera, Float tan_fov, UInt height)
+    {
+        return max(length(surface.xyz() - camera) * 2.f * tan_fov / cast<float>(height), 1e-4f);
+    }
+
+    static Int2 reproject(Float4 surface, Float3 camera, Float3 forward,
+        Float3 right, Float3 up, Float tan_fov, UInt2 size)
+    {
+        Int2 pixel = make_int2(-1);
+        Float3 delta = surface.xyz() - camera;
+        Float z = dot(delta, forward);
+        if_((surface.w >= 0.f) & (z > 1e-5f), [&] {
+            Float sx = dot(delta, right) / (z * tan_fov);
+            Float sy = dot(delta, up) / (z * tan_fov);
+            Float x = .5f * (sx * cast<float>(size.y) + cast<float>(size.x));
+            Float y = .5f * (1.f - sy) * cast<float>(size.y);
+            // Reject before conversion to avoid overflow from grazing rays.
+            if_((x >= 0.f) & (y >= 0.f) & (x < cast<float>(size.x)) &
+                (y < cast<float>(size.y)), [&] {
+                pixel = make_int2(cast<int>(floor(x)), cast<int>(floor(y)));
+            });
+        });
+        return pixel;
+    }
+
+    static Bool inside(Int2 p, UInt2 size)
+    {
+        return (p.x >= 0) & (p.y >= 0) & (p.x < cast<int>(size.x)) &
+            (p.y < cast<int>(size.y));
+    }
+
+    static UInt linear(Int2 p, UInt2 size)
+    {
+        return cast<uint32_t>(p.x) + cast<uint32_t>(p.y) * size.x;
+    }
+
+    static Int2 partner(UInt2 xy, UInt frame)
+    {
+        Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+        UInt phase = (frame >> 1u) & 1u;
+        if_((frame & 1u) == 0u, [&] {
+            p.x += select(-1, 1, ((xy.x + phase) & 1u) == 0u);
+        }).else_([&] {
+            p.y += select(-1, 1, ((xy.y + phase) & 1u) == 0u);
+        });
+        return p;
+    }
+
     static auto temporal_shader(Device &gpu, const GpuScene &scene, History &history)
     {
-        auto &meta = history.meta;
-        auto &samples = history.sample;
+        auto &surface = history.surface;
+        auto &dm = history.direct_meta;
+        auto &ds = history.direct_sample;
+        auto &im = history.indirect_meta;
+        auto &is = history.indirect_sample;
+        auto &duplication = history.duplication;
 
         return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right,
             Float3 up, Float tan_fov, Float environment, UInt max_depth,
-            UInt frame, UInt seed, UInt reset, UInt limit) {
+            Float3 old_camera, Float3 old_forward, Float3 old_right, Float3 old_up,
+            Float old_fov, UInt frame, UInt seed, UInt reset, UInt moved,
+            UInt limit, UInt reproject_enabled, UInt duplicate_cap) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
+            UInt n = size.x * size.y;
             UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * n;
+            UInt previous = n - current;
             UInt key = hash(index ^ hash(frame + seed));
+
             UInt path_seed = hash(key ^ 0x9e3779b9u);
-            Float3 selected = sample_path(scene, xy, size, camera, forward,
-                right, up, tan_fov, path_seed, max_depth, environment);
-            UInt selected_seed = path_seed;
-            UInt count = 1u;
-            Float sum = target(selected);
+            PrimarySurface primary;
+            Float3 residual = sample_path(scene, xy, size, camera, forward,
+                right, up, tan_fov, path_seed, max_depth, environment, &primary);
+            Float4 receiver = pack_surface(primary);
+            surface->write(current + index, receiver);
 
-            if_((reset == 0u) & (limit > 1u), [&] {
-                auto previous = meta->read(index);
-                auto old = samples->read(index);
-                UInt m = min(previous.y, limit - 1u);
-                Float3 old_rgb = old.xyz();
-                Float weight = reservoir::merge_weight(target(old_rgb), old.w, cast<float>(m));
-                Float total = sum + weight;
+            Reservoir indirect;
+            indirect.add(path_seed, residual, 1.f, 1u, 0.f);
 
-                if_(uniform(key ^ 0x43f629adu) * total < weight, [&] {
-                    selected = old_rgb;
-                    selected_seed = previous.x;
-                });
-
-                sum = total;
-                count += m;
+            if_((reset == 0u) & (moved == 0u) & (limit > 1u), [&] {
+                auto old_meta = im->read(index);
+                auto old_sample = is->read(index);
+                UInt m = min(old_meta.y, limit - 1u);
+                indirect.add(old_meta.x, old_sample.xyz(), old_sample.w, m,
+                    uniform(key ^ 0x43f629adu));
             });
 
-            Float w = reservoir::contribution_weight(sum, cast<float>(count), target(selected));
+            im->write(index, make_uint2(indirect.seed, indirect.count));
+            is->write(index, make_float4(indirect.rgb, indirect.weight()));
 
-            meta->write(index, make_uint2(selected_seed, count));
-            samples->write(index, make_float4(selected, w));
+            Reservoir direct;
+            UInt light_seed = hash(key ^ 0x85ebca6bu);
+            direct.add(light_seed, reconnect(scene, receiver, camera, light_seed, max_depth),
+                1.f, 1u, 0.f);
+
+            if_((reset == 0u) & (limit > 1u), [&] {
+                Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+                if_(moved != 0u, [&] {
+                    p = reproject(receiver, old_camera, old_forward, old_right, old_up, old_fov, size);
+                });
+
+                if_(inside(p, size) & ((moved == 0u) | (reproject_enabled != 0u)), [&] {
+                    UInt old_index = linear(p, size);
+                    Bool reuse = moved == 0u;
+                    if_(moved != 0u, [&] {
+                        reuse = compatible(scene, receiver, surface->read(previous + old_index),
+                            camera, old_camera, footprint(receiver, camera, tan_fov, size.y), 3.f);
+                    });
+
+                    if_(reuse, [&] {
+                        auto old_meta = dm->read(previous + old_index);
+                        auto old_sample = ds->read(previous + old_index);
+                        UInt m = min(old_meta.y, limit - 1u);
+
+                        // Optional, sample-dependent confidence heuristic.
+                        // Disabled by default for raw estimator comparisons.
+                        if_(duplicate_cap != 0u, [&] {
+                            m = max(1u, m / max(duplication->read(old_index), 1u));
+                        });
+
+                        Float3 shifted = reconnect(scene, receiver, camera, old_meta.x, max_depth);
+                        direct.add(old_meta.x, shifted, old_sample.w, m,
+                            uniform(key ^ 0x682f3e6du));
+                    });
+                });
+            });
+
+            dm->write(current + index, make_uint2(direct.seed, direct.count));
+            ds->write(current + index, make_float4(direct.rgb, direct.weight()));
         });
     }
 
     static auto spatial_shader(Device &gpu, const GpuScene &scene, History &history)
     {
-        auto &meta = history.meta;
-        auto &samples = history.sample;
+        auto &surface = history.surface;
+        auto &dm = history.direct_meta;
+        auto &ds = history.direct_sample;
+        auto &im = history.indirect_meta;
+        auto &is = history.indirect_sample;
+        auto &duplication = history.duplication;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
-            Float3 right, Float3 up, Float tan_fov, Float environment,
-            UInt max_depth, UInt frame, UInt seed, UInt enabled) {
+            Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
+            UInt frame, UInt seed, UInt direct_enabled, UInt replay_enabled, UInt gate) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
             UInt index = xy.x + xy.y * size.x;
-            auto own = samples->read(index);
-            auto own_meta = meta->read(index);
-            Float3 selected = own.xyz();
-            Float sum = reservoir::merge_weight(target(selected), own.w,
-                cast<float>(own_meta.y));
-            UInt count = own_meta.y;
+            UInt current = (frame & 1u) * size.x * size.y;
+            UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
+            Float4 receiver = surface->read(current + index);
+            auto d = ds->read(current + index);
+            auto dmeta = dm->read(current + index);
+            auto i = is->read(index);
+            auto imeta = im->read(index);
 
-            if_(enabled != 0u, [&] {
-                // Reciprocal non-overlapping pairs; alternate axis and parity.
-                // This is a replay baseline, not Enhanced's reconnection scheme.
-                Int2 other = make_int2(cast<int>(xy.x), cast<int>(xy.y));
-                UInt phase = (frame >> 1u) & 1u;
+            Reservoir direct, indirect;
+            direct.add(dmeta.x, d.xyz(), d.w, dmeta.y, 0.f);
+            indirect.add(imeta.x, i.xyz(), i.w, imeta.y, 0.f);
 
-                if_((frame & 1u) == 0u, [&] {
-                    if_(((xy.x + phase) & 1u) == 0u, [&] {
-                        other.x += 1;
-                    }).else_([&] { other.x -= 1; });
-                }).else_([&] {
-                    if_(((xy.y + phase) & 1u) == 0u, [&] {
-                        other.y += 1;
-                    }).else_([&] { other.y -= 1; });
-                });
+            Int2 p = partner(xy, frame);
 
-                if_((other.x >= 0) & (other.y >= 0) &
-                    (other.x < cast<int>(size.x)) & (other.y < cast<int>(size.y)), [&] {
-                    UInt neighbor = cast<uint32_t>(other.x) + cast<uint32_t>(other.y) * size.x;
-                    auto incoming = meta->read(neighbor);
-                    auto old = samples->read(neighbor);
-
-                    // Identity shift in primary sample space: evaluate the
-                    // complete random path sequence at the destination pixel.
-                    Float3 shifted = sample_path(scene, xy, size, camera, forward,
-                        right, up, tan_fov, incoming.x, max_depth, environment);
-                    Float weight = reservoir::merge_weight(target(shifted), old.w,
-                        cast<float>(incoming.y));
-                    Float total = sum + weight;
-                    UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
-
-                    if_(uniform(key) * total < weight, [&] {
-                        selected = shifted;
+            if_((direct_enabled != 0u) | (replay_enabled != 0u), [&] {
+                if_(inside(p, size), [&] {
+                    UInt neighbor = linear(p, size);
+                    Bool use_direct = true;
+                    if_(gate != 0u, [&] {
+                        use_direct = compatible(scene, receiver, surface->read(current + neighbor),
+                            camera, camera, footprint(receiver, camera, tan_fov, size.y), 3.f);
                     });
 
-                    sum = total;
-                    count += incoming.y;
+                    if_((direct_enabled != 0u) & use_direct, [&] {
+                        auto incoming = dm->read(current + neighbor);
+                        auto old = ds->read(current + neighbor);
+                        Float3 shifted = reconnect(scene, receiver, camera, incoming.x, max_depth);
+                        direct.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x43f629adu));
+                    });
+
+                    // Identity primary-sample replay retains full support for
+                    // residual paths. Geometry-dependent gating is deliberately
+                    // not applied to these seed-dependent proposals.
+                    if_(replay_enabled != 0u, [&] {
+                        auto incoming = im->read(neighbor);
+                        auto old = is->read(neighbor);
+                        PrimarySurface unused;
+                        Float3 shifted = sample_path(scene, xy, size, camera, forward, right,
+                            up, tan_fov, incoming.x, max_depth, environment, &unused);
+                        indirect.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x91e10da5u));
+                    });
                 });
             });
 
-            Float w = reservoir::contribution_weight(sum, cast<float>(count), target(selected));
-            output.write(xy, make_float4(selected * w, 1.f));
+            // Local selected-seed duplication diagnostic. Count identical
+            // direct reservoir identities, never discard their raw contribution.
+            UInt duplicates = 1u;
+            for (int k = 0; k < 4; ++k)
+            {
+                Int2 q = make_int2(cast<int>(xy.x), cast<int>(xy.y)) +
+                    make_int2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0);
+                if_(inside(q, size), [&] {
+                    UInt j = linear(q, size);
+                    if_(dm->read(current + j).x == dmeta.x, [&] { duplicates += 1u; });
+                });
+            }
+            duplication->write(index, duplicates);
+
+            output.write(xy, make_float4(direct.rgb * direct.weight() +
+                indirect.rgb * indirect.weight(), 1.f));
         });
     }
 
-    class Replay final : public Experiment
+    static auto reconstruction_shader(Device &gpu, const GpuScene &scene, History &history)
+    {
+        auto &surface = history.surface;
+        auto &filtered = history.filtered;
+        auto &duplication = history.duplication;
+
+        return gpu.compile<2>([&](ImageFloat raw, ImageFloat display,
+            Float3 camera, Float tan_fov, Float3 old_camera, Float3 old_forward,
+            Float3 old_right, Float3 old_up, Float old_fov, UInt frame,
+            UInt reset, UInt moved, UInt enabled) {
+
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt n = size.x * size.y;
+            UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * n;
+            UInt previous = n - current;
+            Float4 receiver = surface->read(current + index);
+            Float radius = footprint(receiver, camera, tan_fov, size.y);
+            Float3 rgb = raw.read(xy).xyz();
+            Float3 sum = rgb;
+            Float weights = 1.f;
+
+            // Small geometry-aware spatial reconstruction; do not filter the
+            // raw image used for error measurements.
+            for (int k = 0; k < 4; ++k)
+            {
+                Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y)) +
+                    make_int2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0);
+                if_(inside(p, size), [&] {
+                    UInt j = linear(p, size);
+                    auto other = surface->read(current + j);
+                    if_(compatible(scene, receiver, other, camera, camera, radius, 2.5f), [&] {
+                        sum += .5f * raw.read(make_uint2(cast<uint32_t>(p.x), cast<uint32_t>(p.y))).xyz();
+                        weights += .5f;
+                    });
+                });
+            }
+
+            rgb = sum / weights;
+            Float count = 1.f;
+
+            if_((reset == 0u) & (enabled != 0u), [&] {
+                Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+                if_(moved != 0u, [&] {
+                    p = reproject(receiver, old_camera, old_forward, old_right, old_up, old_fov, size);
+                });
+                if_(inside(p, size), [&] {
+                    UInt j = linear(p, size);
+                    if_(compatible(scene, receiver, surface->read(previous + j),
+                        camera, old_camera, radius, 3.f), [&] {
+                        auto old = filtered->read(previous + j);
+                        Float cap = 16.f / cast<float>(max(duplication->read(index), 1u));
+                        count = min(old.w + 1.f, cap);
+                        rgb = old.xyz() + (rgb - old.xyz()) / max(count, 1.f);
+                    });
+                });
+            });
+
+            filtered->write(current + index, make_float4(rgb, count));
+            display.write(xy, make_float4(rgb, 1.f));
+        });
+    }
+
+    class Hybrid final : public Experiment
     {
         History history;
         using TemporalShader = decltype(temporal_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using SpatialShader = decltype(spatial_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
+        using ReconstructionShader = decltype(reconstruction_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
 
         TemporalShader temporal;
         SpatialShader spatial;
+        ReconstructionShader reconstruct;
+        Image<float> display;
         luisa::uint2 size;
-        uint64_t revision = 0;
+        Frame previous{};
         bool dirty = true;
         bool temporal_reuse = true;
-        bool spatial_reuse = true;
+        bool direct_reuse = true;
+        bool indirect_replay = false;
+        bool compatibility = true;
+        bool reprojection = true;
+        bool duplication_cap = false;
+        bool reconstruction = true;
         int history_limit = 16;
 
     public:
 
-        Replay(Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
+        Hybrid(Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
             : history(gpu, resolution),
               temporal(temporal_shader(gpu, scene, history)),
               spatial(spatial_shader(gpu, scene, history)),
+              reconstruct(reconstruction_shader(gpu, scene, history)),
+              display(gpu.create_image<float>(PixelStorage::FLOAT4, resolution)),
               size(resolution)
         {
         }
 
         const char *name() const override
         {
-            return "ReSTIR PT | Full-path replay baseline";
+            return "ReSTIR | Direct reconnection + residual replay";
+        }
+
+        Image<float> *display_image() override
+        {
+            return reconstruction ? &display : nullptr;
         }
 
         bool controls() override
         {
-            ImGui::SeparatorText("ReSTIR replay");
-            bool changed = ImGui::Checkbox("Temporal reuse", &temporal_reuse);
-            changed |= ImGui::Checkbox("Spatial replay", &spatial_reuse);
+            ImGui::SeparatorText("ReSTIR hybrid");
+            bool changed = ImGui::Checkbox("Temporal reservoirs", &temporal_reuse);
+            changed |= ImGui::Checkbox("Direct spatial reconnection", &direct_reuse);
+            changed |= ImGui::Checkbox("Residual spatial replay (slow)", &indirect_replay);
+            changed |= ImGui::Checkbox("Surface compatibility", &compatibility);
+            changed |= ImGui::Checkbox("Direct temporal reprojection", &reprojection);
+            changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
+            changed |= ImGui::Checkbox("Reconstructed display", &reconstruction);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("Reservoirs: %.2f MiB", size_t(size.x) * size.y * 24. / 1048576.);
+            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 156. / 1048576.);
             dirty |= changed;
             return changed;
         }
 
         bool render(Stream &stream, const Frame &frame, Image<float> &output) override
         {
-            const uint32_t reset = dirty || revision != frame.revision;
-            revision = frame.revision;
-            dirty = false;
+            uint32_t reset = dirty || previous.transport_revision != frame.transport_revision;
+            uint32_t moved = previous.revision != frame.revision;
+            uint32_t limit = temporal_reuse ? uint32_t(history_limit) : 1u;
 
             stream << temporal(frame.position, frame.forward, frame.right,
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
-                frame.frame, frame.seed, reset,
-                temporal_reuse ? uint32_t(history_limit) : 1u).dispatch(size);
+                previous.position, previous.forward, previous.right, previous.up,
+                previous.tan_half_fov, frame.frame, frame.seed, reset, moved,
+                limit, uint32_t(reprojection), uint32_t(duplication_cap)).dispatch(size);
 
             stream << spatial(output, frame.position, frame.forward, frame.right,
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
-                frame.frame, frame.seed, uint32_t(spatial_reuse)).dispatch(size);
+                frame.frame, frame.seed, uint32_t(direct_reuse),
+                uint32_t(indirect_replay), uint32_t(compatibility)).dispatch(size);
 
+            if (reconstruction)
+                stream << reconstruct(output, display, frame.position, frame.tan_half_fov,
+                    previous.position, previous.forward, previous.right, previous.up,
+                    previous.tan_half_fov, frame.frame, reset, moved,
+                    uint32_t(reprojection)).dispatch(size);
+
+            previous = frame;
+            dirty = false;
             return true;
         }
     };
@@ -222,7 +502,7 @@ namespace research
         lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 size)
     {
         std::vector<std::unique_ptr<Experiment>> experiments;
-        experiments.push_back(std::make_unique<restir::Replay>(gpu, scene, size));
+        experiments.push_back(std::make_unique<restir::Hybrid>(gpu, scene, size));
         return experiments;
     }
 }

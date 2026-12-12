@@ -187,7 +187,7 @@ namespace renderer
 
     static size_t TRIANGLES = 0, NODES = 0, UNSUPPORTED = 0;
     static uint32_t FRAME = 0, CHECK_SPP = 0;
-    static uint64_t REVISION = 1;
+    static uint64_t REVISION = 1, TRANSPORT_REVISION = 1;
     static constexpr uint32_t REFERENCE_SEED = 0x9d872b31u;
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
@@ -201,8 +201,9 @@ namespace renderer
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
-    static void reset()
+    static void reset(bool camera_only = false)
     {
+        if (!camera_only) ++TRANSPORT_REVISION;
         REFERENCE.spp = 0;
         CHECK_SPP = 0;
         ++REVISION;
@@ -227,7 +228,7 @@ namespace renderer
 
         if (pos.x != CAMERA->pos.x || pos.y != CAMERA->pos.y ||
             pos.z != CAMERA->pos.z || yaw != CAMERA->yaw || pitch != CAMERA->pitch)
-            reset();
+            reset(true);
     }
 
     static void controls()
@@ -305,7 +306,7 @@ namespace renderer
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
+            REVISION, TRANSPORT_REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
         };
     }
 
@@ -448,7 +449,10 @@ namespace renderer
 
                 if (experiment.valid)
                 {
-                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
+                    auto *display = experiment.algorithm ? experiment.algorithm->display_image() : nullptr;
+                    if (display)
+                        ImGui::TextUnformatted("Reconstructed display | error uses raw HDR");
+                    init::STREAM << shader.dispatch(display ? *display : experiment.image, EXPOSURE);
                     image(shader);
                 }
                 else ImGui::TextUnformatted("No current output.");
@@ -753,7 +757,7 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && std::strcmp(argv[1], "--restir-test") == 0)
     {
-        const bool passed = research::reservoir::self_test();
+        const bool passed = research::reservoir::self_test() && research::light_alias_test();
         std::printf("ReSTIR reservoir estimator: %s\n", passed ? "PASS" : "FAIL");
         return passed ? 0 : 1;
     }
