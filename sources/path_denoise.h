@@ -9,10 +9,18 @@ namespace research
         lcompute::Image<float> raw, primary, position, normal, albedo;
         lcompute::Image<float> direct[2], indirect[2];
         lcompute::Buffer<luisa::uint4> counters;
+        size_t counter_capacity = 1u;
 
-        PathBuffers(lcompute::Device &gpu, luisa::uint2 size)
+        explicit PathBuffers(lcompute::Device &gpu)
         {
-            counters = gpu.create_buffer<luisa::uint4>(size_t(size.x) * size.y);
+            counters = gpu.create_buffer<luisa::uint4>(1u);
+        }
+
+        void allocate_counters(lcompute::Device &gpu, size_t count)
+        {
+            if (count <= counter_capacity) return;
+            counters = gpu.create_buffer<luisa::uint4>(count);
+            counter_capacity = count;
         }
 
         void allocate_guides(lcompute::Device &gpu, luisa::uint2 size)
