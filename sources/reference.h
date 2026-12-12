@@ -171,20 +171,24 @@ inline auto reference_shader(lc::Device &gpu,GpuScene &scene){
         });
     });
 }
-inline auto display_shader(lc::Device &gpu){
-    using namespace lc;
-    return gpu.compile<2>([](ImageFloat source,ImageFloat output,Float exposure){
-        auto xy=dispatch_id().xy();auto rgb=max(source.read(xy).xyz()*exp2(exposure),make_float3(0.f));
-        rgb=rgb/(1.f+rgb); // identical Reinhard display mapping for every integrator
-        output.write(xy,make_float4(pow(rgb,make_float3(1.f/2.2f)),1.f));
-    });
-}
-inline auto error_shader(lc::Device &gpu){
-    using namespace lc;
-    return gpu.compile<2>([](ImageFloat reference,ImageFloat candidate,ImageFloat output,Float gain){
-        auto xy=dispatch_id().xy();auto a=reference.read(xy).xyz(),b=candidate.read(xy).xyz();
-        auto d=abs(a-b);Float e=clamp(max(d.x,max(d.y,d.z))*gain,0.f,1.f);
-        output.write(xy,make_float4(e,e*e,0.f,1.f));
-    });
-}
+    static void display(lc::ImageFloat output, lc::ImageFloat source, lc::Float exposure)
+    {
+        using namespace lc;
+        auto xy = dispatch_id().xy();
+        Float3 rgb = max(source.read(xy).xyz() * exp2(exposure), make_float3(0.f));
+        rgb = rgb / (1.f + rgb);
+
+        output.write(xy, make_float4(pow(rgb, make_float3(1.f / 2.2f)), 1.f));
+    }
+
+    static void error(lc::ImageFloat output, lc::ImageFloat reference,
+        lc::ImageFloat candidate, lc::Float gain)
+    {
+        using namespace lc;
+        auto xy = dispatch_id().xy();
+        auto d = abs(reference.read(xy).xyz() - candidate.read(xy).xyz());
+        Float e = clamp(max(d.x, max(d.y, d.z)) * gain, 0.f, 1.f);
+
+        output.write(xy, make_float4(e, e * e, 0.f, 1.f));
+    }
 }

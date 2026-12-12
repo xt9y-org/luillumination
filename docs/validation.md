@@ -15,14 +15,14 @@ The reference is the authority for comparing experimental estimators, but it is 
 
 USD constant emissiveColor is imported from UsdPreviewSurface. Textures, USD light prims, transparency, dielectric and glossy BSDFs, directional normal maps and participating media are not implemented in the reference. Imported metallic and transparent materials are currently treated as opaque diffuse and reported in the UI. Do not use this baseline for general material-accuracy claims.
 
-The exact-triangle BVH expands instances: LUILLUMINATION_MAX_TRIANGLES defaults to 1000000, can be raised to at most 10000000 at the operator's own memory risk. This cap is checked after USD import, so the USD importer itself may allocate significant memory for a large scene. Future work requires shared BLAS/TLAS, instance-aware materials and independent ray-tracing residency.
+The exact-triangle BVH expands instances: LUILLUMINATION_MAX_TRIANGLES defaults to 4000000, can be raised to at most 10000000 at the operator's own memory risk. This cap is checked after USD import, so the USD importer itself may allocate significant memory for a large scene. Future work requires shared BLAS/TLAS, instance-aware materials and independent ray-tracing residency.
 
 ## Validation gate before ReSTIR research
 
-1. Build on Windows/Vulkan and macOS/MoltenVK. Confirm Cornell renders and the GPU backend compiles all kernels.
+1. Build on Windows/Vulkan and macOS/MoltenVK. Confirm Sponza renders and the GPU backend compiles all kernels.
 2. Check camera resets, independent seed self-check, pause, depth changes, and zero-error comparison of identical HDR images.
 3. Validate BVH intersections against brute-force intersections with random rays, edge cases, and transformed instances.
-4. Compare Cornell against a trusted offline renderer using identical geometry/materials/emission/camera; verify convergence across seeds, energy and depth.
+4. Compare Sponza against a trusted offline renderer using identical geometry/materials/emission/camera; verify convergence across seeds, energy and depth.
 5. Add and independently validate physically based BSDFs, textures, normals, light import, and suitable reference scenes before claiming complete material support.
 6. Measure synchronized integrator timings separately (CPU+GPU wall-clock, not GPU timestamps), then add native GPU timestamps for reliable profiling. Benchmark memory and traversal on both target GPUs; do not assume real-time performance.
 7. For candidate research, freeze a high-SPP reference, keep camera/resolution/environment/transport contract fixed, and compare HDR MSE/RMSE, relative RMSE, bias, temporal stability, invalid pixels, and frame time. Repeat across independent seeds.

@@ -9,10 +9,10 @@ The build follows the existing Luisa project's C BuildSystem (cbuild) and pinned
 ```sh
 git clone --recursive https://github.com/xt9y-org/luillumination.git
 cd luillumination
-c build run
+c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 ```
 
-By default the lab loads a procedural Cornell box; no model download is required. The initial resolution is 640x360; the window is 1280x720. Use WASD, right mouse look and Space to rise while hovering a render viewport. Independent reference self-check enables the error window without an experimental algorithm.
+Sponza is the reference scene. Supply the USD model path as the executable's only argument. There is no built-in scene, default model path, or scene environment-variable fallback. The Sponza assets must be present locally. The initial resolution is 640x360; the window is 1280x720. Use WASD, right mouse look and Space to rise while hovering a render viewport. Independent reference self-check enables the error window without an experimental algorithm.
 
 ```sh
 LUILLUMINATION_WIDTH=1280 LUILLUMINATION_HEIGHT=720 c build run
@@ -28,7 +28,7 @@ The first build also configures/builds the dependency SDKs. macOS accepts LUISA_
 - **Comparison | ...:** independent additional algorithms, each with its own HDR image and history.
 - **Error | Linear HDR:** selected candidate versus current reference; absolute-error heatmap, explicit readback of MSE/RMSE, normalized RMSE, signed RGB energy bias and nonfinite pixel count. No comparison across different camera/scene revisions.
 - **Research controls:** synchronized camera, environment, exposure, reference sample budget, and optional synchronized CPU+GPU timing.
-- **Nanite | Cluster visibility:** optional virtual-geometry preview from the same imported/procedural source geometry.
+- **Nanite | Cluster visibility:** optional virtual-geometry preview from the same USD source geometry.
 
 ## Branch policy
 
@@ -46,4 +46,4 @@ Do not change reference transport to improve the appearance or benchmark numbers
 
 Initial source implementation, **not yet compiled or GPU-validated**. The baseline uses original triangles and a software BVH, Lambertian reflection, two-sided triangle emission, next-event estimation, power-heuristic MIS, Russian roulette, constant environment radiance, and progressive FP32 accumulation. No temporal reuse, GI caches, reservoir sampling, denoising, or upscaling.
 
-Nanite/OpenUSD were imported from xt9y/luisa main at 04c046c40a62d4753ff0ff9e38375792ebb5113f, rather than its experimental nanite-p0-runtime branch. The current exact-triangle reference flattens mesh instances and enforces a default limit of 1,000,000 triangles; it is not a large-world ray-streaming solution. The Nanite preview does not supply reference intersections. See docs/openusd.md for the inherited importer notes.
+Nanite/OpenUSD were imported from xt9y/luisa main at 04c046c40a62d4753ff0ff9e38375792ebb5113f, rather than its experimental nanite-p0-runtime branch. The current exact-triangle reference flattens mesh instances and enforces a default limit of 4,000,000 triangles; it is not a large-world ray-streaming solution. The Nanite preview does not supply reference intersections. See docs/openusd.md for the inherited importer notes.

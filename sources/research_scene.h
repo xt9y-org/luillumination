@@ -19,51 +19,10 @@ inline float dot(V a,V b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
 inline V lower(V a,V b){return {std::min(a[0],b[0]),std::min(a[1],b[1]),std::min(a[2],b[2])};}
 inline V upper(V a,V b){return {std::max(a[0],b[0]),std::max(a[1],b[1]),std::max(a[2],b[2])};}
 inline bool finite(V a){return std::isfinite(a[0])&&std::isfinite(a[1])&&std::isfinite(a[2]);}
-inline constexpr std::array<float,12> identity{1,0,0,0,0,1,0,0,0,0,1,0};
 inline V point(const std::array<float,12>& m,V p){
     return {m[0]*p[0]+m[1]*p[1]+m[2]*p[2]+m[3],
             m[4]*p[0]+m[5]*p[1]+m[6]*p[2]+m[7],
             m[8]*p[0]+m[9]*p[1]+m[10]*p[2]+m[11]};
-}
-inline uint32_t material(scene::Data &s,V color,V emission={0,0,0}){
-    scene::Material m;
-    m.base_color={color[0],color[1],color[2],1};
-    m.emission=emission;
-    s.materials.push_back(m);
-    return uint32_t(s.materials.size()-1);
-}
-inline void quad(scene::Data &s,uint32_t m,V a,V b,V c,V d){
-    scene::Mesh mesh;
-    mesh.material_id=m;
-    for(V p:{a,b,c,d}) mesh.positions.insert(mesh.positions.end(),p.begin(),p.end());
-    mesh.indices={0,1,2,0,2,3};
-    s.instances.push_back({uint32_t(s.meshes.size()),identity});
-    s.meshes.push_back(std::move(mesh));
-}
-inline void box(scene::Data &s,uint32_t m,V lo,V hi){
-    auto [x,y,z]=lo; auto [X,Y,Z]=hi;
-    quad(s,m,{x,y,z},{X,y,z},{X,y,Z},{x,y,Z});
-    quad(s,m,{x,Y,z},{x,Y,Z},{X,Y,Z},{X,Y,z});
-    quad(s,m,{x,y,z},{x,Y,z},{X,Y,z},{X,y,z});
-    quad(s,m,{x,y,Z},{X,y,Z},{X,Y,Z},{x,Y,Z});
-    quad(s,m,{x,y,z},{x,y,Z},{x,Y,Z},{x,Y,z});
-    quad(s,m,{X,y,z},{X,Y,z},{X,Y,Z},{X,y,Z});
-}
-inline scene::Data cornell(){
-    scene::Data s;
-    auto white=material(s,{.73f,.73f,.73f});
-    auto red=material(s,{.65f,.05f,.05f});
-    auto green=material(s,{.12f,.55f,.15f});
-    auto light=material(s,{0,0,0},{16,14,11});
-    quad(s,white,{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1});
-    quad(s,white,{-1,2,-1},{-1,2,1},{1,2,1},{1,2,-1});
-    quad(s,white,{-1,0,-1},{-1,2,-1},{1,2,-1},{1,0,-1});
-    quad(s,red,{-1,0,-1},{-1,0,1},{-1,2,1},{-1,2,-1});
-    quad(s,green,{1,0,-1},{1,2,-1},{1,2,1},{1,0,1});
-    quad(s,light,{-.32f,1.995f,-.35f},{.32f,1.995f,-.35f},{.32f,1.995f,.25f},{-.32f,1.995f,.25f});
-    box(s,white,{-.77f,0,-.55f},{-.13f,1.15f,.12f});
-    box(s,white,{.12f,0,.03f},{.75f,.63f,.73f});
-    return s;
 }
 struct Triangle {
     V a,b,c,color,emission;
@@ -102,7 +61,7 @@ struct Geometry {
         nodes[id].escape=uint32_t(nodes.size());
         return id;
     }
-    explicit Geometry(const scene::Data &s,size_t limit=1000000){
+    explicit Geometry(const scene::Data &s,size_t limit=4000000){
         if(!limit||limit>10000000)throw std::runtime_error("Invalid reference triangle limit");
         for(const auto &i:s.instances){
             if(i.mesh_id>=s.meshes.size())throw std::runtime_error("Invalid mesh ID");
