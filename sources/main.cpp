@@ -754,9 +754,15 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && std::strcmp(argv[1], "--restir-test") == 0)
     {
-        const bool passed = research::reservoir::self_test() && research::light_alias_test();
-        std::printf("ReSTIR reservoir estimator: %s\n", passed ? "PASS" : "FAIL");
-        return passed ? 0 : 1;
+        const bool ris = research::reservoir::self_test();
+        const bool pair = research::reservoir::pair_test();
+        const bool ownership = research::reservoir::pair_ownership_test();
+        const bool lights = research::light_alias_test();
+        std::printf("Reservoir RIS: %s\n", ris ? "PASS" : "FAIL");
+        std::printf("Partial-domain pair MIS: %s\n", pair ? "PASS" : "FAIL");
+        std::printf("Reciprocal pair ownership: %s\n", ownership ? "PASS" : "FAIL");
+        std::printf("Emitter alias sampling: %s\n", lights ? "PASS" : "FAIL");
+        return ris && pair && ownership && lights ? 0 : 1;
     }
 
     if (argc != 2 || !argv[1][0])

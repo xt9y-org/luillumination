@@ -53,7 +53,7 @@ namespace research::restir
     };
 
     // Double-buffered geometry and direct-light reservoirs permit safe reprojection.
-    // Residual-path history is pixel-local, and spatial reuse is never fed back.
+    // Direct spatial reservoirs persist across frames; residual history is pixel-local.
     struct History {
         Buffer<luisa::float4> surface, direct_sample, final_direct_sample, indirect_sample;
         Buffer<luisa::float4> fresh, endpoint, suffix, paired;
@@ -257,14 +257,14 @@ namespace research::restir
             if_((own.density > 0.f) & (reverse.density > 0.f) &
                 (own.side * reverse.side > 0.f), [&] {
                 Float3 emission = transport::read_light(scene, cast<uint32_t>(receiver.w)).xyz();
-                Float balance = own.density / (own.density + reverse.density);
+                Float balance = reservoir::balance(own.density, reverse.density);
                 result = emission + (own_value - emission) * balance;
                 other_result += reverse.value * (1.f - balance);
             });
 
             if_((source.density > 0.f) & (shifted.density > 0.f) &
                 (source.side * shifted.side > 0.f), [&] {
-                Float balance = shifted.density / (source.density + shifted.density);
+                Float balance = reservoir::balance(shifted.density, source.density);
                 result += shifted.value * balance;
                 Float3 emission = transport::read_light(scene, cast<uint32_t>(other.w)).xyz();
                 other_result -= (incoming_value - emission) * balance;

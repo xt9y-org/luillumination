@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 
 namespace research::reservoir
 {
@@ -17,6 +19,91 @@ namespace research::reservoir
     static constexpr auto contribution_weight(const A &sum, const B &count, const C &target)
     {
         return sum / (count * target);
+    }
+
+    template<typename A, typename B>
+    static constexpr auto balance(const A &target_density, const B &other_density)
+    {
+        return target_density / (target_density + other_density);
+    }
+
+    // Exhaustively enumerate two proposals with partial overlap. The third
+    // and fourth endpoints are exclusive to one receiver; the fifth has
+    // incompatible orientation and must not be shared even though visible.
+    static bool pair_test()
+    {
+        constexpr std::array<double, 5> a{.10, .25, .40, 0., .25};
+        constexpr std::array<double, 5> b{.35, .15, 0., .30, .20};
+        constexpr std::array<double, 5> fa{.2, 8., 1., 0., 4.};
+        constexpr std::array<double, 5> fb{2., .1, 0., 6., 3.};
+        double expected_a = 0., expected_b = 0.;
+        double actual_a = 0., actual_b = 0.;
+
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            expected_a += a[i] * fa[i];
+            expected_b += b[i] * fb[i];
+            for (size_t j = 0; j < b.size(); ++j)
+            {
+                double va = fa[i], vb = fb[j];
+                if (i < 2)
+                {
+                    double w = balance(a[i], b[i]);
+                    va *= w;
+                    vb += fb[i] * (1. - w);
+                }
+                if (j < 2)
+                {
+                    double w = balance(a[j], b[j]);
+                    va += fa[j] * w;
+                    vb -= fb[j] * w;
+                }
+                actual_a += a[i] * b[j] * va;
+                actual_b += a[i] * b[j] * vb;
+            }
+        }
+
+        return std::abs(actual_a - expected_a) < 1e-10 &&
+            std::abs(actual_b - expected_b) < 1e-10;
+    }
+
+    static bool pair_ownership_test()
+    {
+        for (int w = 1; w <= 19; ++w)
+        for (int h = 1; h <= 19; ++h)
+        for (int phase = 0; phase < 4; ++phase)
+        {
+            std::array<uint32_t, 361> writes{};
+            auto partner = [&](int x, int y) {
+                int parity = phase >> 1;
+                if ((phase & 1) == 0) x += ((x + parity) & 1) ? -1 : 1;
+                else y += ((y + parity) & 1) ? -1 : 1;
+                return std::array<int, 2>{x, y};
+            };
+
+            for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                auto p = partner(x, y);
+                int i = x + y * w;
+                if (p[0] < 0 || p[1] < 0 || p[0] >= w || p[1] >= h)
+                    ++writes[i];
+                else
+                {
+                    int j = p[0] + p[1] * w;
+                    if (partner(p[0], p[1]) != std::array<int, 2>{x, y}) return false;
+                    if (i < j)
+                    {
+                        ++writes[i];
+                        ++writes[j];
+                    }
+                }
+            }
+
+            for (int i = 0; i < w * h; ++i)
+                if (writes[i] != 1) return false;
+        }
+        return true;
     }
 
     // Exhaustive finite-domain test of RIS followed by cross-domain replay.
