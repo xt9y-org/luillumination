@@ -196,6 +196,7 @@ namespace renderer
     static int CANDIDATE_SPP = 16;
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
     static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
+    static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -282,6 +283,10 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial light hierarchy", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
+            if (ImGui::Checkbox("Solid-angle emitter sampling", &SOLID_ANGLE))
+                COMPARISON.measured = false;
+            if (ImGui::Checkbox("Environment NEE", &ENVIRONMENT_NEE))
+                COMPARISON.measured = false;
             if (ImGui::Checkbox("Adaptive SPP budget (independent pilot)", &ADAPTIVE))
             {
                 if (ADAPTIVE) WAVEFRONT = false;
@@ -326,7 +331,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT, HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER
+            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT, HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE
         };
     }
 
