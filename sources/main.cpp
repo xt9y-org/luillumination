@@ -44,6 +44,7 @@ struct Slot {
     lc::Image<float> hdr;
     View view;
     bool valid=false;
+    double synchronized_ms=0.;
     Slot(lc::Device &gpu,lc::ImGuiWindow &window,luisa::uint2 size,std::unique_ptr<lab::Experiment> a)
         :algorithm(std::move(a)),hdr(gpu.create_image<float>(lc::PixelStorage::FLOAT4,size)),view(gpu,window,size){}
     const char *name()const{return algorithm?algorithm->name():"Reference self-check";}
@@ -130,6 +131,7 @@ int main(int argc,char **argv){
         bool show_nanite=false,paused=false,reference_hover=false,experiment_hover=false;
         bool have_metrics=false;std::string nanite_error_message;
         lab::Metrics metrics{};
+        uint32_t measured_frame=0,measured_spp=0;
         uint32_t spp=0,frame=0;uint64_t revision=1;
         int target=2048,depth=8,per_frame=1;
         float exposure=0.f,gain=2.f,environment=builtin?0.f:.3f,lod=1.f;
@@ -167,7 +169,7 @@ int main(int argc,char **argv){
             reset|=ImGui::Button("Reset reference and experiment");
             ImGui::Checkbox("Nanite geometry preview",&show_nanite);
             if(ImGui::SliderFloat("Nanite LOD",&lod,.5f,16.f)&&nanite)nanite_set_lod_pixels(nanite.get(),lod);
-            ImGui::Checkbox("Synchronous reference timing",&profile);
+            ImGui::Checkbox("Synchronous integrator timings",&profile);
             if(profile)ImGui::Text("Reference batch (CPU+GPU): %.3f ms",sync_ms);
             ImGui::Text("Camera: %.3f %.3f %.3f",camera.pos.x,camera.pos.y,camera.pos.z);
             ImGui::Text("Yaw %.3f | pitch %.3f",camera.yaw,camera.pitch);
@@ -185,21 +187,25 @@ int main(int argc,char **argv){
                     ++spp;
                 }
                 if(profile){stream.synchronize();sync_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
-                have_metrics=false;
             }
             if(self_check&&!paused&&check_spp<uint32_t(target)){
                 auto &slot=*slots[0];
+                if(profile)stream.synchronize();
+                auto start=std::chrono::steady_clock::now();
                 for(int i=0;i<per_frame&&check_spp<uint32_t(target);++i){
                     stream << trace(slot.hdr,camera.pos,f,r,u,view.tan_half_fov_y,check_spp,candidate_seed,uint32_t(depth),environment).dispatch(size);
                     ++check_spp;
                 }
-                slot.valid=true;have_metrics=false;
+                slot.valid=true;
+                if(profile){stream.synchronize();slot.synchronized_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
             }
             for(size_t i=1;i<slots.size();++i){
                 auto &slot=*slots[i];
                 lab::Frame inputs{camera.pos,f,r,u,view.tan_half_fov_y,environment,revision,frame,candidate_seed+uint32_t(i)*0x9e3779b9u,uint32_t(depth)};
+                if(profile)stream.synchronize();
+                auto start=std::chrono::steady_clock::now();
                 slot.valid=slot.algorithm->render(stream,inputs,slot.hdr);
-                have_metrics=false;
+                if(profile){stream.synchronize();slot.synchronized_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();}
             }
             if(spp)stream << display(reference,reference_view.display,exposure).dispatch(size);
             for(auto &slot:slots)if(slot->valid)stream << display(slot->hdr,slot->view.display,exposure).dispatch(size);
@@ -230,6 +236,7 @@ int main(int argc,char **argv){
                 experiment_hover|=ImGui::IsWindowHovered();
                 if(opened){
                     if(i==0)ImGui::Text("%u independent SPP (variance check only)",check_spp);
+                    if(profile)ImGui::Text("Synchronized batch (CPU+GPU): %.3f ms",slot.synchronized_ms);
                     if(slot.valid)image(slot.view.texture,size);
                     else ImGui::TextUnformatted("No current output.");
                 }
@@ -253,8 +260,10 @@ int main(int argc,char **argv){
                         std::vector<float4> a(size_t(size.x)*size.y),b(a.size());
                         stream << reference.copy_to(a.data()) << slot.hdr.copy_to(b.data()) << lc::synchronize();
                         metrics=lab::compare(a.data(),b.data(),a.size());have_metrics=true;
+                        measured_frame=frame;measured_spp=spp;
                     }
                     if(have_metrics){
+                        ImGui::Text("Measured frame %u | reference %u SPP",measured_frame,measured_spp);
                         ImGui::Text("RMSE %.6g | MSE %.6g",metrics.rmse,metrics.mse);
                         ImGui::Text("Relative RMSE %.3f%% | bias %.3f%%",metrics.relative_rmse*100.,metrics.relative_bias*100.);
                         ImGui::Text("Invalid pixels: %zu / %zu",metrics.invalid,metrics.valid+metrics.invalid);

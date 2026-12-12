@@ -35,7 +35,6 @@ inline uint32_t material(scene::Data &s,V color,V emission={0,0,0}){
 inline void quad(scene::Data &s,uint32_t m,V a,V b,V c,V d){
     scene::Mesh mesh;
     mesh.material_id=m;
-    mesh.double_sided=true;
     for(V p:{a,b,c,d}) mesh.positions.insert(mesh.positions.end(),p.begin(),p.end());
     mesh.indices={0,1,2,0,2,3};
     s.instances.push_back({uint32_t(s.meshes.size()),identity});
