@@ -37,22 +37,73 @@ execute_process(
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 
-# Catch incomplete indexes or missing core dependency sources before CMake.
-foreach(required
-        CMakeLists.txt
-        src/ext/glfw/CMakeLists.txt
-        src/ext/reproc/CMakeLists.txt
-        src/ext/yyjson/src/yyjson.c
-        src/ext/yyjson/src/yyjson.h
-        src/ext/xxHash/xxhash.h
-        src/ext/imgui/imgui.cpp
-        src/ext/spirv-headers/include/spirv/unified1/spirv.h
-        src/ext/glslang/CMakeLists.txt
-        src/ext/SPIRV-Tools/CMakeLists.txt)
-    if(NOT EXISTS "${source}/${required}")
-        message(FATAL_ERROR "Incomplete dependency after repair: ${source}/${required}")
+# A missing source may be absent from the index entirely (or excluded by
+# sparse checkout), in which case the deletion scan above cannot see it.
+# Re-checkout only affected vendor modules, at their pinned gitlink revision.
+function(require_dependency dependency required)
+    set(directory "${source}/${dependency}")
+    if(EXISTS "${directory}/${required}")
+        return()
     endif()
-endforeach()
+
+    message(STATUS "Re-checking incomplete LuisaCompute dependency: ${dependency}")
+
+    # Do not destroy modified or untracked vendor files during recovery.
+    execute_process(
+        COMMAND git -C "${directory}" diff --quiet --diff-filter=ACMRTUXB --ignore-submodules=all --
+        RESULT_VARIABLE worktree_result)
+    execute_process(
+        COMMAND git -C "${directory}" diff --cached --quiet --ignore-submodules=all HEAD --
+        RESULT_VARIABLE index_result)
+    execute_process(
+        COMMAND git -C "${directory}" ls-files --others --exclude-standard
+        OUTPUT_VARIABLE untracked
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+
+    if(NOT worktree_result EQUAL 0 OR NOT index_result EQUAL 0 OR NOT untracked STREQUAL "")
+        message(FATAL_ERROR
+            "Cannot automatically repair ${directory}: local changes or staged changes detected. "
+            "Preserve your changes before checking out the pinned dependency again.")
+    endif()
+
+    execute_process(
+        COMMAND git -C "${directory}" config --bool core.sparseCheckout
+        RESULT_VARIABLE sparse_result
+        OUTPUT_VARIABLE sparse
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(sparse_result EQUAL 0 AND sparse STREQUAL "true")
+        execute_process(
+            COMMAND git -C "${directory}" sparse-checkout disable
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+
+    execute_process(
+        COMMAND git
+            -c "url.https://github.com/KhronosGroup/SPIRV-Headers.git.insteadOf=https://github.com/LuisaGroup/SPIRV-Headers.git"
+            submodule update --init --checkout --force -- "${dependency}"
+        WORKING_DIRECTORY "${source}"
+        COMMAND_ERROR_IS_FATAL ANY)
+
+    if(NOT EXISTS "${directory}/${required}")
+        message(FATAL_ERROR
+            "Pinned dependency checkout did not produce ${directory}/${required}")
+    endif()
+endfunction()
+
+require_dependency(src/ext/glfw CMakeLists.txt)
+require_dependency(src/ext/reproc CMakeLists.txt)
+require_dependency(src/ext/yyjson src/yyjson.c)
+require_dependency(src/ext/yyjson src/yyjson.h)
+require_dependency(src/ext/xxHash xxhash.h)
+require_dependency(src/ext/imgui imgui.cpp)
+require_dependency(src/ext/spirv-headers include/spirv/unified1/spirv.h)
+require_dependency(src/ext/glslang CMakeLists.txt)
+require_dependency(src/ext/SPIRV-Tools CMakeLists.txt)
+
+if(NOT EXISTS "${source}/CMakeLists.txt")
+    message(FATAL_ERROR "LuisaCompute checkout is incomplete: ${source}")
+endif()
 
 # Keep the local ImGui texture heap within modest Vulkan descriptor limits.
 set(gui_capacity_patch
