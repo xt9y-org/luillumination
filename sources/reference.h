@@ -2,6 +2,7 @@
 
 #include "sources/research_scene.h"
 #include "sources/sampling.h"
+#include "sources/bsdf.h"
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <utility>
@@ -171,6 +172,12 @@ namespace research
             auto &tris = scene.triangles;
             if (scene.native_rt) return tris->read(id * 2u).xyz();
             return tris->read(id * 5u + 3u).xyz();
+        }
+
+        static bsdf::Material read_material(const GpuScene &scene, UInt id)
+        {
+            if (scene.native_rt) return bsdf::material(scene.triangles->read(id * 2u));
+            return bsdf::material(scene.triangles->read(id * 5u + 3u));
         }
 
         static Float4 read_light(const GpuScene &scene, UInt id)
@@ -519,6 +526,184 @@ namespace research
         return radiance;
     }
 
+    // The full reference sums every contribution. The unified experiment
+    // uses a single terminal event, with inverse probability for each decision.
+    // These estimators share BSDF, emitter PDF and MIS, not reservoir state.
+    struct PathEvent {
+        lcompute::UInt depth = 0u;
+        lcompute::UInt kind = 0u; // 0: null, 1: environment, 2: emission, 3: NEE
+        lcompute::Float3 position = lcompute::make_float3(0.f);
+        lcompute::UInt primitive = 0xffffffffu;
+    };
+
+    static lcompute::Float3 sample_material_path(
+        const GpuScene &scene, lcompute::UInt2 xy, lcompute::UInt2 size,
+        lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
+        lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
+        lcompute::UInt max_depth, lcompute::Float environment,
+        PathEvent *event = nullptr, PrimarySurface *primary = nullptr)
+    {
+        using namespace lcompute;
+        using namespace transport;
+
+        UInt state = initial_state;
+        auto rng = [&]() {
+            state = state * 747796405u + 2891336453u;
+            UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+            word = (word >> 22u) ^ word;
+            return cast<float>(word >> 8u) * (1.f / 16777216.f);
+        };
+
+        Float jx = rng(), jy = rng();
+        Float sx = (2.f * (cast<float>(xy.x) + jx) - cast<float>(size.x)) / cast<float>(size.y);
+        Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(size.y);
+        Float3 origin = camera;
+        Float3 direction = normalize(forward + tan_fov * (sx * right + sy * up));
+        Float3 throughput = make_float3(1.f);
+        Float3 radiance = make_float3(0.f);
+        Float3 previous_point = camera;
+        Float previous_pdf = 0.f;
+
+        for (auto depth : dynamic_range(max_depth))
+        {
+            auto [t, id] = trace(scene, origin, direction, 1e30f);
+            if_(id == 0xffffffffu, [&] {
+                radiance += throughput * environment;
+                if (event)
+                {
+                    event->kind = 1u;
+                    event->depth = depth;
+                }
+                break_();
+            });
+
+            Float3 point = origin + direction * t;
+            auto [a, e1, e2] = read_geometry(scene, id);
+            Float3 n = normalize(cross(e1, e2));
+            if_(dot(n, direction) > 0.f, [&] { n = -n; });
+            Float3 wo = -direction;
+            auto material = read_material(scene, id);
+            auto light = read_light(scene, id);
+
+            if (primary)
+                if_(depth == 0u, [&] {
+                    primary->position = point;
+                    primary->id = id;
+                });
+
+            Float emission_mis = 1.f;
+            if_((depth > 0u) & (light.w > 0.f), [&] {
+                Float3 delta = point - previous_point;
+                Float area = .5f * length(cross(e1, e2));
+                Float pdf = light.w * dot(delta, delta) / max(area * abs(dot(n, direction)), 1e-30f);
+                emission_mis = power(previous_pdf, pdf);
+            });
+
+            Bool last = depth + 1u >= max_depth;
+            auto nee = [&]() {
+                Float3 value = make_float3(0.f);
+                if (scene.light_count)
+                {
+                    Float column = rng(), coin = rng();
+                    UInt light_id = sample_light(scene, column, coin);
+                    auto [la, le1, le2] = read_geometry(scene, light_id);
+                    auto emitter = read_light(scene, light_id);
+                    Float u = sqrt(rng()), v = rng();
+                    Float3 lp = la + le1 * (u * (1.f - v)) + le2 * (u * v);
+                    Float3 delta = lp - point;
+                    Float dist2 = dot(delta, delta);
+                    Float dist = sqrt(dist2);
+                    Float3 wi = delta / max(dist, 1e-12f);
+                    Float cos_l = abs(dot(normalize(cross(le1, le2)), -wi));
+                    Float area = .5f * length(cross(le1, le2));
+                    Float eps = epsilon(point);
+                    auto e = bsdf::evaluate(material, n, wo, wi);
+                    if_((e.pdf > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
+                        Float pdf = emitter.w * dist2 / max(area * cos_l, 1e-30f);
+                        Float3 shadow_origin = point + n * eps;
+                        Float3 shadow_delta = lp - shadow_origin;
+                        Float shadow_distance = length(shadow_delta);
+                        auto [st, blocker] = trace(scene, shadow_origin,
+                            shadow_delta / max(shadow_distance, 1e-12f),
+                            max(shadow_distance - eps, 0.f), true);
+                        if_(blocker == 0xffffffffu, [&] {
+                            value = emitter.xyz() * e.value *
+                                (select(power(pdf, e.pdf), 1.f, last) / max(pdf, 1e-30f));
+                        });
+                    });
+                    if (event)
+                    {
+                        event->position = lp;
+                        event->primitive = light_id;
+                    }
+                }
+                return value;
+            };
+
+            if (event)
+            {
+                // A fixed mixture over emission, NEE and continuation.
+                // All nonzero terms have support, including the last bounce.
+                Bool emissive = dot(light.xyz(), make_float3(1.f)) > 0.f;
+                Float pe = select(0.f, .25f, emissive);
+                Float pl = scene.light_count ? .25f : 0.f;
+                if_(last, [&] {
+                    Float total = pe + pl;
+                    pe = pe / max(total, 1e-20f);
+                    pl = pl / max(total, 1e-20f);
+                });
+                Float choice = rng();
+
+                if_(choice < pe, [&] {
+                    radiance = throughput * light.xyz() * (emission_mis / max(pe, 1e-20f));
+                    event->kind = 2u;
+                    event->depth = depth;
+                    event->position = point;
+                    event->primitive = id;
+                    break_();
+                });
+
+                if_(choice < pe + pl, [&] {
+                    radiance = throughput * nee() / max(pl, 1e-20f);
+                    event->kind = 3u;
+                    event->depth = depth;
+                    break_();
+                });
+
+                if_(last, [&] { break_(); });
+                throughput /= max(1.f - pe - pl, 1e-20f);
+            }
+            else
+            {
+                radiance += throughput * light.xyz() * emission_mis;
+                if (scene.light_count) radiance += throughput * nee();
+                if_(last, [&] { break_(); });
+            }
+
+            Float choice = rng(), u = rng(), v = rng();
+            auto sample = bsdf::sample(material, n, wo, choice, u, v);
+            if_(sample.pdf <= 0.f, [&] { break_(); });
+            throughput *= sample.weight;
+            if_(max(throughput.x, max(throughput.y, throughput.z)) <= 0.f, [&] { break_(); });
+
+            // Reference roulette only; the single-event strategy already
+            // performs stochastic termination at every scattering vertex.
+            if (!event)
+                if_(depth >= 3u, [&] {
+                    Float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
+                    if_(rng() >= survival, [&] { break_(); });
+                    throughput /= survival;
+                });
+
+            direction = sample.direction;
+            previous_pdf = sample.pdf;
+            previous_point = point;
+            origin = point + n * epsilon(point);
+        }
+
+        return radiance;
+    }
+
     static auto reference_shader(lcompute::Device &gpu, const GpuScene &scene)
     {
         using namespace lcompute;
@@ -533,8 +718,13 @@ namespace research
             UInt state = xy.x + xy.y * size.x + 1u;
             state ^= (spp + 1u) * 0x9e3779b9u ^ seed;
 
-            Float3 radiance = sample_path(scene, xy, size, camera, forward,
-                right, up, tan_fov, state, max_depth, environment);
+            Float3 radiance = make_float3(0.f);
+            if (scene.unified_transport)
+                radiance = sample_material_path(scene, xy, size, camera, forward,
+                    right, up, tan_fov, state, max_depth, environment);
+            else
+                radiance = sample_path(scene, xy, size, camera, forward,
+                    right, up, tan_fov, state, max_depth, environment);
 
             if_(spp == 0u, [&] {
                 mean.write(xy, make_float4(radiance, 1.f));
