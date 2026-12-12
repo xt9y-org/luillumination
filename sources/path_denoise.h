@@ -12,10 +12,14 @@ namespace research
 
         PathBuffers(lcompute::Device &gpu, luisa::uint2 size)
         {
+            counters = gpu.create_buffer<luisa::uint4>(size_t(size.x) * size.y);
+        }
+
+        void allocate_guides(lcompute::Device &gpu, luisa::uint2 size)
+        {
             auto image = [&] { return gpu.create_image<float>(lcompute::PixelStorage::FLOAT4, size); };
             raw = image(); primary = image(); position = image(); normal = image(); albedo = image();
             for (int i = 0; i < 2; ++i) { direct[i] = image(); indirect[i] = image(); }
-            counters = gpu.create_buffer<luisa::uint4>(size_t(size.x) * size.y);
         }
     };
 
