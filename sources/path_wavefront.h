@@ -155,15 +155,7 @@ namespace research
                                 if_((cs > 0.f) & (cl > 1e-8f) & (dist > 2.f * eps), [&] {
                                     Float pdf = selection_pdf * directional_pdf;
                                     Float bsdf = cs * .31830988618f, mis = 1.f;
-                                    if_(env_nee & (environment > 0.f) & (bounce + 1u < max_depth), [&] {
-                                auto ed = sample_cosine(n, rng(dim + 7u), rng(dim + 8u));
-                                shadow_origin->write(slot, make_float4(offset_ray(point, n), 0.f));
-                                environment_direction->write(slot, make_float4(ed, 1.f));
-                                environment_value->write(slot, make_float4(beta * color * environment * .5f, 0.f));
-                                pending = true;
-                            });
-
-                            if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
+                                    if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
                                     auto so = offset_ray(point, n);
                                     auto sd = lp - so;
                                     Float distance = length(sd);
@@ -173,6 +165,14 @@ namespace research
                                     pending = true;
                                 });
                             }
+
+                            if_(env_nee & (environment > 0.f) & (bounce + 1u < max_depth), [&] {
+                                auto ed = sample_cosine(n, rng(dim + 7u), rng(dim + 8u));
+                                shadow_origin->write(slot, make_float4(offset_ray(point, n), 0.f));
+                                environment_direction->write(slot, make_float4(ed, 1.f));
+                                environment_value->write(slot, make_float4(beta * color * environment * .5f, 0.f));
+                                pending = true;
+                            });
 
                             if_(bounce + 1u < max_depth, [&] {
                                 beta *= color;
