@@ -16,103 +16,14 @@ execute_process(
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 
-# Git can skip a submodule whose HEAD is correct even when its worktree
-# was only partially populated by an interrupted checkout. Restore missing
-# tracked files in every initialized dependency, including nested modules.
-# Restore from the index, not HEAD: do not reset existing or staged edits,
-# discard untracked files, or reapply an entire checkout over local patches.
-set(repair_missing [=[
-    if git diff --quiet --diff-filter=D --ignore-submodules=all --; then
-        exit 0
-    else
-        result=$?
-        if test "$result" -ne 1; then exit "$result"; fi
-    fi
-    echo "Repairing missing tracked files: $displaypath"
-    git ls-files --deleted -z | git restore --worktree --pathspec-from-file=- --pathspec-file-nul || exit $?
-    git diff --quiet --diff-filter=D --ignore-submodules=all --
-]=])
+# Verify against committed trees rather than the index or git status:
+# interrupted checkouts can leave files absent even from the index.
+# Restore only missing paths; do not reset existing or staged edits.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(
-    COMMAND git submodule foreach --recursive "${repair_missing}"
-    WORKING_DIRECTORY "${root}"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${root}/third-party/repair_submodules.py" "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
-
-# A missing source may be absent from the index entirely (or excluded by
-# sparse checkout), in which case the deletion scan above cannot see it.
-# Re-checkout only affected vendor modules, at their pinned gitlink revision.
-function(require_dependency dependency required)
-    set(directory "${source}/${dependency}")
-    if(EXISTS "${directory}/${required}")
-        return()
-    endif()
-
-    message(STATUS "Re-checking incomplete LuisaCompute dependency: ${dependency}")
-
-    # Do not destroy modified or untracked vendor files during recovery.
-    execute_process(
-        COMMAND git -C "${directory}" diff --quiet --diff-filter=ACMRTUXB --ignore-submodules=all --
-        RESULT_VARIABLE worktree_result)
-    execute_process(
-        COMMAND git -C "${directory}" diff --cached --quiet --ignore-submodules=all HEAD --
-        RESULT_VARIABLE index_result)
-    execute_process(
-        COMMAND git -C "${directory}" ls-files --others --exclude-standard
-        OUTPUT_VARIABLE untracked
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        COMMAND_ERROR_IS_FATAL ANY)
-
-    if(NOT worktree_result EQUAL 0 OR NOT index_result EQUAL 0 OR NOT untracked STREQUAL "")
-        message(FATAL_ERROR
-            "Cannot automatically repair ${directory}: local changes or staged changes detected. "
-            "Preserve your changes before checking out the pinned dependency again.")
-    endif()
-
-    # Disable sparse checkout even when only a stale skip-worktree bit is
-    # present, then clear the assume-unchanged flag for the missing source.
-    execute_process(
-        COMMAND git -C "${directory}" sparse-checkout disable
-        COMMAND_ERROR_IS_FATAL ANY)
-    execute_process(
-        COMMAND git -C "${directory}" update-index --no-assume-unchanged -- "${required}"
-        COMMAND_ERROR_IS_FATAL ANY)
-    execute_process(
-        COMMAND git -C "${directory}" update-index --no-skip-worktree -- "${required}"
-        COMMAND_ERROR_IS_FATAL ANY)
-
-    execute_process(
-        COMMAND git
-            -c "url.https://github.com/KhronosGroup/SPIRV-Headers.git.insteadOf=https://github.com/LuisaGroup/SPIRV-Headers.git"
-            submodule update --init --checkout --force -- "${dependency}"
-        WORKING_DIRECTORY "${source}"
-        COMMAND_ERROR_IS_FATAL ANY)
-
-    # Explicitly restore from the pinned tree if checkout still skipped it.
-    if(NOT EXISTS "${directory}/${required}")
-        execute_process(
-            COMMAND git -C "${directory}" restore --source=HEAD --worktree
-                --ignore-skip-worktree-bits -- "${required}"
-            COMMAND_ERROR_IS_FATAL ANY)
-    endif()
-
-    if(NOT EXISTS "${directory}/${required}")
-        message(FATAL_ERROR
-            "Pinned dependency checkout did not produce ${directory}/${required}")
-    endif()
-endfunction()
-
-require_dependency(src/ext/glfw CMakeLists.txt)
-require_dependency(src/ext/reproc CMakeLists.txt)
-require_dependency(src/ext/yyjson src/yyjson.c)
-require_dependency(src/ext/yyjson src/yyjson.h)
-require_dependency(src/ext/xxHash xxhash.h)
-require_dependency(src/ext/imgui imgui.cpp)
-require_dependency(src/ext/spirv-headers include/spirv/unified1/spirv.h)
-require_dependency(src/ext/glslang CMakeLists.txt)
-require_dependency(src/ext/SPIRV-Tools CMakeLists.txt)
-
-if(NOT EXISTS "${source}/CMakeLists.txt")
-    message(FATAL_ERROR "LuisaCompute checkout is incomplete: ${source}")
-endif()
 
 # Keep the local ImGui texture heap within modest Vulkan descriptor limits.
 set(gui_capacity_patch
