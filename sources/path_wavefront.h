@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/software_trace.h"
+#include "sources/light_sampling.h"
 #include "sources/path_denoise.h"
 #include <luisa/runtime/command_list.h>
 
@@ -26,7 +27,7 @@ namespace research
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
         using Reset = lcompute::Shader1D<uint32_t, uint32_t>;
         using Shade = lcompute::Shader1D<UBuffer, UBuffer, uint32_t, uint32_t, uint32_t,
-            uint32_t, uint32_t, uint32_t, float, bool>;
+            uint32_t, uint32_t, uint32_t, float, bool, bool>;
         using Shadow = lcompute::Shader1D<bool>;
         using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool>;
 
@@ -52,8 +53,6 @@ namespace research
             auto &normals = scene.normals;
             auto &materials = scene.materials;
             auto &vertices = scene.vertices;
-            auto &lights = scene.light_alias;
-            auto &probability = scene.light_probability;
             auto &pixel_counters = buffers.counters;
             const uint32_t nl = scene.light_count;
 
@@ -84,7 +83,7 @@ namespace research
             });
 
             shade = gpu.compile<1>([&](BufferUInt active, BufferUInt next, UInt active_count,
-                UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile) {
+                UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile, Bool hierarchical) {
                 UInt index = dispatch_id().x;
                 if_(index < counts->read(active_count), [&] {
                     UInt slot = active.read(index);
@@ -119,7 +118,7 @@ namespace research
                         {
                             if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
                                 auto delta = point - prev.xyz();
-                                Float pdf = probability->read(id) * dot(delta, delta) /
+                                Float pdf = light_selection_pdf(scene, id, prev.xyz(), hierarchical) * dot(delta, delta) /
                                     (na.w * max(abs(dot(n, d)), 1e-12f));
                                 weight = power(prev.w, pdf);
                             });
@@ -128,12 +127,8 @@ namespace research
                         if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
                             if (nl > 0)
                             {
-                                UInt column = min(cast<uint32_t>(rng(dim) * float(nl)), nl - 1u);
-                                auto entry = lights->read(column * 2u);
-                                UInt light = entry.x;
-                                if_(rng(dim + 1u) >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
-                                    light = lights->read(column * 2u + 1u).x;
-                                });
+                                auto [light, selection_pdf] = select_light(scene, point,
+                                    rng(dim), rng(dim + 1u), hierarchical);
                                 auto a = vertices->read(light * 3u).xyz();
                                 auto e1 = vertices->read(light * 3u + 1u).xyz() - a;
                                 auto e2 = vertices->read(light * 3u + 2u).xyz() - a;
@@ -147,7 +142,7 @@ namespace research
                                 Float cs = max(dot(n, ldir), 0.f);
                                 Float cl = abs(dot(normal_area.xyz(), -ldir));
                                 if_((cs > 0.f) & (cl > 1e-8f) & (dist > 2.f * eps), [&] {
-                                    Float pdf = probability->read(light) * dist2 / (normal_area.w * cl);
+                                    Float pdf = selection_pdf * dist2 / (normal_area.w * cl);
                                     Float bsdf = cs * .31830988618f, mis = 1.f;
                                     if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
                                     auto so = point + n * eps;
@@ -233,7 +228,7 @@ namespace research
 
         void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
             luisa::float3 forward, luisa::float3 right, luisa::float3 up, float tan_fov,
-            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile)
+            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical)
         {
             auto size = output.size();
             uint32_t total = size.x * size.y;
@@ -248,7 +243,7 @@ namespace research
                 {
                     uint32_t in = bounce & 1u, out = in ^ 1u;
                     commands << reset(out, 0u).dispatch(1u)
-                        << shade(queues[in], queues[out], in, base, spp, seed, bounce, max_depth, environment, profile).dispatch(paths)
+                        << shade(queues[in], queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical).dispatch(paths)
                         << shadow(profile).dispatch(paths);
                 }
                 commands << resolve(output, base, size.x, spp, profile).dispatch(pixels);
