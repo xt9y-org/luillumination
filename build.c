@@ -4,7 +4,7 @@
 
 void build(C_Build *b)
 {
-    C_Target *app = c_executable(b, "luisa");
+    C_Target *app = c_executable(b, "luillumination");
 
     // c_generate also registers its output as a compilation input.
     c_generate(app, "build/luisa-sdk/ready.cpp", "third-party/luisa.cmake",
