@@ -20,15 +20,11 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
+        virtual bool controls() { return false; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
         ) = 0;
     };
 
-    static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &, const GpuScene &, luisa::uint2)
-    {
-        return {};
-    }
 }
