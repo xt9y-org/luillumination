@@ -6,8 +6,13 @@ set(binary "${root}/build/luisa")
 set(sdk "${root}/build/luisa-sdk")
 file(REMOVE "${sdk}/ready" "${sdk}/ready.cpp")
 
+# LuisaCompute's pinned SPIRV-Headers fork is no longer accessible.
+# The same pinned commit exists in KhronosGroup/SPIRV-Headers. Apply the
+# URL rewrite only to this Git invocation (including recursive children).
 execute_process(
-    COMMAND git submodule update --init --recursive
+    COMMAND git
+        -c "url.https://github.com/KhronosGroup/SPIRV-Headers.git.insteadOf=https://github.com/LuisaGroup/SPIRV-Headers.git"
+        submodule update --init --recursive
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 

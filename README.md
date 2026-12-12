@@ -7,7 +7,7 @@ A shared LuisaCompute illumination research lab. **main contains no experimental
 The build follows the existing Luisa project's C BuildSystem (cbuild) and pinned OpenUSD/LuisaCompute SDK scripts. You need the cbuild command, a C++20 compiler, CMake, Git, and a working Vulkan installation (MoltenVK on macOS).
 
 ```sh
-git clone --recursive https://github.com/xt9y-org/luillumination.git
+git clone https://github.com/xt9y-org/luillumination.git
 cd luillumination
 c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 ```
@@ -18,7 +18,7 @@ Sponza is the reference scene. Supply the USD model path as the executable's onl
 LUILLUMINATION_WIDTH=1280 LUILLUMINATION_HEIGHT=720 c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 ```
 
-The first build also configures/builds the dependency SDKs. macOS accepts LUISA_VULKAN_LIBRARY pointing to libMoltenVK.dylib.
+The first build initializes the submodules and configures/builds the dependency SDKs. Do not use a plain recursive clone: LuisaCompute's pinned SPIRV-Headers fork is unavailable, so the build script redirects it to the Khronos repository without changing its pinned commit. macOS accepts LUISA_VULKAN_LIBRARY pointing to libMoltenVK.dylib.
 
 ## Research windows
 
