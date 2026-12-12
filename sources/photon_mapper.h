@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdio>
 #include <tuple>
+#include <unordered_map>
 
 namespace research
 {
@@ -132,7 +133,7 @@ namespace research
     struct PhotonConfig {
         uint32_t paths = 4096;
         uint32_t batches = 4096;
-        uint32_t cells = 262144;
+        uint32_t cells = 65536;
         uint32_t memory_mib = 0; // Automatic unless explicitly capped.
         uint32_t primary_samples = 1;
     };
@@ -142,6 +143,7 @@ namespace research
     private:
         PhotonConfig config;
         lcompute::Buffer<uint32_t> atlas, layout;
+        lcompute::Buffer<float> inverse_area;
         lcompute::Buffer<luisa::uint2> light_alias, receivers;
         lcompute::Shader1D<> clear;
         lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, float> shoot;
@@ -149,6 +151,8 @@ namespace research
             luisa::float3, float> primary;
         lcompute::Shader2D<lcompute::Image<float>, float, float> shade;
         uint32_t cell_count = 0, batch_count = 0, light_count = 0;
+        size_t triangle_count = 0;
+        float spacing = 0.f;
         uint64_t transport_revision = 0, image_revision = 0, primary_revision = 0;
         bool image_valid = false, primary_valid = false;
         uint64_t paths = 0;
@@ -194,76 +198,185 @@ namespace research
             receiver_bytes = receiver_count * sizeof(luisa::uint2);
 
             const size_t triangles = geometry.triangles.size();
+            triangle_count = triangles;
             constexpr uint64_t mib = 1024u * 1024u;
             const uint64_t metadata = triangles * sizeof(uint32_t) +
                 std::max<size_t>(1, light_count) * sizeof(luisa::uint2) + receiver_bytes;
 
-            // Six scalar FP32 accumulators per cell: RGB on each side.
-            // In automatic mode reserve only what the requested atlas needs,
-            // including the mandatory one-cell-per-triangle base level.
-            const uint64_t minimum = metadata + uint64_t(triangles) * 24u;
-            const uint64_t requested = std::max<uint64_t>(triangles, config.cells);
+            // RGB FP32 flux on each side, plus reciprocal physical area.
+            constexpr uint64_t cell_bytes = 28u;
             const uint64_t budget = config.memory_mib ?
-                uint64_t(config.memory_mib) * mib : metadata + requested * 24u;
-            const uint64_t max_cells = budget > metadata ? (budget - metadata) / 24u : 0u;
+                uint64_t(config.memory_mib) * mib : metadata + uint64_t(config.cells) * cell_bytes;
+            const uint64_t max_cells = budget > metadata ? (budget - metadata) / cell_bytes : 0u;
+            const uint32_t target = uint32_t(std::min<uint64_t>(
+                std::min<uint64_t>(max_cells, config.cells), (1u << 26u) - 1u
+            ));
 
-            std::fprintf(stderr,
-                "Photon atlas budget: %zu triangles, minimum %.2f MiB, %s %.2f MiB\n",
-                triangles, double(minimum) / mib,
-                config.memory_mib ? "explicit cap" : "automatic budget", double(budget) / mib);
-
-            if (max_cells < triangles)
+            if (!target)
                 throw std::runtime_error(
-                    "Photon atlas needs at least " + std::to_string((minimum + mib - 1u) / mib) +
-                    " MiB; unset LUILLUMINATION_PHOTON_MEMORY_MIB or increase its explicit limit"
+                    "Photon atlas metadata exceeds the configured memory budget"
                 );
 
-            const uint64_t target = std::min(max_cells, requested);
-
             std::vector<float> areas(triangles);
-            float max_area = 0.f;
+            double total_area = 0.;
 
             for (size_t i = 0; i < triangles; ++i)
             {
                 areas[i] = triangle_area(geometry.triangles[i]);
                 if (!(areas[i] > 0.f) || !std::isfinite(areas[i]))
                     throw std::runtime_error("Invalid photon atlas triangle area");
-                max_area = std::max(max_area, areas[i]);
+                total_area += areas[i];
             }
 
-            auto subdivisions = [](float area, double desired) {
-                double n = std::sqrt(double(area) / std::max(desired, 1e-30));
-                return static_cast<uint32_t>(std::clamp(std::ceil(n), 1., 32.));
+            // Spatial quantization is performed in scene-relative coordinates.
+            // Separate orientation bins and narrow plane bands limit mixing
+            // across creases and parallel layers. This is not a topological
+            // connectivity guarantee: it is an area-averaged flux estimator.
+            struct Key {
+                std::array<int32_t, 7> value;
+                bool operator==(const Key &) const = default;
+            };
+            struct KeyHash {
+                size_t operator()(const Key &key) const noexcept
+                {
+                    uint64_t h = 1469598103934665603ull;
+                    for (int32_t v : key.value)
+                    {
+                        h ^= uint32_t(v);
+                        h *= 1099511628211ull;
+                    }
+                    return size_t(h);
+                }
             };
 
-            // Spend additional cells on larger triangles. Never drop triangles
-            // or merge disconnected geometry to make the budget fit.
-            double low = 0., high = max_area;
-            for (uint32_t iteration = 0; target > triangles && iteration < 32u; ++iteration)
-            {
-                double mid = .5 * (low + high);
-                uint64_t count = 0;
-                for (float area : areas)
-                {
-                    uint32_t n = subdivisions(area, mid);
-                    count += n * n;
-                    if (count > target) break;
-                }
-                if (count > target) low = mid;
-                else high = mid;
-            }
-
             std::vector<uint32_t> map(triangles);
-            for (size_t i = 0; i < triangles; ++i)
-            {
-                uint32_t n = target == triangles ? 1u : subdivisions(areas[i], high);
-                if (uint64_t(cell_count) + n * n > target ||
-                    uint64_t(cell_count) + n * n >= (1u << 26u))
-                    throw std::runtime_error("Photon atlas cell limit exceeded");
+            std::vector<double> cell_areas;
+            cell_areas.reserve(target);
+            uint64_t grouped = 0, split = 0;
+            uint32_t attempts = 0;
+            const V origin = geometry.lo;
+            const V span = sub(geometry.hi, origin);
+            const double extent = std::max({double(span[0]), double(span[1]), double(span[2])});
+            spacing = float(std::max({
+                std::sqrt(total_area / double(target)),
+                extent / 1000000., 1e-8
+            }));
 
-                map[i] = cell_count | ((n - 1u) << 26u);
-                cell_count += n * n;
+            // Increase physical spacing until the complete atlas fits.
+            // Never omit a triangle or discard flux to enforce the budget.
+            for (;;)
+            {
+                std::unordered_map<Key, uint32_t, KeyHash> groups;
+                groups.reserve(std::min<size_t>(triangles, target));
+                cell_areas.clear();
+                grouped = split = 0;
+                bool fits = true;
+
+                auto index = [&](double value) {
+                    return int32_t(std::floor(value));
+                };
+
+                for (size_t i = 0; i < triangles; ++i)
+                {
+                    const auto &t = geometry.triangles[i];
+                    V e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), e3 = sub(t.c, t.b);
+                    float length_max = std::sqrt(std::max({dot(e1, e1), dot(e2, e2), dot(e3, e3)}));
+
+                    if (length_max > spacing)
+                    {
+                        uint32_t n = uint32_t(std::clamp(
+                            std::ceil(double(length_max) / spacing), 2., 32.
+                        ));
+
+                        uint32_t count = n * n;
+                        if (cell_areas.size() + count > target)
+                        {
+                            fits = false;
+                            break;
+                        }
+
+                        map[i] = uint32_t(cell_areas.size()) | ((n - 1u) << 26u);
+                        cell_areas.insert(cell_areas.end(), count, double(areas[i]) / count);
+                        ++split;
+                        continue;
+                    }
+
+                    V center = sub(t.center(), origin);
+                    V normal = scale(cross(e1, e2), .5f / areas[i]);
+
+                    std::array<int32_t, 3> pos{}, orientation{};
+                    V local{}, axis{};
+
+                    for (uint32_t a = 0; a < 3u; ++a)
+                    {
+                        pos[a] = index(double(center[a]) / spacing);
+                        local[a] = float(double(center[a]) - (double(pos[a]) + .5) * spacing);
+
+                        // 8 bins per normal component; signs stay distinct.
+                        orientation[a] = index(double(normal[a]) * 4.);
+                        axis[a] = (float(orientation[a]) + .5f) * .25f;
+                    }
+
+                    axis = scale(axis, 1.f / std::sqrt(dot(axis, axis)));
+
+                    Key key{{pos[0], pos[1], pos[2],
+                        orientation[0], orientation[1], orientation[2],
+                        index(double(dot(axis, local)) / (.125 * spacing))}};
+
+                    auto it = groups.find(key);
+                    if (it == groups.end())
+                    {
+                        if (cell_areas.size() == target)
+                        {
+                            fits = false;
+                            break;
+                        }
+
+                        uint32_t id = uint32_t(cell_areas.size());
+                        it = groups.emplace(key, id).first;
+                        cell_areas.push_back(0.);
+                    }
+
+                    map[i] = it->second;
+                    cell_areas[it->second] += double(areas[i]);
+                    ++grouped;
+                }
+
+                if (fits) break;
+
+                if (++attempts >= 32u || !std::isfinite(spacing * 1.5f))
+                    throw std::runtime_error(
+                        "Photon spatial atlas cannot fit the requested cell budget"
+                    );
+
+                spacing *= 1.5f;
             }
+
+            cell_count = uint32_t(cell_areas.size());
+            std::vector<float> inv_area(cell_count);
+            double mapped_area = 0.;
+
+            for (uint32_t i = 0; i < cell_count; ++i)
+            {
+                if (!(cell_areas[i] > 0.) || !std::isfinite(cell_areas[i]))
+                    throw std::runtime_error("Invalid photon surface cell area");
+
+                inv_area[i] = float(1. / cell_areas[i]);
+                if (!std::isfinite(inv_area[i]))
+                    throw std::runtime_error("Photon surface cell reciprocal area overflow");
+
+                mapped_area += cell_areas[i];
+            }
+
+            if (std::abs(mapped_area - total_area) > total_area * 1e-8)
+                throw std::runtime_error("Photon surface atlas area conservation failed");
+
+            std::fprintf(stderr,
+                "Photon surface atlas: %zu triangles -> %u cells, spacing %.6g, "
+                "%llu grouped / %llu subdivided triangles, %u retries, area error %.3g\n",
+                triangles, cell_count, spacing,
+                (unsigned long long)grouped, (unsigned long long)split, attempts,
+                std::abs(mapped_area - total_area) / total_area);
 
             // Importance sample emissive triangles by area * max RGB emission.
             // Two-sided cosine emission: total source power is 2*pi*A*Le.
@@ -321,11 +434,13 @@ namespace research
 
             atlas = gpu.create_buffer<uint32_t>(size_t(cell_count) * 6u);
             layout = gpu.create_buffer<uint32_t>(map.size());
+            inverse_area = gpu.create_buffer<float>(inv_area.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             receivers = gpu.create_buffer<luisa::uint2>(receiver_count);
-            bytes = size_t(cell_count) * 24u + size_t(metadata);
+            bytes = size_t(cell_count) * cell_bytes + size_t(metadata);
 
-            stream << layout.copy_from(map.data()) << light_alias.copy_from(alias.data())
+            stream << layout.copy_from(map.data()) << inverse_area.copy_from(inv_area.data())
+                << light_alias.copy_from(alias.data())
                 << lcompute::synchronize();
 
             auto &tris = scene.triangles;
@@ -464,13 +579,10 @@ namespace research
                     Float3 value = make_float3(environment);
 
                     if_(id != 0xffffffffu, [&] {
-                        auto e1 = tris->read(id * 5u + 1u).xyz();
-                        auto e2 = tris->read(id * 5u + 2u).xyz();
                         auto color = tris->read(id * 5u + 3u).xyz();
                         auto emission = tris->read(id * 5u + 4u).xyz();
-                        UInt n = (layout->read(id) >> 26u) + 1u;
-                        Float area = .5f * length(cross(e1, e2)) / cast<float>(n * n);
                         UInt address = receiver.y;
+                        Float inv_area = inverse_area->read(address / 6u);
                         Float3 flux = make_float3(
                             atlas->read(address).as<float>(),
                             atlas->read(address + 1u).as<float>(),
@@ -478,7 +590,7 @@ namespace research
                         );
 
                         value = emission + color * flux *
-                            (inv_batches * .31830988618f / area);
+                            (inv_batches * .31830988618f * inv_area);
                     });
 
                     radiance += value;
@@ -553,9 +665,9 @@ namespace research
                 image_revision = frame.revision;
             }
 
-            std::snprintf(info, sizeof(info), "%llu paths | %u/%u batches | %u cells | %.2f MiB%s",
+            std::snprintf(info, sizeof(info), "%llu paths | %u/%u batches | %u cells | %.2f MiB | spacing %.4g%s",
                 (unsigned long long)paths, batch_count, config.batches, cell_count,
-                bytes / 1048576., batch_count == config.batches ? " | frozen" : "");
+                bytes / 1048576., spacing, batch_count == config.batches ? " | frozen" : "");
 
             return true;
         }
