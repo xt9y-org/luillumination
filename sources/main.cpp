@@ -193,7 +193,9 @@ namespace renderer
 
     static bool SELF_CHECK = false;
     static bool RUN_EXPERIMENTS = true;
-    static int CANDIDATE_SPP = 16;
+    static int CANDIDATE_SPP = 16, ACTIVE_SPP = 16;
+    static bool DYNAMIC_BUDGET = false;
+    static float TARGET_MS = 16.67f, SMOOTHED_MS = 0.f;
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
     static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
@@ -292,6 +294,19 @@ namespace renderer
                 if (ADAPTIVE) WAVEFRONT = false;
                 COMPARISON.measured = false;
             }
+            if (ImGui::Checkbox("Dynamic frame-time budget", &DYNAMIC_BUDGET))
+            {
+                ACTIVE_SPP = CANDIDATE_SPP;
+                SMOOTHED_MS = 0.f;
+                COMPARISON.measured = false;
+            }
+            if (DYNAMIC_BUDGET)
+            {
+                ImGui::SliderFloat("Target frame time (ms)", &TARGET_MS, 8.f, 50.f);
+                ImGui::Text("Active budget: %d / %d SPP", ACTIVE_SPP, CANDIDATE_SPP);
+                if (!REFERENCE.paused || PROFILE || PROFILE_RAYS || SHOW_NANITE || SELF_CHECK)
+                    ImGui::TextWrapped("Budget adjustment requires paused reference and diagnostics off.");
+            }
             ImGui::Checkbox("Read back ray counters (slow)", &PROFILE_RAYS);
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
@@ -320,6 +335,30 @@ namespace renderer
     {
         update_camera();
         controls();
+        if (!DYNAMIC_BUDGET)
+        {
+            ACTIVE_SPP = CANDIDATE_SPP;
+            SMOOTHED_MS = 0.f;
+        }
+        else
+        {
+            ACTIVE_SPP = std::clamp(ACTIVE_SPP, 1, CANDIDATE_SPP);
+            if (RUN_EXPERIMENTS && REFERENCE.paused && !PROFILE && !PROFILE_RAYS && !SHOW_NANITE && !SELF_CHECK)
+            {
+                float ms = ImGui::GetIO().DeltaTime * 1000.f;
+                if (ms > 0.f && ms < 1000.f)
+                {
+                    SMOOTHED_MS = SMOOTHED_MS > 0.f ? .85f * SMOOTHED_MS + .15f * ms : ms;
+                    if (FRAME % 8u == 0u)
+                    {
+                        if (SMOOTHED_MS > TARGET_MS * 1.10f)
+                            ACTIVE_SPP = std::max(1, int(float(ACTIVE_SPP) * std::clamp(TARGET_MS / SMOOTHED_MS, .5f, .95f)));
+                        else if (SMOOTHED_MS < TARGET_MS * .85f)
+                            ACTIVE_SPP = std::min(CANDIDATE_SPP, ACTIVE_SPP + 1);
+                    }
+                }
+            }
+        }
     }
 
     static research::Frame frame(uint32_t seed)
@@ -331,7 +370,8 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT, HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE
+            static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
+            HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE
         };
     }
 
@@ -480,6 +520,12 @@ namespace renderer
                 {
                     ImGui::Text("Software | %s | %.1f MiB scratch",
                         WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"), experiment.algorithm->working_bytes() / 1048576.0);
+                    if (PROFILE && experiment.valid)
+                    {
+                        auto ms = experiment.algorithm->pass_times();
+                        ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
+                        if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
+                    }
                     if (PROFILE_RAYS && experiment.valid)
                     {
                         auto counts = experiment.algorithm->ray_counts();
