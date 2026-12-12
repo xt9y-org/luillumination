@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/software_trace.h"
+#include "sources/light_sampling.h"
 #include "sources/path_denoise.h"
 
 namespace research
@@ -13,8 +14,6 @@ namespace research
         auto &tris = scene.vertices;
         auto &materials = scene.materials;
         auto &normals = scene.normals;
-        auto &lights = scene.light_alias;
-        auto &probability = scene.light_probability;
         auto &directions = scene.directions;
         const uint32_t nl = scene.light_count;
         auto &counters = buffers.counters;
@@ -27,7 +26,7 @@ namespace research
 
         return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, UInt spp, UInt seed,
-            UInt max_depth, Float environment, Bool profile) {
+            UInt max_depth, Float environment, Bool profile, Bool hierarchical) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -144,7 +143,7 @@ namespace research
                         if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
                             auto delta = point - previous_point;
                             Float area = normal_area.w;
-                            Float pdf = probability->read(id) * dot(delta, delta) /
+                            Float pdf = light_selection_pdf(scene, id, previous_point, hierarchical) * dot(delta, delta) /
                                 (area * max(abs(dot(n, dir)), 1e-12f));
 
                             weight = power(previous_pdf, pdf);
@@ -157,13 +156,8 @@ namespace research
                     // Next-event estimation and power-heuristic MIS.
                     if (nl > 0)
                     {
-                        Float choice = rng(dimension) * float(nl);
-                        UInt column = min(cast<uint32_t>(choice), nl - 1u);
-                        auto entry = lights->read(column * 2u);
-                        UInt light_id = entry.x;
-                        if_(rng(dimension + 1u) >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
-                            light_id = lights->read(column * 2u + 1u).x;
-                        });
+                        auto [light_id, selection_pdf] = select_light(scene, point,
+                            rng(dimension), rng(dimension + 1u), hierarchical);
                         auto la = tris->read(light_id * 3u).xyz();
                         auto le1 = tris->read(light_id * 3u + 1u).xyz() - la;
                         auto le2 = tris->read(light_id * 3u + 2u).xyz() - la;
@@ -182,7 +176,7 @@ namespace research
                         Float area = light_normal_area.w;
 
                         if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
-                            Float pdf = probability->read(light_id) * dist2 / (area * cos_l);
+                            Float pdf = selection_pdf * dist2 / (area * cos_l);
                             Float bsdf = cos_s * .31830988618f;
 
                             auto shadow_o = point + n * eps;
