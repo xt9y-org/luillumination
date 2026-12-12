@@ -55,20 +55,22 @@ namespace research::restir
     // Double-buffered geometry and direct-light reservoirs permit safe reprojection.
     // Residual-path history is pixel-local, and spatial reuse is never fed back.
     struct History {
-        Buffer<luisa::float4> surface, direct_sample, indirect_sample, filtered;
+        Buffer<luisa::float4> surface, direct_sample, final_direct_sample, indirect_sample, filtered;
         Buffer<luisa::float4> fresh, endpoint, suffix, paired;
-        Buffer<luisa::uint2> direct_meta, indirect_meta;
-        Buffer<uint32_t> duplication;
+        Buffer<luisa::uint2> direct_meta, final_direct_meta, indirect_meta;
+        Buffer<luisa::uint2> duplication;
 
         History(Device &gpu, luisa::uint2 size)
         {
             size_t n = size_t(size.x) * size.y;
             surface = gpu.create_buffer<luisa::float4>(2 * n);
-            direct_sample = gpu.create_buffer<luisa::float4>(2 * n);
-            direct_meta = gpu.create_buffer<luisa::uint2>(2 * n);
+            direct_sample = gpu.create_buffer<luisa::float4>(n);
+            direct_meta = gpu.create_buffer<luisa::uint2>(n);
+            final_direct_sample = gpu.create_buffer<luisa::float4>(n);
+            final_direct_meta = gpu.create_buffer<luisa::uint2>(n);
             indirect_sample = gpu.create_buffer<luisa::float4>(n);
             indirect_meta = gpu.create_buffer<luisa::uint2>(n);
-            duplication = gpu.create_buffer<uint32_t>(n);
+            duplication = gpu.create_buffer<luisa::uint2>(n);
             fresh = gpu.create_buffer<luisa::float4>(n);
             endpoint = gpu.create_buffer<luisa::float4>(n);
             suffix = gpu.create_buffer<luisa::float4>(n);
@@ -273,6 +275,8 @@ namespace research::restir
         auto &surface = history.surface;
         auto &dm = history.direct_meta;
         auto &ds = history.direct_sample;
+        auto &fm = history.final_direct_meta;
+        auto &fs = history.final_direct_sample;
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &duplication = history.duplication;
@@ -313,6 +317,11 @@ namespace research::restir
                 auto old_meta = im->read(index);
                 auto old_sample = is->read(index);
                 UInt m = min(old_meta.y, limit - 1u);
+                if_(duplicate_cap != 0u, [&] {
+                    Float fraction = cast<float>(duplication->read(index).y - 1u) / 288.f;
+                    UInt cap = 1u + cast<uint32_t>(cast<float>(limit - 2u) * (1.f - clamp(fraction, 0.f, 1.f)));
+                    m = min(m, cap);
+                });
                 indirect.add(old_meta.x, old_sample.xyz(), old_sample.w, m,
                     uniform(key ^ 0x43f629adu));
             });
@@ -340,14 +349,16 @@ namespace research::restir
                     });
 
                     if_(reuse, [&] {
-                        auto old_meta = dm->read(previous + old_index);
-                        auto old_sample = ds->read(previous + old_index);
+                        auto old_meta = fm->read(old_index);
+                        auto old_sample = fs->read(old_index);
                         UInt m = min(old_meta.y, limit - 1u);
 
                         // Optional, sample-dependent confidence heuristic.
                         // Disabled by default for raw estimator comparisons.
                         if_(duplicate_cap != 0u, [&] {
-                            m = max(1u, m / max(duplication->read(old_index), 1u));
+                            Float fraction = cast<float>(duplication->read(old_index).x - 1u) / 288.f;
+                            UInt cap = 1u + cast<uint32_t>(cast<float>(limit - 2u) * (1.f - clamp(fraction, 0.f, 1.f)));
+                            m = min(m, cap);
                         });
 
                         Float3 shifted = reconnect(scene, receiver, camera, old_meta.x, max_depth);
@@ -357,8 +368,8 @@ namespace research::restir
                 });
             });
 
-            dm->write(current + index, make_uint2(direct.seed, direct.count));
-            ds->write(current + index, make_float4(direct.rgb, direct.weight()));
+            dm->write(index, make_uint2(direct.seed, direct.count));
+            ds->write(index, make_float4(direct.rgb, direct.weight()));
         });
     }
 
@@ -417,15 +428,16 @@ namespace research::restir
         auto &surface = history.surface;
         auto &dm = history.direct_meta;
         auto &ds = history.direct_sample;
+        auto &fm = history.final_direct_meta;
+        auto &fs = history.final_direct_sample;
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
-        auto &duplication = history.duplication;
         auto &paired = history.paired;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
             UInt frame, UInt seed, UInt direct_enabled, UInt replay_enabled, UInt gate,
-            UInt suffix_enabled, UInt temporal_enabled) {
+            UInt suffix_enabled, UInt temporal_enabled, UInt limit) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -433,8 +445,8 @@ namespace research::restir
             UInt current = (frame & 1u) * size.x * size.y;
             UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
             Float4 receiver = surface->read(current + index);
-            auto d = ds->read(current + index);
-            auto dmeta = dm->read(current + index);
+            auto d = ds->read(index);
+            auto dmeta = dm->read(index);
             auto i = is->read(index);
             auto imeta = im->read(index);
 
@@ -456,8 +468,8 @@ namespace research::restir
                     });
 
                     if_((direct_enabled != 0u) & use_direct, [&] {
-                        auto incoming = dm->read(current + neighbor);
-                        auto old = ds->read(current + neighbor);
+                        auto incoming = dm->read(neighbor);
+                        auto old = ds->read(neighbor);
                         Float3 shifted = reconnect(scene, receiver, camera, incoming.x, max_depth);
                         direct.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x43f629adu));
                     });
@@ -477,19 +489,10 @@ namespace research::restir
                 });
             });
 
-            // Local selected-seed duplication diagnostic. Count identical
-            // direct reservoir identities, never discard their raw contribution.
-            UInt duplicates = 1u;
-            for (int k = 0; k < 4; ++k)
-            {
-                Int2 q = make_int2(cast<int>(xy.x), cast<int>(xy.y)) +
-                    make_int2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0);
-                if_(inside(q, size), [&] {
-                    UInt j = linear(q, size);
-                    if_(dm->read(current + j).x == dmeta.x, [&] { duplicates += 1u; });
-                });
-            }
-            duplication->write(index, duplicates);
+            // Store the selected spatial sample, not the pre-spatial seed.
+            // Confidence is capped without changing the estimator's W.
+            fm->write(index, make_uint2(direct.seed, min(direct.count, limit)));
+            fs->write(index, make_float4(direct.rgb, direct.weight()));
 
             // Resampling used unoccluded targets. Trace visibility only for
             // the selected light and retain the original target normalization.
@@ -504,6 +507,40 @@ namespace research::restir
             });
 
             output.write(xy, make_float4(visible * direct.weight() + residual, 1.f));
+        });
+    }
+
+    // Optional exact local duplication map. No cost in the raw baseline
+    // unless history reduction or the optional display filter is enabled.
+    static auto duplication_shader(Device &gpu, History &history)
+    {
+        auto &fm = history.final_direct_meta;
+        auto &im = history.indirect_meta;
+        auto &duplication = history.duplication;
+
+        return gpu.compile<2>([&]() {
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt index = xy.x + xy.y * size.x;
+            UInt direct_seed = fm->read(index).x;
+            UInt indirect_seed = im->read(index).x;
+            UInt2 count = make_uint2(0u);
+            Int2 center = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+
+            for (auto y : dynamic_range(17u))
+            {
+                for (auto x : dynamic_range(17u))
+                {
+                    Int2 p = center + make_int2(cast<int>(x) - 8, cast<int>(y) - 8);
+                    if_(inside(p, size), [&] {
+                        UInt j = linear(p, size);
+                        if_(fm->read(j).x == direct_seed, [&] { count.x += 1u; });
+                        if_(im->read(j).x == indirect_seed, [&] { count.y += 1u; });
+                    });
+                }
+            }
+
+            duplication->write(index, count);
         });
     }
 
@@ -559,7 +596,7 @@ namespace research::restir
                     if_(compatible(scene, receiver, surface->read(previous + j),
                         camera, old_camera, radius, 3.f), [&] {
                         auto old = filtered->read(previous + j);
-                        Float cap = 16.f / cast<float>(max(duplication->read(index), 1u));
+                        Float cap = 16.f / cast<float>(max(duplication->read(index).x, 1u));
                         count = min(old.w + 1.f, cap);
                         rgb = old.xyz() + (rgb - old.xyz()) / max(count, 1.f);
                     });
@@ -580,12 +617,15 @@ namespace research::restir
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using PairShader = decltype(pair_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
+        using DuplicationShader = decltype(duplication_shader(
+            std::declval<Device &>(), std::declval<History &>()));
         using ReconstructionShader = decltype(reconstruction_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
 
         TemporalShader temporal;
         SpatialShader spatial;
         PairShader pair;
+        DuplicationShader duplicate;
         ReconstructionShader reconstruct;
         Image<float> display;
         luisa::uint2 size;
@@ -608,6 +648,7 @@ namespace research::restir
               temporal(temporal_shader(gpu, scene, history)),
               spatial(spatial_shader(gpu, scene, history)),
               pair(pair_shader(gpu, scene, history)),
+              duplicate(duplication_shader(gpu, history)),
               reconstruct(reconstruction_shader(gpu, scene, history)),
               display(gpu.create_image<float>(PixelStorage::FLOAT4, resolution)),
               size(resolution)
@@ -636,7 +677,7 @@ namespace research::restir
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             changed |= ImGui::Checkbox("Reconstructed display", &reconstruction);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 220. / 1048576.);
+            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 224. / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -661,7 +702,10 @@ namespace research::restir
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
                 frame.frame, frame.seed, uint32_t(direct_reuse),
                 uint32_t(indirect_replay), uint32_t(compatibility),
-                uint32_t(suffix_reuse), uint32_t(temporal_reuse)).dispatch(size);
+                uint32_t(suffix_reuse), uint32_t(temporal_reuse), limit).dispatch(size);
+
+            if (duplication_cap || reconstruction)
+                stream << duplicate().dispatch(size);
 
             if (reconstruction)
                 stream << reconstruct(output, display, frame.position, frame.tan_half_fov,
