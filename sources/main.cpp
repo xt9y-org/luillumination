@@ -195,7 +195,7 @@ namespace renderer
     static bool RUN_EXPERIMENTS = true;
     static int CANDIDATE_SPP = 16;
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
-    static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false;
+    static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -278,6 +278,8 @@ namespace renderer
                 if (WAVEFRONT) { DENOISE = false; ADAPTIVE = false; }
                 COMPARISON.measured = false;
             }
+            if (WAVEFRONT && ImGui::Checkbox("Sort wavefront rays (origin + direction)", &REORDER))
+                COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial light hierarchy", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Adaptive SPP budget (independent pilot)", &ADAPTIVE))
@@ -324,7 +326,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT, HIERARCHICAL_LIGHTS, ADAPTIVE
+            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT, HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER
         };
     }
 
