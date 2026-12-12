@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sources/reference.h"
+#include "sources/path_sampling.h"
 #include <chrono>
 #include <numeric>
 
@@ -36,6 +36,7 @@ namespace research
         lcompute::Buffer<luisa::uint2> parents;
         lcompute::Buffer<luisa::uint2> light_alias;
         lcompute::Buffer<float> light_probability;
+        lcompute::Buffer<uint32_t> directions;
         uint32_t light_count = 0, wide_count = 0, binary_count = 0;
         size_t bytes = 0;
         double build_ms = 0.0;
@@ -237,13 +238,15 @@ namespace research
             parents = gpu.create_buffer<luisa::uint2>(p.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
-            bytes = (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
+            directions = gpu.create_buffer<uint32_t>(sizeof(sobol_directions) / sizeof(uint32_t));
+            bytes = sizeof(sobol_directions) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 probability.size() * sizeof(float);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
                 << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
+                << directions.copy_from(sobol_directions)
                 << lcompute::synchronize();
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
