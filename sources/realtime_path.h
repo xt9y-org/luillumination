@@ -16,7 +16,6 @@ namespace research
         auto &normals = scene.normals;
         auto &directions = scene.directions;
         const uint32_t nl = scene.light_count;
-        auto &counters = buffers.counters;
         auto &guide_position = buffers.position;
         auto &guide_normal = buffers.normal;
         auto &guide_albedo = buffers.albedo;
@@ -26,7 +25,7 @@ namespace research
 
         return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, UInt spp, UInt seed,
-            UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool adaptive, Bool solid, Bool env_nee) {
+            UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool adaptive, Bool solid, Bool env_nee, BufferUInt4 counters) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -292,7 +291,7 @@ namespace research
                 indirect_out->write(xy, make_float4(sum_indirect / samples, max(indirect_m2 / denom, 0.f)));
             }
             if_(profile, [&] {
-                counters->write(xy.y * size.x + xy.x,
+                counters.write(xy.y * size.x + xy.x,
                     make_uint4(path_rays, shadow_rays, box_tests, triangle_tests));
             });
         });
