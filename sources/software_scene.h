@@ -37,6 +37,10 @@ namespace research
         lcompute::Buffer<luisa::uint2> light_alias;
         lcompute::Buffer<float> light_probability;
         lcompute::Buffer<uint32_t> directions;
+        lcompute::Buffer<luisa::float4> light_bounds;
+        lcompute::Buffer<luisa::uint4> light_nodes;
+        lcompute::Buffer<uint32_t> light_leaves;
+        uint32_t light_node_count = 0;
         uint32_t light_count = 0, wide_count = 0, binary_count = 0;
         size_t bytes = 0;
         double build_ms = 0.0;
@@ -207,7 +211,6 @@ namespace research
                 std::vector<uint32_t> small, large;
                 for (uint32_t i = 0; i < light_count; ++i)
                 {
-                    probability[emitters[i]] = float(weights[i] / sum);
                     scaled[i] = weights[i] * light_count / sum;
                     (scaled[i] < 1.0 ? small : large).push_back(i);
                 }
@@ -227,7 +230,66 @@ namespace research
                     uint32_t threshold = uint32_t(std::clamp(double(cutoff[i]) * 16777216.0, 0.0, 16777216.0));
                     alias[i * 2] = luisa::make_uint2(emitters[i], threshold);
                     alias[i * 2 + 1] = luisa::make_uint2(emitters[other[i]], 0u);
+                    double q = double(threshold) / 16777216.0;
+                    probability[emitters[i]] += float(q / light_count);
+                    probability[emitters[other[i]]] += float((1.0 - q) / light_count);
                 }
+            }
+
+            // Spatial emitter hierarchy. Leaves reference the reordered
+            // triangle IDs; a reverse map evaluates the exact tree selection
+            // probability for BSDF light hits.
+            std::vector<luisa::float4> light_b;
+            std::vector<luisa::uint4> light_n;
+            std::vector<uint32_t> leaf_of(primitives.size(), invalid);
+            if (light_count)
+            {
+                std::vector<uint32_t> order(light_count);
+                std::iota(order.begin(), order.end(), 0u);
+                double total = std::accumulate(weights.begin(), weights.end(), 0.0);
+                auto build_light = [&](auto &&self, uint32_t first, uint32_t end, uint32_t parent) -> uint32_t {
+                    Bounds bounds, centers;
+                    double power = 0.0;
+                    for (uint32_t j = first; j < end; ++j)
+                    {
+                        uint32_t e = order[j];
+                        const auto &p = primitives[emitters[e]];
+                        bounds.grow(p.bounds); centers.grow(p.center);
+                        power += weights[e];
+                    }
+                    uint32_t id = uint32_t(light_n.size());
+                    light_n.push_back(luisa::make_uint4(parent, invalid, invalid, invalid));
+                    V center = scale(add(bounds.lo, bounds.hi), .5f);
+                    auto d = sub(bounds.hi, center);
+                    light_b.push_back(pack(center, std::sqrt(dot(d, d))));
+                    light_b.push_back(luisa::make_float4(float(power / total), 0.f, 0.f, 0.f));
+                    if (end - first == 1u)
+                    {
+                        uint32_t triangle = emitters[order[first]];
+                        light_n[id] = luisa::make_uint4(parent, invalid, invalid, triangle);
+                        leaf_of[triangle] = id;
+                        return id;
+                    }
+                    auto extent = sub(centers.hi, centers.lo);
+                    int axis = extent[1] > extent[0] ? 1 : 0;
+                    if (extent[2] > extent[axis]) axis = 2;
+                    uint32_t mid = first + (end - first) / 2u;
+                    std::nth_element(order.begin() + first, order.begin() + mid, order.begin() + end,
+                        [&](uint32_t a, uint32_t b) {
+                            return primitives[emitters[a]].center[axis] < primitives[emitters[b]].center[axis];
+                        });
+                    uint32_t left = self(self, first, mid, id);
+                    uint32_t right = self(self, mid, end, id);
+                    light_n[id] = luisa::make_uint4(parent, left, right, invalid);
+                    return id;
+                };
+                build_light(build_light, 0u, light_count, invalid);
+            }
+            light_node_count = uint32_t(light_n.size());
+            if (light_n.empty())
+            {
+                light_n.push_back(luisa::make_uint4(invalid));
+                light_b.resize(2, luisa::make_float4(0.f));
             }
 
             vertices = gpu.create_buffer<luisa::float4>(v.size());
@@ -239,14 +301,19 @@ namespace research
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
             directions = gpu.create_buffer<uint32_t>(sizeof(sobol_directions) / sizeof(uint32_t));
+            light_bounds = gpu.create_buffer<luisa::float4>(light_b.size());
+            light_nodes = gpu.create_buffer<luisa::uint4>(light_n.size());
+            light_leaves = gpu.create_buffer<uint32_t>(leaf_of.size());
             bytes = sizeof(sobol_directions) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
-                probability.size() * sizeof(float);
+                probability.size() * sizeof(float) + light_b.size() * sizeof(luisa::float4) +
+                light_n.size() * sizeof(luisa::uint4) + leaf_of.size() * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
                 << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
-                << directions.copy_from(sobol_directions)
+                << directions.copy_from(sobol_directions) << light_bounds.copy_from(light_b.data())
+                << light_nodes.copy_from(light_n.data()) << light_leaves.copy_from(leaf_of.data())
                 << lcompute::synchronize();
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
