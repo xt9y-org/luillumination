@@ -3,7 +3,6 @@
 #include "sources/reference.h"
 #include <chrono>
 #include <numeric>
-#include <cstring>
 
 namespace research
 {
@@ -224,9 +223,8 @@ namespace research
                 }
                 for (uint32_t i = 0; i < light_count; ++i)
                 {
-                    uint32_t bits = 0;
-                    std::memcpy(&bits, &cutoff[i], sizeof(bits));
-                    alias[i * 2] = luisa::make_uint2(emitters[i], bits);
+                    uint32_t threshold = uint32_t(std::clamp(double(cutoff[i]) * 16777216.0, 0.0, 16777216.0));
+                    alias[i * 2] = luisa::make_uint2(emitters[i], threshold);
                     alias[i * 2 + 1] = luisa::make_uint2(emitters[other[i]], 0u);
                 }
             }
