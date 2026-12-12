@@ -133,7 +133,7 @@ namespace research
         uint32_t paths = 4096;
         uint32_t batches = 4096;
         uint32_t cells = 262144;
-        uint32_t memory_mib = 64;
+        uint32_t memory_mib = 0; // Automatic unless explicitly capped.
         uint32_t primary_samples = 1;
     };
 
@@ -194,19 +194,31 @@ namespace research
             receiver_bytes = receiver_count * sizeof(luisa::uint2);
 
             const size_t triangles = geometry.triangles.size();
-            const uint64_t budget = uint64_t(config.memory_mib) * 1024u * 1024u;
+            constexpr uint64_t mib = 1024u * 1024u;
             const uint64_t metadata = triangles * sizeof(uint32_t) +
                 std::max<size_t>(1, light_count) * sizeof(luisa::uint2) + receiver_bytes;
+
             // Six scalar FP32 accumulators per cell: RGB on each side.
+            // In automatic mode reserve only what the requested atlas needs,
+            // including the mandatory one-cell-per-triangle base level.
+            const uint64_t minimum = metadata + uint64_t(triangles) * 24u;
+            const uint64_t requested = std::max<uint64_t>(triangles, config.cells);
+            const uint64_t budget = config.memory_mib ?
+                uint64_t(config.memory_mib) * mib : metadata + requested * 24u;
             const uint64_t max_cells = budget > metadata ? (budget - metadata) / 24u : 0u;
+
+            std::fprintf(stderr,
+                "Photon atlas budget: %zu triangles, minimum %.2f MiB, %s %.2f MiB\\n",
+                triangles, double(minimum) / mib,
+                config.memory_mib ? "explicit cap" : "automatic budget", double(budget) / mib);
+
             if (max_cells < triangles)
                 throw std::runtime_error(
-                    "Photon atlas budget cannot hold one cell per triangle; increase LUILLUMINATION_PHOTON_MEMORY_MIB"
+                    "Photon atlas needs at least " + std::to_string((minimum + mib - 1u) / mib) +
+                    " MiB; unset LUILLUMINATION_PHOTON_MEMORY_MIB or increase its explicit limit"
                 );
 
-            const uint64_t target = std::min<uint64_t>(
-                max_cells, std::max<uint64_t>(triangles, config.cells)
-            );
+            const uint64_t target = std::min(max_cells, requested);
 
             std::vector<float> areas(triangles);
             float max_area = 0.f;
@@ -244,7 +256,7 @@ namespace research
             std::vector<uint32_t> map(triangles);
             for (size_t i = 0; i < triangles; ++i)
             {
-                uint32_t n = subdivisions(areas[i], high);
+                uint32_t n = target == triangles ? 1u : subdivisions(areas[i], high);
                 if (uint64_t(cell_count) + n * n > target ||
                     uint64_t(cell_count) + n * n >= (1u << 26u))
                     throw std::runtime_error("Photon atlas cell limit exceeded");

@@ -198,7 +198,7 @@ namespace renderer
     static float ERROR_GAIN = 2.0f;
     static float ENVIRONMENT = .3f;
     static float LOD = 1.0f;
-    static std::string NANITE_ERROR;
+    static std::string NANITE_ERROR, EXPERIMENT_ERROR;
 
     static void reset(bool transport = true)
     {
@@ -413,7 +413,12 @@ namespace renderer
             ImGui::SetNextWindowPos({630, 5}, ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize({645, 335}, ImGuiCond_FirstUseEver);
             if (ImGui::Begin("Realtime | Experiment"))
-                ImGui::TextUnformatted("No experimental GI on main.");
+            {
+                if (EXPERIMENT_ERROR.empty())
+                    ImGui::TextUnformatted("No experimental GI registered.");
+                else
+                    ImGui::TextWrapped("%s", EXPERIMENT_ERROR.c_str());
+            }
             ImGui::End();
         }
 
@@ -565,11 +570,20 @@ namespace init
         config.paths = env_uint("LUILLUMINATION_PHOTON_PATHS", 4096u, 1u, 65536u);
         config.batches = env_uint("LUILLUMINATION_PHOTON_BATCHES", 4096u, 1u, 65536u);
         config.cells = env_uint("LUILLUMINATION_PHOTON_CELLS", 262144u, 1u, 10000000u);
-        config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 64u, 1u, 256u);
+        config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 0u, 0u, 512u);
         config.primary_samples = env_uint("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES", 1u, 1u, 4u);
 
-        auto algorithms = research::make_experiments(GPU, STREAM, *::renderer::GEOMETRY,
-            geometry, RESOLUTION, config);
+        std::vector<std::unique_ptr<research::Experiment>> algorithms;
+        try
+        {
+            algorithms = research::make_experiments(GPU, STREAM, *::renderer::GEOMETRY,
+                geometry, RESOLUTION, config);
+        }
+        catch (const std::exception &error)
+        {
+            ::renderer::EXPERIMENT_ERROR = error.what();
+            std::fprintf(stderr, "Photon mapper unavailable: %s\\n", error.what());
+        }
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 
         for (auto &algorithm : algorithms)
