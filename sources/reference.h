@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/research_scene.h"
+#include "sources/sampling.h"
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <utility>
@@ -13,7 +14,7 @@ namespace research
     struct GpuScene {
         lcompute::Buffer<luisa::float4> triangles, bounds;
         lcompute::Buffer<luisa::uint4> nodes;
-        lcompute::Buffer<uint32_t> lights;
+        lcompute::Buffer<luisa::float4> lights;
         lcompute::Buffer<luisa::float3> vertices;
         lcompute::Buffer<lcompute::Triangle> indices;
         lcompute::Mesh mesh;
@@ -33,7 +34,34 @@ namespace research
                 return luisa::make_float4(v[0], v[1], v[2], w);
             };
 
+            std::vector<double> weights;
+            weights.reserve(geometry.lights.size());
+
+            for (uint32_t id : geometry.lights)
+            {
+                const auto &triangle = geometry.triangles[id];
+                auto normal = cross(sub(triangle.b, triangle.a), sub(triangle.c, triangle.a));
+                double area = .5 * std::sqrt(double(dot(normal, normal)));
+                double energy = dot(triangle.emission, {.2126f, .7152f, .0722f});
+                weights.push_back(area * energy);
+            }
+
+            auto alias = light_alias(weights);
+            std::vector<luisa::float4> light_data;
+            light_data.reserve(std::max<size_t>(1, alias.size()));
+
+            for (size_t i = 0; i < alias.size(); ++i)
+            {
+                const auto &entry = alias[i];
+                light_data.push_back(luisa::make_float4(
+                    float(geometry.lights[i]), float(geometry.lights[entry.alias]),
+                    entry.threshold, entry.probability));
+            }
+
+            if (light_data.empty()) light_data.push_back(luisa::make_float4(0.f));
+
             t.reserve(geometry.triangles.size() * (native_rt ? 2 : 5));
+            size_t emitter = 0;
 
             for (const auto &triangle : geometry.triangles)
             {
@@ -44,7 +72,11 @@ namespace research
                     t.push_back(pack(sub(triangle.c, triangle.a)));
                 }
                 t.push_back(pack(triangle.color));
-                t.push_back(pack(triangle.emission));
+                const size_t id = size_t(&triangle - geometry.triangles.data());
+                float probability = 0.f;
+                if (emitter < geometry.lights.size() && geometry.lights[emitter] == id)
+                    probability = alias[emitter++].probability;
+                t.push_back(pack(triangle.emission, probability));
             }
 
             if (!native_rt)
@@ -60,16 +92,13 @@ namespace research
             node_count = static_cast<uint32_t>(n.size());
             light_count = static_cast<uint32_t>(geometry.lights.size());
 
-            auto light_ids = geometry.lights;
-            if (light_ids.empty()) light_ids.push_back(0);
-
             triangles = gpu.create_buffer<luisa::float4>(t.size());
-            lights = gpu.create_buffer<uint32_t>(light_ids.size());
+            lights = gpu.create_buffer<luisa::float4>(light_data.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
-                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t);
+                n.size() * sizeof(n[0]) + light_data.size() * sizeof(light_data[0]);
 
-            stream << triangles.copy_from(t.data()) << lights.copy_from(light_ids.data());
+            stream << triangles.copy_from(t.data()) << lights.copy_from(light_data.data());
 
             if (native_rt)
             {
@@ -113,23 +142,13 @@ namespace research
         }
     };
 
-    // Shared full-path sample in primary sample space. The caller owns the RNG seed.
-    // The reference and experiment use the same transport, but never share history.
-    static lcompute::Float3 sample_path(
-        const GpuScene &scene, lcompute::UInt2 xy, lcompute::UInt2 size,
-        lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
-        lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
-        lcompute::UInt max_depth, lcompute::Float environment)
+    namespace transport
     {
         using namespace lcompute;
 
-        auto &tris = scene.triangles;
-        auto &boxes = scene.bounds;
-        auto &nodes = scene.nodes;
-        auto &lights = scene.lights;
-        const uint32_t nn = scene.node_count, nl = scene.light_count;
-
-        auto read_geometry = [&](UInt id) -> std::tuple<Float3, Float3, Float3> {
+        static std::tuple<Float3, Float3, Float3> read_geometry(const GpuScene &scene, UInt id)
+        {
+            auto &tris = scene.triangles;
             if (scene.native_rt)
             {
                 Float3 a = scene.vertices->read(id * 3u);
@@ -140,28 +159,29 @@ namespace research
 
             return {tris->read(id * 5u).xyz(), tris->read(id * 5u + 1u).xyz(),
                 tris->read(id * 5u + 2u).xyz()};
-        };
+        }
 
-        auto read_color = [&](UInt id) -> Float3 {
+        static Float3 read_color(const GpuScene &scene, UInt id)
+        {
+            auto &tris = scene.triangles;
             if (scene.native_rt) return tris->read(id * 2u).xyz();
             return tris->read(id * 5u + 3u).xyz();
-        };
+        }
 
-        auto read_emission = [&](UInt id) -> Float3 {
-            if (scene.native_rt) return tris->read(id * 2u + 1u).xyz();
-            return tris->read(id * 5u + 4u).xyz();
-        };
+        static Float4 read_light(const GpuScene &scene, UInt id)
+        {
+            auto &tris = scene.triangles;
+            if (scene.native_rt) return tris->read(id * 2u + 1u);
+            return tris->read(id * 5u + 4u);
+        }
 
-        UInt state = initial_state;
-        auto rng = [&]() {
-            state = state * 747796405u + 2891336453u;
-            UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-            word = (word >> 22u) ^ word;
-
-            return cast<float>(word >> 8u) * (1.f / 16777216.f);
-        };
-
-        auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit = false) {
+        static std::pair<Float, UInt> trace(const GpuScene &scene, Float3 origin,
+            Float3 direction, Float far_t, bool any_hit = false)
+        {
+            auto &tris = scene.triangles;
+            auto &boxes = scene.bounds;
+            auto &nodes = scene.nodes;
+            const uint32_t nn = scene.node_count;
             Float best = far_t;
             UInt hit = 0xffffffffu;
 
@@ -261,10 +281,88 @@ namespace research
             });
 
             return std::pair{best, hit};
-        };
+        }
 
-        auto power = [](Float a, Float b) {
+        static UInt sample_light(const GpuScene &scene, Float column, Float coin)
+        {
+            auto entry = scene.lights->read(min(cast<uint32_t>(column * float(scene.light_count)),
+                scene.light_count - 1u));
+            return cast<uint32_t>(select(entry.y, entry.x, coin < entry.z));
+        }
+
+        static Float power(Float a, Float b)
+        {
             return a * a / max(a * a + b * b, 1e-30f);
+        }
+
+        static Float epsilon(Float3 p)
+        {
+            return max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
+        }
+
+        // Direct-light contribution in the global emitter-area sampling domain.
+        // Includes the same NEE MIS weight used by the independent path tracer.
+        static Float3 direct(const GpuScene &scene, Float3 point, Float3 normal,
+            Float3 color, UInt light_id, Float2 uv, Bool competing_bsdf)
+        {
+            auto [la, e1, e2] = read_geometry(scene, light_id);
+            auto light = read_light(scene, light_id);
+            Float a = sqrt(uv.x);
+            Float3 lp = la + e1 * (a * (1.f - uv.y)) + e2 * (a * uv.y);
+            Float3 delta = lp - point;
+            Float dist2 = dot(delta, delta);
+            Float dist = sqrt(dist2);
+            Float3 direction = delta / max(dist, 1e-12f);
+            Float cos_s = max(0.f, dot(normal, direction));
+            Float cos_l = abs(dot(normalize(cross(e1, e2)), -direction));
+            Float area = .5f * length(cross(e1, e2));
+            Float eps = epsilon(point);
+            Float3 contribution = make_float3(0.f);
+
+            if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
+                Float pdf = light.w * dist2 / max(area * cos_l, 1e-30f);
+                Float bsdf = cos_s * .31830988618f;
+                Float3 origin = point + normal * eps;
+                Float3 shadow_delta = lp - origin;
+                Float shadow_dist = length(shadow_delta);
+                auto [t, blocker] = trace(scene, origin, shadow_delta / max(shadow_dist, 1e-12f),
+                    max(shadow_dist - eps, 0.f), true);
+
+                if_(blocker == 0xffffffffu, [&] {
+                    Float mis = select(1.f, power(pdf, bsdf), competing_bsdf);
+                    contribution = color * light.xyz() * (bsdf * mis / max(pdf, 1e-30f));
+                });
+            });
+
+            return contribution;
+        }
+    }
+
+    struct PrimarySurface {
+        lcompute::Float3 position = lcompute::make_float3(0.f);
+        lcompute::UInt id = 0xffffffffu;
+    };
+
+    // Shared full-path sample in primary sample space. The caller owns the RNG seed.
+    // The reference and experiment use the same transport, but never share history.
+    static lcompute::Float3 sample_path(
+        const GpuScene &scene, lcompute::UInt2 xy, lcompute::UInt2 size,
+        lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
+        lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
+        lcompute::UInt max_depth, lcompute::Float environment, PrimarySurface *primary = nullptr)
+    {
+        using namespace lcompute;
+
+        using namespace transport;
+        const uint32_t nl = scene.light_count;
+
+        UInt state = initial_state;
+        auto rng = [&]() {
+            state = state * 747796405u + 2891336453u;
+            UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+            word = (word >> 22u) ^ word;
+
+            return cast<float>(word >> 8u) * (1.f / 16777216.f);
         };
 
         Float jitter_x = rng(), jitter_y = rng();
@@ -282,23 +380,29 @@ namespace research
 
         for (auto bounce : dynamic_range(max_depth))
         {
-            auto [t, id] = trace(origin, dir, 1e30f);
+            auto [t, id] = trace(scene, origin, dir, 1e30f);
 
             if_(id == 0xffffffffu, [&] {
                 radiance += throughput * environment;
                 break_();
             });
 
-            auto [a, e1, e2] = read_geometry(id);
-            auto color = read_color(id);
-            auto emission = read_emission(id);
+            auto [a, e1, e2] = read_geometry(scene, id);
+            auto color = read_color(scene, id);
+            auto light = read_light(scene, id);
+            auto emission = light.xyz();
 
             Float3 point = origin + dir * t;
+            if (primary)
+                if_(bounce == 0u, [&] {
+                    primary->position = point;
+                    primary->id = id;
+                });
             Float3 n = normalize(cross(e1, e2));
 
             if_(dot(n, dir) > 0.f, [&] { n = -n; });
 
-            Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
+            Float eps = epsilon(point);
             Float weight = 1.f;
 
             // MIS on light hits.
@@ -307,8 +411,8 @@ namespace research
                 if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
                     auto delta = point - previous_point;
                     Float area = .5f * length(cross(e1, e2));
-                    Float pdf = dot(delta, delta) /
-                        (float(nl) * area * max(abs(dot(n, dir)), 1e-12f));
+                    Float pdf = light.w * dot(delta, delta) /
+                        max(area * abs(dot(n, dir)), 1e-30f);
 
                     weight = power(previous_pdf, pdf);
                 });
@@ -317,47 +421,22 @@ namespace research
             radiance += throughput * emission * weight;
             if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
 
-            // Next-event estimation and power-heuristic MIS.
+            // The hybrid experiment supplies its own first-bounce NEE.
+            // Keep the remaining path estimator and all MIS terms unchanged.
             if (nl > 0)
             {
-                UInt light_id = lights->read(min(cast<uint32_t>(rng() * float(nl)), nl - 1u));
-                auto [la, le1, le2] = read_geometry(light_id);
-                auto le = read_emission(light_id);
+                auto nee = [&] {
+                    Float column = rng(), coin = rng();
+                    UInt light_id = sample_light(scene, column, coin);
+                    Float u = rng(), v = rng();
+                    radiance += throughput * direct(scene, point, n, color, light_id,
+                        make_float2(u, v), bounce + 1u < max_depth);
+                };
 
-                Float a = sqrt(rng()), b = rng();
-                auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
-                auto delta = lp - point;
-                Float dist2 = dot(delta, delta);
-                Float dist = sqrt(dist2);
-                Float3 ldir = delta / max(dist, 1e-12f);
-
-                Float cos_s = max(0.f, dot(n, ldir));
-                Float cos_l = abs(dot(normalize(cross(le1, le2)), -ldir));
-                Float area = .5f * length(cross(le1, le2));
-
-                if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
-                    Float pdf = dist2 / (float(nl) * area * cos_l);
-                    Float bsdf = cos_s * .31830988618f;
-
-                    auto shadow_o = point + n * eps;
-                    auto shadow_delta = lp - shadow_o;
-                    Float shadow_dist = length(shadow_delta);
-                    auto [st, blocker] = trace(
-                        shadow_o, shadow_delta / max(shadow_dist, 1e-12f),
-                        max(shadow_dist - eps, 0.f), true
-                    );
-
-                    if_(blocker == 0xffffffffu, [&] {
-                        // At the last bounce there is no competing BSDF light sample.
-                        Float mis = 1.f;
-
-                        if_(bounce + 1u < max_depth, [&] {
-                            mis = power(pdf, bsdf);
-                        });
-
-                        radiance += throughput * color * le * (bsdf * mis / max(pdf, 1e-30f));
-                    });
-                });
+                if (primary)
+                    if_(bounce != 0u, nee);
+                else
+                    nee();
             }
 
             if_(bounce + 1u >= max_depth, [&] { break_(); });
