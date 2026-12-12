@@ -2,6 +2,7 @@
 
 #include "sources/software_trace.h"
 #include "sources/light_sampling.h"
+#include "sources/emitter_sampling.h"
 #include "sources/path_denoise.h"
 #include <luisa/runtime/command_list.h>
 
@@ -20,7 +21,7 @@ namespace research
         using UBuffer = lcompute::Buffer<uint32_t>;
 
         lcompute::Buffer<F4> origin, direction, throughput, radiance, previous;
-        lcompute::Buffer<F4> shadow_origin, shadow_direction, shadow_value;
+        lcompute::Buffer<F4> shadow_origin, shadow_direction, shadow_value, environment_direction, environment_value;
         lcompute::Buffer<U4> stats;
         UBuffer queues[2], shadows, counts;
         UBuffer sorted, histogram, offsets, sort_entries;
@@ -29,8 +30,8 @@ namespace research
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
         using Reset = lcompute::Shader1D<uint32_t, uint32_t>;
         using Shade = lcompute::Shader1D<UBuffer, UBuffer, uint32_t, uint32_t, uint32_t,
-            uint32_t, uint32_t, uint32_t, float, bool, bool>;
-        using Shadow = lcompute::Shader1D<bool>;
+            uint32_t, uint32_t, uint32_t, float, bool, bool, bool, bool>;
+        using Shadow = lcompute::Shader1D<bool, bool>;
         using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool>;
 
         Generate generate;
@@ -49,6 +50,7 @@ namespace research
             auto u32 = [&] { return gpu.create_buffer<uint32_t>(capacity); };
             origin = f4(); direction = f4(); throughput = f4(); radiance = f4(); previous = f4();
             shadow_origin = f4(); shadow_direction = f4(); shadow_value = f4();
+            environment_direction = f4(); environment_value = f4();
             stats = gpu.create_buffer<U4>(capacity);
             queues[0] = u32(); queues[1] = u32(); shadows = u32();
             counts = gpu.create_buffer<uint32_t>(3u);
@@ -59,7 +61,6 @@ namespace research
             auto &directions = scene.directions;
             auto &normals = scene.normals;
             auto &materials = scene.materials;
-            auto &vertices = scene.vertices;
             auto &pixel_counters = buffers.counters;
             const uint32_t nl = scene.light_count;
 
@@ -90,14 +91,14 @@ namespace research
             });
 
             shade = gpu.compile<1>([&](BufferUInt active, BufferUInt next, UInt active_count,
-                UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile, Bool hierarchical) {
+                UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool solid, Bool env_nee) {
                 UInt index = dispatch_id().x;
                 if_(index < counts->read(active_count), [&] {
                     UInt slot = active.read(index);
                     UInt pixel = base + slot / spp;
                     UInt sample = slot % spp;
                     UInt pixel_seed = sample_hash(pixel) ^ seed;
-                    UInt dim = 2u + bounce * 7u;
+                    UInt dim = 2u + bounce * 9u;
                     auto rng = [&](UInt d) { return sample_dimension(directions, sample, d, pixel_seed); };
                     auto power = [](Float a, Float b) { return a * a / max(a * a + b * b, 1e-30f); };
                     Float3 o = origin->read(slot).xyz();
@@ -105,6 +106,11 @@ namespace research
                     Float3 beta = throughput->read(slot).xyz();
                     Float3 L = radiance->read(slot).xyz();
                     auto prev = previous->read(slot);
+                    Bool pending = false;
+                    if_(env_nee, [&] {
+                        shadow_direction->write(slot, make_float4(0.f, 0.f, 0.f, -1.f));
+                        environment_direction->write(slot, make_float4(0.f));
+                    });
                     UInt4 counter = make_uint4(0u);
                     if_(profile, [&] { counter = stats->read(slot); });
                     UInt path_count = counter.x, shadow_count = counter.y;
@@ -112,7 +118,9 @@ namespace research
                     auto [t, id] = trace_software(scene, o, d, 1e30f, false, profile,
                         path_count, shadow_count, boxes, triangles);
                     if_(id == SoftwareScene::invalid, [&] {
-                        L += beta * environment;
+                        Float mis = 1.f;
+                        if_(env_nee & (bounce > 0u), [&] { mis = .5f; });
+                        L += beta * environment * mis;
                     }).else_([&] {
                         auto na = normals->read(id);
                         auto color = materials->read(id * 2u).xyz();
@@ -124,9 +132,8 @@ namespace research
                         if (nl > 0)
                         {
                             if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
-                                auto delta = point - prev.xyz();
-                                Float pdf = light_selection_pdf(scene, id, prev.xyz(), hierarchical) * dot(delta, delta) /
-                                    (na.w * max(abs(dot(n, d)), 1e-12f));
+                                Float pdf = light_selection_pdf(scene, id, prev.xyz(), hierarchical) *
+                                    emitter_pdf(scene, id, prev.xyz(), point, solid);
                                 weight = power(prev.w, pdf);
                             });
                         }
@@ -136,30 +143,34 @@ namespace research
                             {
                                 auto [light, selection_pdf] = select_light(scene, point,
                                     rng(dim), rng(dim + 1u), hierarchical);
-                                auto a = vertices->read(light * 3u).xyz();
-                                auto e1 = vertices->read(light * 3u + 1u).xyz() - a;
-                                auto e2 = vertices->read(light * 3u + 2u).xyz() - a;
                                 auto le = materials->read(light * 2u + 1u).xyz();
                                 auto normal_area = normals->read(light);
-                                Float r = sqrt(rng(dim + 2u)), q = rng(dim + 3u);
-                                auto lp = a + e1 * (r * (1.f - q)) + e2 * (r * q);
+                                auto [lp, directional_pdf] = sample_emitter(scene, light, point,
+                                    rng(dim + 2u), rng(dim + 3u), solid);
                                 auto delta = lp - point;
                                 Float dist2 = dot(delta, delta), dist = sqrt(dist2);
                                 auto ldir = delta / max(dist, 1e-12f);
                                 Float cs = max(dot(n, ldir), 0.f);
                                 Float cl = abs(dot(normal_area.xyz(), -ldir));
                                 if_((cs > 0.f) & (cl > 1e-8f) & (dist > 2.f * eps), [&] {
-                                    Float pdf = selection_pdf * dist2 / (normal_area.w * cl);
+                                    Float pdf = selection_pdf * directional_pdf;
                                     Float bsdf = cs * .31830988618f, mis = 1.f;
-                                    if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
+                                    if_(env_nee & (environment > 0.f) & (bounce + 1u < max_depth), [&] {
+                                auto ed = sample_cosine(n, rng(dim + 7u), rng(dim + 8u));
+                                shadow_origin->write(slot, make_float4(offset_ray(point, n), 0.f));
+                                environment_direction->write(slot, make_float4(ed, 1.f));
+                                environment_value->write(slot, make_float4(beta * color * environment * .5f, 0.f));
+                                pending = true;
+                            });
+
+                            if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
                                     auto so = offset_ray(point, n);
                                     auto sd = lp - so;
                                     Float distance = length(sd);
                                     shadow_origin->write(slot, make_float4(so, 0.f));
                                     shadow_direction->write(slot, make_float4(sd / max(distance, 1e-12f), max(distance - eps, 0.f)));
                                     shadow_value->write(slot, make_float4(beta * color * le * (bsdf * mis / max(pdf, 1e-30f)), 0.f));
-                                    UInt queue_index = counts->atomic(2u).fetch_add(1u);
-                                    shadows->write(queue_index, slot);
+                                    pending = true;
                                 });
                             }
 
@@ -172,13 +183,7 @@ namespace research
                                     beta /= p;
                                 });
                                 if_(survive, [&] {
-                                    Float r = sqrt(rng(dim + 5u)), phi = 6.28318530718f * rng(dim + 6u);
-                                    Float3 axis = make_float3(0.f, 1.f, 0.f);
-                                    if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-                                    auto tangent = normalize(cross(axis, n));
-                                    auto bitangent = cross(n, tangent);
-                                    Float3 nd = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
-                                        n * sqrt(max(0.f, 1.f - r * r)));
+                                    Float3 nd = sample_cosine(n, rng(dim + 5u), rng(dim + 6u));
                                     origin->write(slot, make_float4(offset_ray(point, n), 0.f));
                                     direction->write(slot, make_float4(nd, 0.f));
                                     throughput->write(slot, make_float4(beta, 0.f));
@@ -189,12 +194,16 @@ namespace research
                             });
                         });
                     });
+                    if_(pending, [&] {
+                        UInt queue_index = counts->atomic(2u).fetch_add(1u);
+                        shadows->write(queue_index, slot);
+                    });
                     radiance->write(slot, make_float4(L, 0.f));
                     if_(profile, [&] { stats->write(slot, make_uint4(path_count, shadow_count, boxes, triangles)); });
                 });
             });
 
-            shadow = gpu.compile<1>([&](Bool profile) {
+            shadow = gpu.compile<1>([&](Bool profile, Bool env_nee) {
                 UInt index = dispatch_id().x;
                 if_(index < counts->read(2u), [&] {
                     UInt slot = shadows->read(index);
@@ -203,11 +212,26 @@ namespace research
                     if_(profile, [&] { counter = stats->read(slot); });
                     UInt path_count = counter.x, shadow_count = counter.y;
                     UInt boxes = counter.z, triangles = counter.w;
-                    auto [t, blocker] = trace_software(scene, shadow_origin->read(slot).xyz(), d.xyz(),
-                        d.w, true, profile, path_count, shadow_count, boxes, triangles);
-                    if_(blocker == SoftwareScene::invalid, [&] {
-                        radiance->write(slot, radiance->read(slot) + shadow_value->read(slot));
+                    Float4 L = radiance->read(slot);
+                    auto so = shadow_origin->read(slot).xyz();
+                    if_(!env_nee | (d.w >= 0.f), [&] {
+                        auto [t, blocker] = trace_software(scene, so, d.xyz(),
+                            d.w, true, profile, path_count, shadow_count, boxes, triangles);
+                        if_(blocker == SoftwareScene::invalid, [&] {
+                            L += shadow_value->read(slot);
+                        });
                     });
+                    if_(env_nee, [&] {
+                        auto ed = environment_direction->read(slot);
+                        if_(ed.w > 0.f, [&] {
+                            auto [t, blocker] = trace_software(scene, so, ed.xyz(),
+                                1e30f, true, profile, path_count, shadow_count, boxes, triangles);
+                            if_(blocker == SoftwareScene::invalid, [&] {
+                                L += environment_value->read(slot);
+                            });
+                        });
+                    });
+                    radiance->write(slot, L);
                     if_(profile, [&] { stats->write(slot, make_uint4(path_count, shadow_count, boxes, triangles)); });
                 });
             });
@@ -272,12 +296,12 @@ namespace research
 
         static constexpr size_t working_bytes()
         {
-            return size_t(capacity) * (sizeof(F4) * 8 + sizeof(U4) + sizeof(uint32_t) * 5) + (3 + 2 * sort_bins) * sizeof(uint32_t);
+            return size_t(capacity) * (sizeof(F4) * 10 + sizeof(U4) + sizeof(uint32_t) * 5) + (3 + 2 * sort_bins) * sizeof(uint32_t);
         }
 
         void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
             luisa::float3 forward, luisa::float3 right, luisa::float3 up, float tan_fov,
-            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical, bool reorder)
+            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical, bool reorder, bool solid, bool env_nee)
         {
             auto size = output.size();
             uint32_t total = size.x * size.y;
@@ -293,8 +317,8 @@ namespace research
                     uint32_t in = bounce & 1u, out = in ^ 1u;
                     auto &active = reorder && bounce > 0u ? sorted : queues[in];
                     commands << reset(out, 0u).dispatch(1u)
-                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical).dispatch(paths)
-                        << shadow(profile).dispatch(paths);
+                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths)
+                        << shadow(profile, env_nee).dispatch(paths);
                     if (reorder && bounce + 1u < max_depth)
                     {
                         commands << clear_histogram().dispatch(sort_bins)
