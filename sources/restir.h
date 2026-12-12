@@ -89,7 +89,7 @@ namespace research::restir
     // Global emitter-area domain: shifting a stored light sample to a new
     // receiver has unit domain Jacobian. Visibility and MIS are recomputed.
     static Float3 reconnect(const GpuScene &scene, Float4 surface, Float3 camera,
-        UInt seed, UInt max_depth)
+        UInt seed, UInt max_depth, bool visibility = false)
     {
         Float3 result = make_float3(0.f);
         if (scene.light_count)
@@ -101,7 +101,7 @@ namespace research::restir
                     uniform(seed ^ 0x91e10da5u));
                 result = transport::direct(scene, surface.xyz(), normal(scene, surface, camera),
                     transport::read_color(scene, cast<uint32_t>(surface.w)),
-                    light_id, uv, max_depth > 1u);
+                    light_id, uv, max_depth > 1u, visibility);
             });
         }
         return result;
@@ -120,7 +120,8 @@ namespace research::restir
             Float color_delta = length(ca - cb);
             good = (dot(na, nb) > .9f) & (color_delta < .25f) &
                 (length(delta) < tolerance * footprint) &
-                (abs(dot(na, delta)) < max(.5f * footprint, 1e-4f));
+                (max(abs(dot(na, delta)), abs(dot(nb, delta))) <
+                    max(.5f * footprint, 1e-4f));
         });
         return good;
     }
@@ -294,8 +295,10 @@ namespace research::restir
                     UInt neighbor = linear(p, size);
                     Bool use_direct = true;
                     if_(gate != 0u, [&] {
-                        use_direct = compatible(scene, receiver, surface->read(current + neighbor),
-                            camera, camera, footprint(receiver, camera, tan_fov, size.y), 3.f);
+                        auto other = surface->read(current + neighbor);
+                        Float radius = min(footprint(receiver, camera, tan_fov, size.y),
+                            footprint(other, camera, tan_fov, size.y));
+                        use_direct = compatible(scene, receiver, other, camera, camera, radius, 3.f);
                     });
 
                     if_((direct_enabled != 0u) & use_direct, [&] {
@@ -333,7 +336,10 @@ namespace research::restir
             }
             duplication->write(index, duplicates);
 
-            output.write(xy, make_float4(direct.rgb * direct.weight() +
+            // Resampling used unoccluded targets. Trace visibility only for
+            // the selected light and retain the original target normalization.
+            Float3 visible = reconnect(scene, receiver, camera, direct.seed, max_depth, true);
+            output.write(xy, make_float4(visible * direct.weight() +
                 indirect.rgb * indirect.weight(), 1.f));
         });
     }

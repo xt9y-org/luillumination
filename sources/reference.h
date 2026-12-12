@@ -303,7 +303,7 @@ namespace research
         // Direct-light contribution in the global emitter-area sampling domain.
         // Includes the same NEE MIS weight used by the independent path tracer.
         static Float3 direct(const GpuScene &scene, Float3 point, Float3 normal,
-            Float3 color, UInt light_id, Float2 uv, Bool competing_bsdf)
+            Float3 color, UInt light_id, Float2 uv, Bool competing_bsdf, bool visibility = true)
         {
             auto [la, e1, e2] = read_geometry(scene, light_id);
             auto light = read_light(scene, light_id);
@@ -322,16 +322,21 @@ namespace research
             if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
                 Float pdf = light.w * dist2 / max(area * cos_l, 1e-30f);
                 Float bsdf = cos_s * .31830988618f;
-                Float3 origin = point + normal * eps;
-                Float3 shadow_delta = lp - origin;
-                Float shadow_dist = length(shadow_delta);
-                auto [t, blocker] = trace(scene, origin, shadow_delta / max(shadow_dist, 1e-12f),
-                    max(shadow_dist - eps, 0.f), true);
+                Float mis = select(1.f, power(pdf, bsdf), competing_bsdf);
+                contribution = color * light.xyz() * (bsdf * mis / max(pdf, 1e-30f));
 
-                if_(blocker == 0xffffffffu, [&] {
-                    Float mis = select(1.f, power(pdf, bsdf), competing_bsdf);
-                    contribution = color * light.xyz() * (bsdf * mis / max(pdf, 1e-30f));
-                });
+                if (visibility)
+                {
+                    Float3 origin = point + normal * eps;
+                    Float3 shadow_delta = lp - origin;
+                    Float shadow_dist = length(shadow_delta);
+                    auto [t, blocker] = trace(scene, origin, shadow_delta / max(shadow_dist, 1e-12f),
+                        max(shadow_dist - eps, 0.f), true);
+
+                    if_(blocker != 0xffffffffu, [&] {
+                        contribution = make_float3(0.f);
+                    });
+                }
             });
 
             return contribution;
