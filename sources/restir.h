@@ -71,9 +71,9 @@ namespace research::restir
             indirect_sample = gpu.create_buffer<luisa::float4>(n);
             indirect_meta = gpu.create_buffer<luisa::uint2>(n);
             duplication = gpu.create_buffer<luisa::uint2>(n);
-            fresh = gpu.create_buffer<luisa::float4>(n);
-            endpoint = gpu.create_buffer<luisa::float4>(n);
-            suffix = gpu.create_buffer<luisa::float4>(n);
+            fresh = gpu.create_buffer<luisa::float4>(2 * n);
+            endpoint = gpu.create_buffer<luisa::float4>(2 * n);
+            suffix = gpu.create_buffer<luisa::float4>(2 * n);
             paired = gpu.create_buffer<luisa::float4>(n);
             filtered = gpu.create_buffer<luisa::float4>(2 * n);
         }
@@ -239,15 +239,15 @@ namespace research::restir
     static std::pair<Float3, Float3> reconnect_pair(const GpuScene &scene, Float4 receiver,
         Float4 other, Float4 own_endpoint, Float3 own_suffix, Float3 own_value,
         Float4 incoming_endpoint, Float3 incoming_suffix, Float3 incoming_value,
-        Float3 camera)
+        Float3 camera, Float3 other_camera)
     {
         Float3 result = own_value;
         Float3 other_result = incoming_value;
 
         if_((receiver.w >= 0.f) & (other.w >= 0.f), [&] {
             auto own = connection(scene, receiver, own_endpoint, own_suffix, camera, false);
-            auto reverse = connection(scene, other, own_endpoint, own_suffix, camera, true);
-            auto source = connection(scene, other, incoming_endpoint, incoming_suffix, camera, false);
+            auto reverse = connection(scene, other, own_endpoint, own_suffix, other_camera, true);
+            auto source = connection(scene, other, incoming_endpoint, incoming_suffix, other_camera, false);
             auto shifted = connection(scene, receiver, incoming_endpoint, incoming_suffix, camera, true);
 
             if_((own.density > 0.f) & (reverse.density > 0.f) &
@@ -303,10 +303,10 @@ namespace research::restir
             PathSuffix path;
             Float3 residual = sample_path(scene, xy, size, camera, forward,
                 right, up, tan_fov, path_seed, max_depth, environment, &primary, &path);
-            fresh->write(index, make_float4(residual, 1.f));
-            endpoints->write(index, make_float4(path.position, select(-1.f,
+            fresh->write(current + index, make_float4(residual, 1.f));
+            endpoints->write(current + index, make_float4(path.position, select(-1.f,
                 cast<float>(path.id), path.id != 0xffffffffu)));
-            suffixes->write(index, make_float4(path.radiance, 0.f));
+            suffixes->write(current + index, make_float4(path.radiance, 0.f));
             Float4 receiver = pack_surface(primary);
             surface->write(current + index, receiver);
 
@@ -393,8 +393,8 @@ namespace research::restir
             if_(inside(p, size), [&] {
                 UInt neighbor = linear(p, size);
                 if_(index < neighbor, [&] {
-                    Float3 own = fresh->read(index).xyz();
-                    Float3 other_value = fresh->read(neighbor).xyz();
+                    Float3 own = fresh->read(current + index).xyz();
+                    Float3 other_value = fresh->read(current + neighbor).xyz();
                     Float4 receiver = surface->read(current + index);
                     Float4 other = surface->read(current + neighbor);
 
@@ -407,9 +407,9 @@ namespace research::restir
 
                     if_(reuse, [&] {
                         auto [a, b] = reconnect_pair(scene, receiver, other,
-                            endpoints->read(index), suffixes->read(index).xyz(), own,
-                            endpoints->read(neighbor), suffixes->read(neighbor).xyz(), other_value,
-                            camera);
+                            endpoints->read(current + index), suffixes->read(current + index).xyz(), own,
+                            endpoints->read(current + neighbor), suffixes->read(current + neighbor).xyz(), other_value,
+                            camera, camera);
                         own = a;
                         other_value = b;
                     });
@@ -418,7 +418,7 @@ namespace research::restir
                     paired->write(neighbor, make_float4(other_value, 1.f));
                 });
             }).else_([&] {
-                paired->write(index, fresh->read(index));
+                paired->write(index, fresh->read(current + index));
             });
         });
     }
@@ -433,16 +433,23 @@ namespace research::restir
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &paired = history.paired;
+        auto &fresh = history.fresh;
+        auto &endpoints = history.endpoint;
+        auto &suffixes = history.suffix;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
             UInt frame, UInt seed, UInt direct_enabled, UInt replay_enabled, UInt gate,
-            UInt suffix_enabled, UInt temporal_enabled, UInt limit) {
+            UInt suffix_enabled, UInt temporal_enabled, UInt limit,
+            Float3 old_camera, Float3 old_forward, Float3 old_right, Float3 old_up,
+            Float old_fov, UInt reset, UInt moved, UInt reproject_enabled) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
             UInt index = xy.x + xy.y * size.x;
-            UInt current = (frame & 1u) * size.x * size.y;
+            UInt n = size.x * size.y;
+            UInt current = (frame & 1u) * n;
+            UInt previous = n - current;
             UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
             Float4 receiver = surface->read(current + index);
             auto d = ds->read(index);
@@ -504,6 +511,34 @@ namespace research::restir
                 if_((temporal_enabled != 0u) | (replay_enabled != 0u), [&] {
                     residual = .5f * (spatial_indirect + indirect.rgb * indirect.weight());
                 });
+            });
+
+            // The previous fresh path is independent of reservoir selection.
+            // Reproject only when moving; on a failed shift preserve the
+            // canonical estimator, never darken a disoccluded pixel.
+            if_((suffix_enabled != 0u) & (temporal_enabled != 0u) &
+                (reproject_enabled != 0u) & (reset == 0u) & (moved != 0u), [&] {
+                Float3 temporal_indirect = fresh->read(current + index).xyz();
+                Int2 old_pixel = reproject(receiver, old_camera, old_forward,
+                    old_right, old_up, old_fov, size);
+
+                if_(inside(old_pixel, size), [&] {
+                    UInt old_index = previous + linear(old_pixel, size);
+                    Float4 other = surface->read(old_index);
+                    Float radius = min(footprint(receiver, camera, tan_fov, size.y),
+                        footprint(other, old_camera, old_fov, size.y));
+
+                    if_(compatible(scene, receiver, other, camera, old_camera, radius, 3.f), [&] {
+                        auto [shifted, unused] = reconnect_pair(scene, receiver, other,
+                            endpoints->read(current + index), suffixes->read(current + index).xyz(),
+                            temporal_indirect, endpoints->read(old_index),
+                            suffixes->read(old_index).xyz(), fresh->read(old_index).xyz(),
+                            camera, old_camera);
+                        temporal_indirect = shifted;
+                    });
+                });
+
+                residual = .5f * (residual + temporal_indirect);
             });
 
             output.write(xy, make_float4(visible * direct.weight() + residual, 1.f));
@@ -673,11 +708,11 @@ namespace research::restir
             changed |= ImGui::Checkbox("Indirect suffix reconnection", &suffix_reuse);
             changed |= ImGui::Checkbox("Residual spatial replay (slow)", &indirect_replay);
             changed |= ImGui::Checkbox("Surface compatibility", &compatibility);
-            changed |= ImGui::Checkbox("Direct temporal reprojection", &reprojection);
+            changed |= ImGui::Checkbox("Temporal path reprojection", &reprojection);
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             changed |= ImGui::Checkbox("Reconstructed display", &reconstruction);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 224. / 1048576.);
+            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 272. / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -702,7 +737,9 @@ namespace research::restir
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
                 frame.frame, frame.seed, uint32_t(direct_reuse),
                 uint32_t(indirect_replay), uint32_t(compatibility),
-                uint32_t(suffix_reuse), uint32_t(temporal_reuse), limit).dispatch(size);
+                uint32_t(suffix_reuse), uint32_t(temporal_reuse), limit,
+                previous.position, previous.forward, previous.right, previous.up,
+                previous.tan_half_fov, reset, moved, uint32_t(reprojection)).dispatch(size);
 
             if (duplication_cap || reconstruction)
                 stream << duplicate().dispatch(size);
