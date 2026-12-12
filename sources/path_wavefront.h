@@ -1,0 +1,259 @@
+#pragma once
+
+#include "sources/software_trace.h"
+#include "sources/path_denoise.h"
+#include <luisa/runtime/command_list.h>
+
+namespace research
+{
+    // Bounded software wavefront candidate. Each live path owns a unique slot;
+    // compact queues carry only slot indices, so no floating-point atomics are
+    // needed for radiance. All scheduling is GPU-side except batch/bounce dispatch.
+    class PathWavefront
+    {
+        static constexpr uint32_t capacity = 262144u;
+        using F4 = luisa::float4;
+        using U4 = luisa::uint4;
+        using Image = lcompute::Image<float>;
+        using UBuffer = lcompute::Buffer<uint32_t>;
+
+        lcompute::Buffer<F4> origin, direction, throughput, radiance, previous;
+        lcompute::Buffer<F4> shadow_origin, shadow_direction, shadow_value;
+        lcompute::Buffer<U4> stats;
+        UBuffer queues[2], shadows, counts;
+
+        using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+            luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
+        using Reset = lcompute::Shader1D<uint32_t, uint32_t>;
+        using Shade = lcompute::Shader1D<UBuffer, UBuffer, uint32_t, uint32_t, uint32_t,
+            uint32_t, uint32_t, uint32_t, float, bool>;
+        using Shadow = lcompute::Shader1D<bool>;
+        using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool>;
+
+        Generate generate;
+        Reset reset;
+        Shade shade;
+        Shadow shadow;
+        Resolve resolve;
+
+    public:
+        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, PathBuffers &buffers)
+        {
+            using namespace lcompute;
+            auto f4 = [&] { return gpu.create_buffer<F4>(capacity); };
+            auto u32 = [&] { return gpu.create_buffer<uint32_t>(capacity); };
+            origin = f4(); direction = f4(); throughput = f4(); radiance = f4(); previous = f4();
+            shadow_origin = f4(); shadow_direction = f4(); shadow_value = f4();
+            stats = gpu.create_buffer<U4>(capacity);
+            queues[0] = u32(); queues[1] = u32(); shadows = u32();
+            counts = gpu.create_buffer<uint32_t>(3u);
+
+            auto &directions = scene.directions;
+            auto &normals = scene.normals;
+            auto &materials = scene.materials;
+            auto &vertices = scene.vertices;
+            auto &lights = scene.light_alias;
+            auto &probability = scene.light_probability;
+            auto &pixel_counters = buffers.counters;
+            const uint32_t nl = scene.light_count;
+
+            generate = gpu.compile<1>([&](UInt base, UInt width, UInt height, UInt spp, UInt seed,
+                Float3 camera, Float3 forward, Float3 right, Float3 up, Float tan_fov, Bool profile) {
+                UInt slot = dispatch_id().x;
+                UInt pixel = base + slot / spp;
+                UInt sample = slot % spp;
+                UInt pixel_seed = sample_hash(pixel) ^ seed;
+                Float jx = sample_dimension(directions, sample, 0u, pixel_seed);
+                Float jy = sample_dimension(directions, sample, 1u, pixel_seed);
+                Float sx = (2.f * (cast<float>(pixel % width) + jx) / cast<float>(width) - 1.f) *
+                    cast<float>(width) / cast<float>(height);
+                Float sy = 1.f - 2.f * (cast<float>(pixel / width) + jy) / cast<float>(height);
+                Float3 d = normalize(forward + tan_fov * (sx * right + sy * up));
+                origin->write(slot, make_float4(camera, 0.f));
+                direction->write(slot, make_float4(d, 0.f));
+                throughput->write(slot, make_float4(1.f));
+                radiance->write(slot, make_float4(0.f));
+                previous->write(slot, make_float4(camera, 0.f));
+                queues[0]->write(slot, slot);
+                if_(profile, [&] { stats->write(slot, make_uint4(0u)); });
+            });
+
+            reset = gpu.compile<1>([&](UInt slot, UInt count) {
+                counts->write(slot, count);
+                counts->write(2u, 0u);
+            });
+
+            shade = gpu.compile<1>([&](BufferUInt active, BufferUInt next, UInt active_count,
+                UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile) {
+                UInt index = dispatch_id().x;
+                if_(index < counts->read(active_count), [&] {
+                    UInt slot = active.read(index);
+                    UInt pixel = base + slot / spp;
+                    UInt sample = slot % spp;
+                    UInt pixel_seed = sample_hash(pixel) ^ seed;
+                    UInt dim = 2u + bounce * 7u;
+                    auto rng = [&](UInt d) { return sample_dimension(directions, sample, d, pixel_seed); };
+                    auto power = [](Float a, Float b) { return a * a / max(a * a + b * b, 1e-30f); };
+                    Float3 o = origin->read(slot).xyz();
+                    Float3 d = direction->read(slot).xyz();
+                    Float3 beta = throughput->read(slot).xyz();
+                    Float3 L = radiance->read(slot).xyz();
+                    auto prev = previous->read(slot);
+                    UInt4 counter = make_uint4(0u);
+                    if_(profile, [&] { counter = stats->read(slot); });
+                    UInt path_count = counter.x, shadow_count = counter.y;
+                    UInt boxes = counter.z, triangles = counter.w;
+                    auto [t, id] = trace_software(scene, o, d, 1e30f, false, profile,
+                        path_count, shadow_count, boxes, triangles);
+                    if_(id == SoftwareScene::invalid, [&] {
+                        L += beta * environment;
+                    }).else_([&] {
+                        auto na = normals->read(id);
+                        auto color = materials->read(id * 2u).xyz();
+                        auto emission = materials->read(id * 2u + 1u).xyz();
+                        Float3 point = o + d * t, n = na.xyz();
+                        if_(dot(n, d) > 0.f, [&] { n = -n; });
+                        Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
+                        Float weight = 1.f;
+                        if (nl > 0)
+                        {
+                            if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
+                                auto delta = point - prev.xyz();
+                                Float pdf = probability->read(id) * dot(delta, delta) /
+                                    (na.w * max(abs(dot(n, d)), 1e-12f));
+                                weight = power(prev.w, pdf);
+                            });
+                        }
+                        L += beta * emission * weight;
+                        if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
+                            if (nl > 0)
+                            {
+                                UInt column = min(cast<uint32_t>(rng(dim) * float(nl)), nl - 1u);
+                                auto entry = lights->read(column * 2u);
+                                UInt light = entry.x;
+                                if_(rng(dim + 1u) >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
+                                    light = lights->read(column * 2u + 1u).x;
+                                });
+                                auto a = vertices->read(light * 3u).xyz();
+                                auto e1 = vertices->read(light * 3u + 1u).xyz() - a;
+                                auto e2 = vertices->read(light * 3u + 2u).xyz() - a;
+                                auto le = materials->read(light * 2u + 1u).xyz();
+                                auto normal_area = normals->read(light);
+                                Float r = sqrt(rng(dim + 2u)), q = rng(dim + 3u);
+                                auto lp = a + e1 * (r * (1.f - q)) + e2 * (r * q);
+                                auto delta = lp - point;
+                                Float dist2 = dot(delta, delta), dist = sqrt(dist2);
+                                auto ldir = delta / max(dist, 1e-12f);
+                                Float cs = max(dot(n, ldir), 0.f);
+                                Float cl = abs(dot(normal_area.xyz(), -ldir));
+                                if_((cs > 0.f) & (cl > 1e-8f) & (dist > 2.f * eps), [&] {
+                                    Float pdf = probability->read(light) * dist2 / (normal_area.w * cl);
+                                    Float bsdf = cs * .31830988618f, mis = 1.f;
+                                    if_(bounce + 1u < max_depth, [&] { mis = power(pdf, bsdf); });
+                                    auto so = point + n * eps;
+                                    auto sd = lp - so;
+                                    Float distance = length(sd);
+                                    shadow_origin->write(slot, make_float4(so, 0.f));
+                                    shadow_direction->write(slot, make_float4(sd / max(distance, 1e-12f), max(distance - eps, 0.f)));
+                                    shadow_value->write(slot, make_float4(beta * color * le * (bsdf * mis / max(pdf, 1e-30f)), 0.f));
+                                    UInt queue_index = counts->atomic(2u).fetch_add(1u);
+                                    shadows->write(queue_index, slot);
+                                });
+                            }
+
+                            if_(bounce + 1u < max_depth, [&] {
+                                beta *= color;
+                                Bool survive = true;
+                                if_(bounce >= 3u, [&] {
+                                    Float p = clamp(max(beta.x, max(beta.y, beta.z)), .05f, .95f);
+                                    survive = rng(dim + 4u) < p;
+                                    beta /= p;
+                                });
+                                if_(survive, [&] {
+                                    Float r = sqrt(rng(dim + 5u)), phi = 6.28318530718f * rng(dim + 6u);
+                                    Float3 axis = make_float3(0.f, 1.f, 0.f);
+                                    if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+                                    auto tangent = normalize(cross(axis, n)), bitangent = cross(n, tangent);
+                                    Float3 nd = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
+                                        n * sqrt(max(0.f, 1.f - r * r)));
+                                    origin->write(slot, make_float4(point + n * eps, 0.f));
+                                    direction->write(slot, make_float4(nd, 0.f));
+                                    throughput->write(slot, make_float4(beta, 0.f));
+                                    previous->write(slot, make_float4(point, max(dot(n, nd), 0.f) * .31830988618f));
+                                    UInt queue_index = counts->atomic(active_count ^ 1u).fetch_add(1u);
+                                    next.write(queue_index, slot);
+                                });
+                            });
+                        });
+                    });
+                    radiance->write(slot, make_float4(L, 0.f));
+                    if_(profile, [&] { stats->write(slot, make_uint4(path_count, shadow_count, boxes, triangles)); });
+                });
+            });
+
+            shadow = gpu.compile<1>([&](Bool profile) {
+                UInt index = dispatch_id().x;
+                if_(index < counts->read(2u), [&] {
+                    UInt slot = shadows->read(index);
+                    auto d = shadow_direction->read(slot);
+                    UInt4 counter = make_uint4(0u);
+                    if_(profile, [&] { counter = stats->read(slot); });
+                    UInt path_count = counter.x, shadow_count = counter.y;
+                    UInt boxes = counter.z, triangles = counter.w;
+                    auto [t, blocker] = trace_software(scene, shadow_origin->read(slot).xyz(), d.xyz(),
+                        d.w, true, profile, path_count, shadow_count, boxes, triangles);
+                    if_(blocker == SoftwareScene::invalid, [&] {
+                        radiance->write(slot, radiance->read(slot) + shadow_value->read(slot));
+                    });
+                    if_(profile, [&] { stats->write(slot, make_uint4(path_count, shadow_count, boxes, triangles)); });
+                });
+            });
+
+            resolve = gpu.compile<1>([&](ImageFloat output, UInt base, UInt width, UInt spp, Bool profile) {
+                UInt pixel = dispatch_id().x;
+                Float3 sum = make_float3(0.f);
+                UInt4 counter = make_uint4(0u);
+                for (auto sample : dynamic_range(spp))
+                {
+                    UInt slot = pixel * spp + sample;
+                    sum += radiance->read(slot).xyz();
+                    if_(profile, [&] { counter += stats->read(slot); });
+                }
+                UInt target = base + pixel;
+                output.write(make_uint2(target % width, target / width),
+                    make_float4(sum / cast<float>(spp), 1.f));
+                if_(profile, [&] { pixel_counters->write(target, counter); });
+            });
+        }
+
+        static constexpr size_t working_bytes()
+        {
+            return size_t(capacity) * (sizeof(F4) * 8 + sizeof(U4) + sizeof(uint32_t) * 3) + 3 * sizeof(uint32_t);
+        }
+
+        void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
+            luisa::float3 forward, luisa::float3 right, luisa::float3 up, float tan_fov,
+            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile)
+        {
+            auto size = output.size();
+            uint32_t total = size.x * size.y;
+            uint32_t batch = capacity / spp;
+            auto commands = lcompute::CommandList::create();
+            for (uint32_t base = 0; base < total; base += batch)
+            {
+                uint32_t pixels = std::min(batch, total - base), paths = pixels * spp;
+                commands << generate(base, size.x, size.y, spp, seed, camera, forward, right, up, tan_fov, profile).dispatch(paths)
+                    << reset(0u, paths).dispatch(1u);
+                for (uint32_t bounce = 0; bounce < max_depth; ++bounce)
+                {
+                    uint32_t in = bounce & 1u, out = in ^ 1u;
+                    commands << reset(out, 0u).dispatch(1u)
+                        << shade(queues[in], queues[out], in, base, spp, seed, bounce, max_depth, environment, profile).dispatch(paths)
+                        << shadow(profile).dispatch(paths);
+                }
+                commands << resolve(output, base, size.x, spp, profile).dispatch(pixels);
+            }
+            stream << commands.commit();
+        }
+    };
+}
