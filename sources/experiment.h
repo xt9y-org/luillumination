@@ -22,12 +22,12 @@ namespace research
         virtual const char *name() const = 0;
 
         virtual bool render(
-            lc::Stream &stream, const Frame &frame, lc::Image<float> &output
+            lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
         ) = 0;
     };
 
     static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lc::Device &, const GpuScene &, luisa::uint2)
+        lcompute::Device &, const GpuScene &, luisa::uint2)
     {
         return {};
     }

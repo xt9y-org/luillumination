@@ -15,15 +15,15 @@
 #include <utility>
 #include <vector>
 
-namespace lc = luisa::compute;
+namespace lcompute = luisa::compute;
 
 template<typename... Args>
 struct Shader
 {
     const char *name = nullptr;
-    lc::Image<float> viewport_image;
+    lcompute::Image<float> viewport_image;
     uint64_t viewport_texture = 0;
-    lc::Shader2D<lc::Image<float>, Args...> viewport_shader;
+    lcompute::Shader2D<lcompute::Image<float>, Args...> viewport_shader;
 
     template<typename... Values>
     auto dispatch(Values &&...values)
@@ -32,7 +32,7 @@ struct Shader
             .dispatch(viewport_image.size());
     }
 
-    void unregister(lc::ImGuiWindow *&window)
+    void unregister(lcompute::ImGuiWindow *&window)
     {
         if (viewport_texture != 0)
             window->unregister_texture(viewport_texture);
@@ -49,7 +49,7 @@ typedef struct Nanite {
 } Nanite;
 
 typedef struct Reference {
-    lc::Image<float> image;
+    lcompute::Image<float> image;
     uint32_t spp = 0;
     int target = 2048;
     int per_frame = 1;
@@ -62,8 +62,8 @@ typedef struct Reference {
 typedef struct Experiment {
     std::string name;
     std::unique_ptr<research::Experiment> algorithm;
-    lc::Image<float> image;
-    Shader<lc::Image<float>, float> shader;
+    lcompute::Image<float> image;
+    Shader<lcompute::Image<float>, float> shader;
     bool valid = false;
     double milliseconds = 0.0;
 
@@ -80,22 +80,22 @@ typedef struct Comparison {
 
 namespace init
 {
-    static lc::Context *CONTEXT = nullptr;
-    static lc::Device GPU;
-    static lc::Stream STREAM;
-    static lc::ImGuiWindow::Config CONFIG;
-    static lc::ImGuiWindow *WINDOW = nullptr;
+    static lcompute::Context *CONTEXT = nullptr;
+    static lcompute::Device GPU;
+    static lcompute::Stream STREAM;
+    static lcompute::ImGuiWindow::Config CONFIG;
+    static lcompute::ImGuiWindow *WINDOW = nullptr;
 
     static const char *MODEL_PATH = nullptr;
     static luisa::uint2 RESOLUTION;
 
     static constexpr int MAX_SHADER_COUNT = 2;
     static Shader<> SHADERS[MAX_SHADER_COUNT];
-    static Shader<lc::Image<float>, float> REFERENCE_SHADER;
-    static Shader<lc::Image<float>, lc::Image<float>, float> ERROR_SHADER;
+    static Shader<lcompute::Image<float>, float> REFERENCE_SHADER;
+    static Shader<lcompute::Image<float>, lcompute::Image<float>, float> ERROR_SHADER;
 
     using PathShader = decltype(research::reference_shader(
-        std::declval<lc::Device &>(), std::declval<research::GpuScene &>()
+        std::declval<lcompute::Device &>(), std::declval<research::GpuScene &>()
     ));
 
     static PathShader PATH_SHADER;
@@ -118,9 +118,9 @@ namespace init
 
     static void luisa(char **argv)
     {
-        CONTEXT = new lc::Context(argv[0]);
+        CONTEXT = new lcompute::Context(argv[0]);
         GPU = device::create_device(*CONTEXT);
-        STREAM = GPU.create_stream(lc::StreamTag::GRAPHICS);
+        STREAM = GPU.create_stream(lcompute::StreamTag::GRAPHICS);
 
         RESOLUTION = luisa::make_uint2(
             env_uint("LUILLUMINATION_WIDTH", 640u, 16u, 3840u),
@@ -137,7 +137,7 @@ namespace init
         CONFIG.docking = false;
         CONFIG.multi_viewport = false;
 
-        WINDOW = new lc::ImGuiWindow(GPU, STREAM, "Luillumination", CONFIG);
+        WINDOW = new lcompute::ImGuiWindow(GPU, STREAM, "Luillumination", CONFIG);
 
         WINDOW->with_context([] {
             ImGui::GetIO().ConfigWindowsResizeFromEdges = true;
@@ -147,18 +147,18 @@ namespace init
     template<typename... Args, typename F>
     static Shader<Args...> shader(const char *name, F img_func)
     {
-        lc::Image<float> image{};
+        lcompute::Image<float> image{};
         uint64_t texture = 0;
 
         if (name != nullptr)
-            image = GPU.create_image<float>(lc::PixelStorage::BYTE4, RESOLUTION);
+            image = GPU.create_image<float>(lcompute::PixelStorage::BYTE4, RESOLUTION);
 
         // Compile before registering the texture.
         auto program = GPU.compile<2>(img_func);
 
         if (name != nullptr)
             texture = WINDOW->register_texture(
-                image, lc::Sampler::linear_point_edge()
+                image, lcompute::Sampler::linear_point_edge()
             );
 
         return Shader<Args...>{
@@ -312,7 +312,7 @@ namespace renderer
     }
 
     static void path_trace(
-        lc::Image<float> &image, uint32_t &spp, uint32_t seed, double &milliseconds)
+        lcompute::Image<float> &image, uint32_t &spp, uint32_t seed, double &milliseconds)
     {
         if (REFERENCE.paused || spp >= static_cast<uint32_t>(REFERENCE.target))
             return;
@@ -448,7 +448,7 @@ namespace renderer
         std::vector<luisa::float4> reference(count), candidate(count);
 
         init::STREAM << REFERENCE.image.copy_to(reference.data())
-            << experiment.image.copy_to(candidate.data()) << lc::synchronize();
+            << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
 
         ERROR.metrics = research::compare(reference.data(), candidate.data(), count);
         ERROR.frame = FRAME;
@@ -526,26 +526,26 @@ namespace init
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
-        ::renderer::REFERENCE.image = GPU.create_image<float>(lc::PixelStorage::FLOAT4, RESOLUTION);
+        ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
     }
 
     static void shaders()
     {
-        SHADERS[0] = shader(nullptr, [](lc::ImageFloat image) {
-            image.write(lc::dispatch_id().xy(), lc::make_float4(.03f, .03f, .03f, 1.f));
+        SHADERS[0] = shader(nullptr, [](lcompute::ImageFloat image) {
+            image.write(lcompute::dispatch_id().xy(), lcompute::make_float4(.03f, .03f, .03f, 1.f));
         });
 
         PATH_SHADER = research::reference_shader(GPU, *::renderer::GEOMETRY);
 
-        REFERENCE_SHADER = shader<lc::Image<float>, float>(
-            "Reference | Path tracing", [](lc::ImageFloat image, lc::ImageFloat source, lc::Float exposure) {
+        REFERENCE_SHADER = shader<lcompute::Image<float>, float>(
+            "Reference | Path tracing", [](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
                 research::display(image, source, exposure);
             }
         );
 
-        ERROR_SHADER = shader<lc::Image<float>, lc::Image<float>, float>(
-            "Error | Linear HDR", [](lc::ImageFloat image, lc::ImageFloat reference,
-                lc::ImageFloat candidate, lc::Float gain) {
+        ERROR_SHADER = shader<lcompute::Image<float>, lcompute::Image<float>, float>(
+            "Error | Linear HDR", [](lcompute::ImageFloat image, lcompute::ImageFloat reference,
+                lcompute::ImageFloat candidate, lcompute::Float gain) {
                 research::error(image, reference, candidate, gain);
             }
         );
@@ -568,10 +568,10 @@ namespace init
                 experiment->algorithm->name();
 
             experiment->name += "###algorithm" + std::to_string(index);
-            experiment->image = GPU.create_image<float>(lc::PixelStorage::FLOAT4, RESOLUTION);
+            experiment->image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
 
-            experiment->shader = shader<lc::Image<float>, float>(
-                experiment->name.c_str(), [](lc::ImageFloat image, lc::ImageFloat source, lc::Float exposure) {
+            experiment->shader = shader<lcompute::Image<float>, float>(
+                experiment->name.c_str(), [](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
                     research::display(image, source, exposure);
                 }
             );
@@ -602,30 +602,30 @@ namespace init
         ::renderer::SCENE->reset();
 
         auto buffers = nanite_get_buffers(NANITE->renderer);
-        auto &ids = *static_cast<lc::Buffer<uint32_t> *>(buffers.id);
-        auto &clusters = *static_cast<lc::Buffer<luisa::uint4> *>(buffers.clusters);
+        auto &ids = *static_cast<lcompute::Buffer<uint32_t> *>(buffers.id);
+        auto &clusters = *static_cast<lcompute::Buffer<luisa::uint4> *>(buffers.clusters);
 
-        SHADERS[1] = shader("Nanite | Cluster visibility", [&](lc::ImageFloat image) {
-            auto xy = lc::dispatch_id().xy();
-            lc::UInt id = ids->read(xy.y * buffers.width + xy.x);
-            lc::Float3 rgb = lc::make_float3(.025f);
+        SHADERS[1] = shader("Nanite | Cluster visibility", [&](lcompute::ImageFloat image) {
+            auto xy = lcompute::dispatch_id().xy();
+            lcompute::UInt id = ids->read(xy.y * buffers.width + xy.x);
+            lcompute::Float3 rgb = lcompute::make_float3(.025f);
 
-            lc::if_(id != NANITE_INVALID_ID, [&] {
+            lcompute::if_(id != NANITE_INVALID_ID, [&] {
                 auto cluster = clusters->read(id / NANITE_CLUSTER_TRIANGLES);
-                lc::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                lcompute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
                 hash ^= hash >> 16u;
                 hash *= 0x7feb352du;
                 hash ^= hash >> 15u;
 
-                rgb = lc::make_float3(
-                    lc::cast<float>(hash & 255u),
-                    lc::cast<float>((hash >> 8u) & 255u),
-                    lc::cast<float>((hash >> 16u) & 255u)
+                rgb = lcompute::make_float3(
+                    lcompute::cast<float>(hash & 255u),
+                    lcompute::cast<float>((hash >> 8u) & 255u),
+                    lcompute::cast<float>((hash >> 16u) & 255u)
                 ) / 255.f * .8f + .2f;
             });
 
-            image.write(xy, lc::make_float4(rgb, 1.f));
+            image.write(xy, lcompute::make_float4(rgb, 1.f));
         });
     }
 }

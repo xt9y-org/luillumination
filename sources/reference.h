@@ -7,16 +7,16 @@
 
 namespace research
 {
-    namespace lc = luisa::compute;
+    namespace lcompute = luisa::compute;
 
     struct GpuScene {
-        lc::Buffer<luisa::float4> triangles, bounds;
-        lc::Buffer<luisa::uint4> nodes;
-        lc::Buffer<uint32_t> lights;
+        lcompute::Buffer<luisa::float4> triangles, bounds;
+        lcompute::Buffer<luisa::uint4> nodes;
+        lcompute::Buffer<uint32_t> lights;
         uint32_t node_count{}, light_count{};
         size_t bytes{};
 
-        GpuScene(lc::Device &gpu, lc::Stream &stream, const Geometry &geometry)
+        GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
             std::vector<luisa::float4> t, b;
             std::vector<luisa::uint4> n;
@@ -59,14 +59,14 @@ namespace research
 
             stream << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
-                << lc::synchronize();
+                << lcompute::synchronize();
         }
     };
 
     // Stackless exact-triangle traversal. Node escape indices are pre-order subtree ends.
-    static auto reference_shader(lc::Device &gpu, GpuScene &scene)
+    static auto reference_shader(lcompute::Device &gpu, GpuScene &scene)
     {
-        using namespace lc;
+        using namespace lcompute;
 
         auto &tris = scene.triangles;
         auto &boxes = scene.bounds;
@@ -298,9 +298,9 @@ namespace research
         });
     }
 
-    static void display(lc::ImageFloat &output, lc::ImageFloat &source, lc::Float exposure)
+    static void display(lcompute::ImageFloat &output, lcompute::ImageFloat &source, lcompute::Float exposure)
     {
-        using namespace lc;
+        using namespace lcompute;
         auto xy = dispatch_id().xy();
         Float3 rgb = max(source.read(xy).xyz() * exp2(exposure), make_float3(0.f));
         rgb = rgb / (1.f + rgb);
@@ -308,10 +308,10 @@ namespace research
         output.write(xy, make_float4(pow(rgb, make_float3(1.f / 2.2f)), 1.f));
     }
 
-    static void error(lc::ImageFloat &output, lc::ImageFloat &reference,
-        lc::ImageFloat &candidate, lc::Float gain)
+    static void error(lcompute::ImageFloat &output, lcompute::ImageFloat &reference,
+        lcompute::ImageFloat &candidate, lcompute::Float gain)
     {
-        using namespace lc;
+        using namespace lcompute;
         auto xy = dispatch_id().xy();
         auto d = abs(reference.read(xy).xyz() - candidate.read(xy).xyz());
         Float e = clamp(max(d.x, max(d.y, d.z)) * gain, 0.f, 1.f);
