@@ -194,7 +194,7 @@ namespace renderer
     static bool SELF_CHECK = false;
     static bool RUN_EXPERIMENTS = true;
     static int CANDIDATE_SPP = 16;
-    static bool DENOISE = false, PROFILE_RAYS = false;
+    static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -268,7 +268,15 @@ namespace renderer
             if (ImGui::SliderInt("Realtime SPP per frame", &CANDIDATE_SPP, 1, 64))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial denoising (no history)", &DENOISE))
+            {
+                if (DENOISE) WAVEFRONT = false;
                 COMPARISON.measured = false;
+            }
+            if (ImGui::Checkbox("Compact wavefront (raw only)", &WAVEFRONT))
+            {
+                if (WAVEFRONT) DENOISE = false;
+                COMPARISON.measured = false;
+            }
             ImGui::Checkbox("Read back ray counters (slow)", &PROFILE_RAYS);
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
@@ -308,7 +316,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS
+            static_cast<uint32_t>(CANDIDATE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT
         };
     }
 
@@ -455,7 +463,7 @@ namespace renderer
                 if (i != 0)
                 {
                     ImGui::Text("Software | %s | %.1f MiB scratch",
-                        DENOISE ? "spatial denoise" : "raw HDR", experiment.algorithm->working_bytes() / 1048576.0);
+                        WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"), experiment.algorithm->working_bytes() / 1048576.0);
                     if (PROFILE_RAYS && experiment.valid)
                     {
                         auto counts = experiment.algorithm->ray_counts();
