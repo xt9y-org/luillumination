@@ -53,6 +53,8 @@ void build(C_Build *b)
     c_define(app, "NOMINMAX");
     c_flag(app, "-fms-runtime-lib=dll");
     c_link_flag(app, "-fms-runtime-lib=dll");
+    c_define(app, "GLFW_DLL");
+    c_link_flag(app, "build/luisa-sdk/lib/luisa-ext-glfwdll.lib");
     for (size_t i = 0; i < sizeof(libs) / sizeof(*libs); ++i)
     {
         char path[128];
@@ -82,6 +84,7 @@ void build(C_Build *b)
     c_define(app, "LUISA_PLATFORM_APPLE=1");
 #endif
     c_link_flag(app, "-Lbuild/luisa-sdk/lib");
+    c_link_flag(app, "-lluisa-ext-glfw");
     for (size_t i = 0; i < sizeof(libs) / sizeof(*libs); ++i)
     {
         char flag[128];

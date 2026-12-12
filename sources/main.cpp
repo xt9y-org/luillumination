@@ -4,6 +4,8 @@
 #include "sources/experiment.h"
 #include "sources/research_metrics.h"
 #include <luisa/gui/imgui_window.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <algorithm>
 #include <chrono>
@@ -138,6 +140,8 @@ namespace init
         CONFIG.multi_viewport = false;
 
         WINDOW = new lcompute::ImGuiWindow(GPU, STREAM, "Luillumination", CONFIG);
+
+        glfwMaximizeWindow(WINDOW->handle());
 
         WINDOW->with_context([] {
             ImGui::GetIO().ConfigWindowsResizeFromEdges = true;
