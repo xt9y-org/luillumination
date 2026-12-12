@@ -55,7 +55,7 @@ typedef struct Reference {
     uint32_t spp = 0;
     int target = 2048;
     int per_frame = 1;
-    int depth = 8;
+    int depth = 3;
     bool paused = false;
     double milliseconds = 0.0;
 
@@ -192,6 +192,7 @@ namespace renderer
 
     static bool SELF_CHECK = false;
     static bool RUN_EXPERIMENTS = true;
+    static int CANDIDATE_SPP = 16;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -258,7 +259,9 @@ namespace renderer
             }
 
             ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
-            ImGui::SliderInt("SPP per frame", &REFERENCE.per_frame, 1, 16);
+            ImGui::SliderInt("Reference SPP per frame", &REFERENCE.per_frame, 1, 64);
+            if (ImGui::SliderInt("Realtime SPP per frame", &CANDIDATE_SPP, 1, 64))
+                COMPARISON.measured = false;
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
             changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
@@ -296,7 +299,8 @@ namespace renderer
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
+            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
+            static_cast<uint32_t>(CANDIDATE_SPP)
         };
     }
 
@@ -436,7 +440,7 @@ namespace renderer
             {
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
                 else if (experiment.valid)
-                    ImGui::Text("%u SPP | 1 SPP/frame%s", experiment.algorithm->samples(),
+                    ImGui::Text("%u SPP/frame | no history%s", experiment.algorithm->samples(),
                         RUN_EXPERIMENTS ? "" : " | paused");
                 if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms", experiment.milliseconds);
 
