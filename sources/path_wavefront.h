@@ -32,7 +32,7 @@ namespace research
         using Shade = lcompute::Shader1D<UBuffer, UBuffer, uint32_t, uint32_t, uint32_t,
             uint32_t, uint32_t, uint32_t, float, bool, bool, bool, bool>;
         using Shadow = lcompute::Shader1D<bool, bool>;
-        using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool>;
+        using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool, lcompute::Buffer<U4>>;
 
         Generate generate;
         Reset reset;
@@ -43,7 +43,7 @@ namespace research
         lcompute::Shader1D<UBuffer, uint32_t> histogram_paths, scatter_paths;
 
     public:
-        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, PathBuffers &buffers)
+        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene)
         {
             using namespace lcompute;
             auto f4 = [&] { return gpu.create_buffer<F4>(capacity); };
@@ -61,7 +61,6 @@ namespace research
             auto &directions = scene.directions;
             auto &normals = scene.normals;
             auto &materials = scene.materials;
-            auto &pixel_counters = buffers.counters;
             const uint32_t nl = scene.light_count;
 
             generate = gpu.compile<1>([&](UInt base, UInt width, UInt height, UInt spp, UInt seed,
@@ -277,7 +276,7 @@ namespace research
                 });
             });
 
-            resolve = gpu.compile<1>([&](ImageFloat output, UInt base, UInt width, UInt spp, Bool profile) {
+            resolve = gpu.compile<1>([&](ImageFloat output, UInt base, UInt width, UInt spp, Bool profile, BufferUInt4 pixel_counters) {
                 UInt pixel = dispatch_id().x;
                 Float3 sum = make_float3(0.f);
                 UInt4 counter = make_uint4(0u);
@@ -290,7 +289,7 @@ namespace research
                 UInt target = base + pixel;
                 output.write(make_uint2(target % width, target / width),
                     make_float4(sum / cast<float>(spp), 1.f));
-                if_(profile, [&] { pixel_counters->write(target, counter); });
+                if_(profile, [&] { pixel_counters.write(target, counter); });
             });
         }
 
@@ -301,7 +300,7 @@ namespace research
 
         void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
             luisa::float3 forward, luisa::float3 right, luisa::float3 up, float tan_fov,
-            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical, bool reorder, bool solid, bool env_nee)
+            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical, bool reorder, bool solid, bool env_nee, lcompute::Buffer<U4> &pixel_counters)
         {
             auto size = output.size();
             uint32_t total = size.x * size.y;
@@ -327,7 +326,7 @@ namespace research
                             << scatter_paths(queues[out], out).dispatch(paths);
                     }
                 }
-                commands << resolve(output, base, size.x, spp, profile).dispatch(pixels);
+                commands << resolve(output, base, size.x, spp, profile, pixel_counters).dispatch(pixels);
             }
             stream << commands.commit();
         }
