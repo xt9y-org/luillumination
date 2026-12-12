@@ -67,16 +67,17 @@ function(require_dependency dependency required)
             "Preserve your changes before checking out the pinned dependency again.")
     endif()
 
+    # Disable sparse checkout even when only a stale skip-worktree bit is
+    # present, then clear the assume-unchanged flag for the missing source.
     execute_process(
-        COMMAND git -C "${directory}" config --bool core.sparseCheckout
-        RESULT_VARIABLE sparse_result
-        OUTPUT_VARIABLE sparse
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(sparse_result EQUAL 0 AND sparse STREQUAL "true")
-        execute_process(
-            COMMAND git -C "${directory}" sparse-checkout disable
-            COMMAND_ERROR_IS_FATAL ANY)
-    endif()
+        COMMAND git -C "${directory}" sparse-checkout disable
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(
+        COMMAND git -C "${directory}" update-index --no-assume-unchanged -- "${required}"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(
+        COMMAND git -C "${directory}" update-index --no-skip-worktree -- "${required}"
+        COMMAND_ERROR_IS_FATAL ANY)
 
     execute_process(
         COMMAND git
@@ -84,6 +85,14 @@ function(require_dependency dependency required)
             submodule update --init --checkout --force -- "${dependency}"
         WORKING_DIRECTORY "${source}"
         COMMAND_ERROR_IS_FATAL ANY)
+
+    # Explicitly restore from the pinned tree if checkout still skipped it.
+    if(NOT EXISTS "${directory}/${required}")
+        execute_process(
+            COMMAND git -C "${directory}" restore --source=HEAD --worktree
+                --ignore-skip-worktree-bits -- "${required}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 
     if(NOT EXISTS "${directory}/${required}")
         message(FATAL_ERROR
