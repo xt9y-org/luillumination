@@ -2,6 +2,7 @@
 
 #include "sources/software_trace.h"
 #include "sources/light_sampling.h"
+#include "sources/emitter_sampling.h"
 #include "sources/path_denoise.h"
 
 namespace research
@@ -11,7 +12,6 @@ namespace research
     {
         using namespace lcompute;
 
-        auto &tris = scene.vertices;
         auto &materials = scene.materials;
         auto &normals = scene.normals;
         auto &directions = scene.directions;
@@ -26,7 +26,7 @@ namespace research
 
         return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, UInt spp, UInt seed,
-            UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool adaptive) {
+            UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool adaptive, Bool solid, Bool env_nee) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -118,11 +118,13 @@ namespace research
 
                 for (auto bounce : dynamic_range(max_depth))
                 {
-                    UInt dimension = 2u + bounce * 7u;
+                    UInt dimension = 2u + bounce * 9u;
                     auto [t, id] = trace(origin, dir, 1e30f, false);
 
                     if_(id == 0xffffffffu, [&] {
-                        add_light(throughput * environment, bounce, false);
+                        Float mis = 1.f;
+                        if_(env_nee & (bounce > 0u), [&] { mis = .5f; });
+                        add_light(throughput * environment * mis, bounce, false);
                         if (denoise) if_(bounce == 0u, [&] { stable = false; });
                         break_();
                     });
@@ -153,10 +155,8 @@ namespace research
                     if (nl > 0)
                     {
                         if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
-                            auto delta = point - previous_point;
-                            Float area = normal_area.w;
-                            Float pdf = light_selection_pdf(scene, id, previous_point, hierarchical) * dot(delta, delta) /
-                                (area * max(abs(dot(n, dir)), 1e-12f));
+                            Float pdf = light_selection_pdf(scene, id, previous_point, hierarchical) *
+                                emitter_pdf(scene, id, previous_point, point, solid);
 
                             weight = power(previous_pdf, pdf);
                         });
@@ -170,14 +170,10 @@ namespace research
                     {
                         auto [light_id, selection_pdf] = select_light(scene, point,
                             rng(dimension), rng(dimension + 1u), hierarchical);
-                        auto la = tris->read(light_id * 3u).xyz();
-                        auto le1 = tris->read(light_id * 3u + 1u).xyz() - la;
-                        auto le2 = tris->read(light_id * 3u + 2u).xyz() - la;
                         auto le = materials->read(light_id * 2u + 1u).xyz();
                         auto light_normal_area = normals->read(light_id);
-
-                        Float a = sqrt(rng(dimension + 2u)), b = rng(dimension + 3u);
-                        auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
+                        auto [lp, directional_pdf] = sample_emitter(scene, light_id, point,
+                            rng(dimension + 2u), rng(dimension + 3u), solid);
                         auto delta = lp - point;
                         Float dist2 = dot(delta, delta);
                         Float dist = sqrt(dist2);
@@ -185,10 +181,9 @@ namespace research
 
                         Float cos_s = max(0.f, dot(n, ldir));
                         Float cos_l = abs(dot(light_normal_area.xyz(), -ldir));
-                        Float area = light_normal_area.w;
 
                         if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
-                            Float pdf = selection_pdf * dist2 / (area * cos_l);
+                            Float pdf = selection_pdf * directional_pdf;
                             Float bsdf = cos_s * .31830988618f;
 
                             auto shadow_o = offset_ray(point, n);
@@ -212,6 +207,17 @@ namespace research
                         });
                     }
 
+                    // Constant environment: an independent cosine-weighted
+                    // NEE sample competes with the BSDF escape sample. Skip at
+                    // the terminal interaction to match reference depth semantics.
+                    if_(env_nee & (environment > 0.f) & (bounce + 1u < max_depth), [&] {
+                        auto ed = sample_cosine(n, rng(dimension + 7u), rng(dimension + 8u));
+                        auto [et, blocker] = trace(offset_ray(point, n), ed, 1e30f, true);
+                        if_(blocker == SoftwareScene::invalid, [&] {
+                            add_light(throughput * color * environment * .5f, bounce, true);
+                        });
+                    });
+
                     if_(bounce + 1u >= max_depth, [&] { break_(); });
 
                     throughput *= color;
@@ -225,16 +231,7 @@ namespace research
                         throughput /= survival;
                     });
 
-                    Float r = sqrt(rng(dimension + 5u)), phi = 6.28318530718f * rng(dimension + 6u);
-                    Float3 axis = make_float3(0.f, 1.f, 0.f);
-
-                    if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-
-                    auto tangent = normalize(cross(axis, n));
-                    auto bitangent = cross(n, tangent);
-
-                    dir = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
-                        n * sqrt(max(0.f, 1.f - r * r)));
+                    dir = sample_cosine(n, rng(dimension + 5u), rng(dimension + 6u));
 
                     // MIS uses the conditional direction PDF. Roulette is independent of direction.
                     previous_pdf = max(dot(n, dir), 0.f) * .31830988618f;
