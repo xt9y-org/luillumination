@@ -178,7 +178,7 @@ namespace renderer
     static Camera *CAMERA = nullptr;
     static Reference REFERENCE;
     static std::vector<std::unique_ptr<Experiment>> EXPERIMENTS;
-    static Comparison ERROR;
+    static Comparison COMPARISON;
 
     static size_t TRIANGLES = 0, NODES = 0, UNSUPPORTED = 0;
     static uint32_t FRAME = 0, CHECK_SPP = 0;
@@ -205,7 +205,7 @@ namespace renderer
         for (auto &experiment : EXPERIMENTS)
             experiment->valid = false;
 
-        ERROR.measured = false;
+        COMPARISON.measured = false;
     }
 
     static void update_camera()
@@ -248,7 +248,7 @@ namespace renderer
             {
                 CHECK_SPP = 0;
                 EXPERIMENTS[0]->valid = false;
-                ERROR.measured = false;
+                COMPARISON.measured = false;
             }
 
             ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
@@ -450,10 +450,10 @@ namespace renderer
         init::STREAM << REFERENCE.image.copy_to(reference.data())
             << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
 
-        ERROR.metrics = research::compare(reference.data(), candidate.data(), count);
-        ERROR.frame = FRAME;
-        ERROR.spp = REFERENCE.spp;
-        ERROR.measured = true;
+        COMPARISON.metrics = research::compare(reference.data(), candidate.data(), count);
+        COMPARISON.frame = FRAME;
+        COMPARISON.spp = REFERENCE.spp;
+        COMPARISON.measured = true;
     }
 
     static void error()
@@ -465,20 +465,20 @@ namespace renderer
 
         if (ImGui::Begin(shader.name))
         {
-            if (ImGui::BeginCombo("Compared to reference", experiment_name(ERROR.selected)))
+            if (ImGui::BeginCombo("Compared to reference", experiment_name(COMPARISON.selected)))
             {
                 for (size_t i = 0; i < EXPERIMENTS.size(); ++i)
                 {
-                    if (ImGui::Selectable(experiment_name(i), ERROR.selected == int(i)))
+                    if (ImGui::Selectable(experiment_name(i), COMPARISON.selected == int(i)))
                     {
-                        ERROR.selected = int(i);
-                        ERROR.measured = false;
+                        COMPARISON.selected = int(i);
+                        COMPARISON.measured = false;
                     }
                 }
                 ImGui::EndCombo();
             }
 
-            auto &experiment = *EXPERIMENTS[ERROR.selected];
+            auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
             if (REFERENCE.spp && experiment.valid)
             {
@@ -487,10 +487,10 @@ namespace renderer
                 if (ImGui::Button("Measure current images"))
                     compare(experiment);
 
-                if (ERROR.measured)
+                if (COMPARISON.measured)
                 {
-                    auto &m = ERROR.metrics;
-                    ImGui::Text("Measured frame %u | reference %u SPP", ERROR.frame, ERROR.spp);
+                    auto &m = COMPARISON.metrics;
+                    ImGui::Text("Measured frame %u | reference %u SPP", COMPARISON.frame, COMPARISON.spp);
                     ImGui::Text("RMSE %.6g | MSE %.6g", m.rmse, m.mse);
                     ImGui::Text("Relative RMSE %.3f%% | bias %.3f%%", m.relative_rmse * 100., m.relative_bias * 100.);
                     ImGui::Text("Invalid pixels: %zu / %zu", m.invalid, m.valid + m.invalid);
@@ -579,7 +579,7 @@ namespace init
             ::renderer::EXPERIMENTS.push_back(std::move(experiment));
         }
 
-        ::renderer::ERROR.selected = ::renderer::EXPERIMENTS.size() > 1 ? 1 : 0;
+        ::renderer::COMPARISON.selected = ::renderer::EXPERIMENTS.size() > 1 ? 1 : 0;
     }
 
     static void nanite()
