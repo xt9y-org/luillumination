@@ -108,12 +108,14 @@ namespace research
             if (denoise)
             {
                 float pixel_angle = 2.f * frame.tan_half_fov / float(output.size().y);
+                stream << filter(buffers.direct[0], buffers.indirect[0],
+                    buffers.direct[1], buffers.indirect[1], 0u, pixel_angle).dispatch(output.size());
                 for (uint32_t i = 0; i < 3u; ++i)
-                    stream << filter(buffers.direct[i & 1u], buffers.indirect[i & 1u],
-                        buffers.direct[(i + 1u) & 1u], buffers.indirect[(i + 1u) & 1u],
+                    stream << filter(buffers.direct[(i + 1u) & 1u], buffers.indirect[(i + 1u) & 1u],
+                        buffers.direct[i & 1u], buffers.indirect[i & 1u],
                         1u << i, pixel_angle).dispatch(output.size());
 
-                stream << compose(output, buffers.direct[1], buffers.indirect[1]).dispatch(output.size());
+                stream << compose(output, buffers.direct[0], buffers.indirect[0]).dispatch(output.size());
             }
 
             counts = {};
