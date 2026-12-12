@@ -59,6 +59,7 @@ namespace research::restir
         Buffer<luisa::float4> fresh, endpoint, suffix, paired;
         Buffer<luisa::uint2> direct_meta, final_direct_meta, indirect_meta;
         Buffer<luisa::uint2> duplication;
+        Buffer<uint32_t> neighbors;
 
         History(Device &gpu, luisa::uint2 size)
         {
@@ -71,6 +72,7 @@ namespace research::restir
             indirect_sample = gpu.create_buffer<luisa::float4>(n);
             indirect_meta = gpu.create_buffer<luisa::uint2>(n);
             duplication = gpu.create_buffer<luisa::uint2>(n);
+            neighbors = gpu.create_buffer<uint32_t>(n);
             fresh = gpu.create_buffer<luisa::float4>(2 * n);
             endpoint = gpu.create_buffer<luisa::float4>(2 * n);
             suffix = gpu.create_buffer<luisa::float4>(2 * n);
@@ -168,16 +170,81 @@ namespace research::restir
         return cast<uint32_t>(p.x) + cast<uint32_t>(p.y) * size.x;
     }
 
-    static Int2 partner(UInt2 xy, UInt frame)
+    static Float compatibility_score(const GpuScene &scene, Float4 a, Float4 b, Float3 camera)
     {
-        Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y));
-        UInt phase = (frame >> 1u) & 1u;
-        if_((frame & 1u) == 0u, [&] {
-            p.x += select(-1, 1, ((xy.x + phase) & 1u) == 0u);
-        }).else_([&] {
-            p.y += select(-1, 1, ((xy.y + phase) & 1u) == 0u);
+        Float score = 0.f;
+        if_((a.w >= 0.f) & (b.w >= 0.f), [&] {
+            Float3 na = normal(scene, a, camera);
+            Float3 nb = normal(scene, b, camera);
+            Float scale = max(.1261566261f * min(length(a.xyz() - camera),
+                length(b.xyz() - camera)), 1e-4f);
+            Float n = max(dot(na, nb), 0.f);
+            Float n2 = n * n;
+            Float n4 = n2 * n2;
+            score = n4 * n4 * exp(-length(a.xyz() - b.xyz()) / scale);
         });
-        return p;
+        return score;
+    }
+
+    // Stochastic reciprocal matching in shifted 2x2 tiles. All three perfect
+    // matchings have support. Geometry scores depend on receivers, not suffixes.
+    // Incomplete edge tiles are canonical-only; there are no cross-tile writes.
+    static auto neighbor_shader(Device &gpu, const GpuScene &scene, History &history)
+    {
+        auto &surface = history.surface;
+        auto &neighbors = history.neighbors;
+
+        return gpu.compile<2>([&](Float3 camera, UInt frame, UInt seed, UInt guided) {
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * size.x * size.y;
+            Int2 offset = make_int2(cast<int>(frame & 1u), cast<int>((frame >> 1u) & 1u));
+            Int2 pixel = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+            Int2 tile = ((pixel + offset) / 2) * 2 - offset;
+
+            if_(inside(tile, size) & inside(tile + make_int2(1), size), [&] {
+                if_((pixel.x == tile.x) & (pixel.y == tile.y), [&] {
+                    UInt a = linear(tile, size);
+                    UInt b = a + 1u;
+                    UInt c = a + size.x;
+                    UInt d = c + 1u;
+                    Float h = 1.f, v = 1.f, diagonal = 1.f;
+
+                    if_(guided != 0u, [&] {
+                        auto sa = surface->read(current + a);
+                        auto sb = surface->read(current + b);
+                        auto sc = surface->read(current + c);
+                        auto sd = surface->read(current + d);
+
+                        h = .001f + sqrt(compatibility_score(scene, sa, sb, camera) *
+                            compatibility_score(scene, sc, sd, camera));
+                        v = .001f + sqrt(compatibility_score(scene, sa, sc, camera) *
+                            compatibility_score(scene, sb, sd, camera));
+                        diagonal = .001f + sqrt(compatibility_score(scene, sa, sd, camera) *
+                            compatibility_score(scene, sb, sc, camera));
+                    });
+
+                    Float choice = uniform(hash(index ^ hash(frame + seed) ^ 0x4cf5ad43u)) *
+                        (h + v + diagonal);
+
+                    if_(choice < h, [&] {
+                        neighbors->write(a, b); neighbors->write(b, a);
+                        neighbors->write(c, d); neighbors->write(d, c);
+                    }).else_([&] {
+                        if_(choice < h + v, [&] {
+                            neighbors->write(a, c); neighbors->write(c, a);
+                            neighbors->write(b, d); neighbors->write(d, b);
+                        }).else_([&] {
+                            neighbors->write(a, d); neighbors->write(d, a);
+                            neighbors->write(b, c); neighbors->write(c, b);
+                        });
+                    });
+                });
+            }).else_([&] {
+                neighbors->write(index, index);
+            });
+        });
     }
 
     // Cosine continuation density in endpoint-area measure.
@@ -386,16 +453,16 @@ namespace research::restir
         auto &endpoints = history.endpoint;
         auto &suffixes = history.suffix;
         auto &paired = history.paired;
+        auto &neighbors = history.neighbors;
 
         return gpu.compile<2>([&](Float3 camera, Float tan_fov, UInt frame, UInt gate) {
             auto xy = dispatch_id().xy();
             auto size = dispatch_size().xy();
             UInt index = xy.x + xy.y * size.x;
             UInt current = (frame & 1u) * size.x * size.y;
-            Int2 p = partner(xy, frame);
+            UInt neighbor = neighbors->read(index);
 
-            if_(inside(p, size), [&] {
-                UInt neighbor = linear(p, size);
+            if_(neighbor != index, [&] {
                 if_(index < neighbor, [&] {
                     Float3 own = fresh->read(current + index).xyz();
                     Float3 other_value = fresh->read(current + neighbor).xyz();
@@ -438,6 +505,7 @@ namespace research::restir
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &paired = history.paired;
+        auto &neighbors = history.neighbors;
         auto &fresh = history.fresh;
         auto &endpoints = history.endpoint;
         auto &suffixes = history.suffix;
@@ -466,11 +534,10 @@ namespace research::restir
             direct.add(dmeta.x, d.xyz(), d.w, dmeta.y, 0.f);
             indirect.add(imeta.x, i.xyz(), i.w, imeta.y, 0.f);
 
-            Int2 p = partner(xy, frame);
+            UInt neighbor = neighbors->read(index);
 
             if_((direct_enabled != 0u) | (replay_enabled != 0u), [&] {
-                if_(inside(p, size), [&] {
-                    UInt neighbor = linear(p, size);
+                if_(neighbor != index, [&] {
                     Bool use_direct = true;
                     if_(gate != 0u, [&] {
                         auto other = surface->read(current + neighbor);
@@ -592,6 +659,8 @@ namespace research::restir
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using SpatialShader = decltype(spatial_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
+        using NeighborShader = decltype(neighbor_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using PairShader = decltype(pair_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using DuplicationShader = decltype(duplication_shader(
@@ -599,6 +668,7 @@ namespace research::restir
 
         TemporalShader temporal;
         SpatialShader spatial;
+        NeighborShader neighbors;
         PairShader pair;
         DuplicationShader duplicate;
         luisa::uint2 size;
@@ -619,6 +689,7 @@ namespace research::restir
             : history(gpu, resolution),
               temporal(temporal_shader(gpu, scene, history)),
               spatial(spatial_shader(gpu, scene, history)),
+              neighbors(neighbor_shader(gpu, scene, history)),
               pair(pair_shader(gpu, scene, history)),
               duplicate(duplication_shader(gpu, history)),
               size(resolution)
@@ -637,11 +708,11 @@ namespace research::restir
             changed |= ImGui::Checkbox("Direct spatial reconnection", &direct_reuse);
             changed |= ImGui::Checkbox("Indirect suffix reconnection", &suffix_reuse);
             changed |= ImGui::Checkbox("Residual spatial replay (slow)", &indirect_replay);
-            changed |= ImGui::Checkbox("Surface compatibility", &compatibility);
+            changed |= ImGui::Checkbox("Compatibility-guided matching", &compatibility);
             changed |= ImGui::Checkbox("Temporal path reprojection", &reprojection);
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * 224. / 1048576.);
+            ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * 228. / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -657,6 +728,9 @@ namespace research::restir
                 previous.position, previous.forward, previous.right, previous.up,
                 previous.tan_half_fov, frame.frame, frame.seed, reset, moved,
                 limit, uint32_t(reprojection), uint32_t(duplication_cap)).dispatch(size);
+
+            stream << neighbors(frame.position, frame.frame, frame.seed,
+                uint32_t(compatibility)).dispatch(size);
 
             if (suffix_reuse)
                 stream << pair(frame.position, frame.tan_half_fov, frame.frame,
