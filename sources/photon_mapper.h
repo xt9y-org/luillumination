@@ -136,6 +136,7 @@ namespace research
         uint32_t cells = 65536;
         uint32_t memory_mib = 0; // Automatic unless explicitly capped.
         uint32_t primary_samples = 1;
+        bool reconstruct = true;
     };
 
     class PhotonMapper final : public Experiment
@@ -144,6 +145,8 @@ namespace research
         PhotonConfig config;
         lcompute::Buffer<uint32_t> atlas, layout;
         lcompute::Buffer<float> inverse_area;
+        lcompute::Buffer<uint32_t> subdivisions, neighbors;
+        lcompute::Buffer<luisa::float4> sites, receiver_points;
         lcompute::Buffer<luisa::uint2> light_alias, receivers;
         lcompute::Shader1D<> clear;
         lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, float> shoot;
@@ -195,7 +198,7 @@ namespace research
 
             const uint32_t samples = config.primary_samples;
             const size_t receiver_count = size_t(resolution.x) * resolution.y * samples;
-            receiver_bytes = receiver_count * sizeof(luisa::uint2);
+            receiver_bytes = receiver_count * (sizeof(luisa::uint2) + sizeof(luisa::float4));
 
             const size_t triangles = geometry.triangles.size();
             triangle_count = triangles;
@@ -203,11 +206,14 @@ namespace research
             const uint64_t metadata = triangles * sizeof(uint32_t) +
                 std::max<size_t>(1, light_count) * sizeof(luisa::uint2) + receiver_bytes;
 
-            // RGB FP32 flux on each side, plus reciprocal physical area.
-            constexpr uint64_t cell_bytes = 28u;
+            // Flux, inverse area, representative position and 12 neighbor IDs.
+            constexpr uint32_t neighbor_count = 12u;
+            constexpr uint64_t cell_bytes = 28u + 16u + neighbor_count * 4u;
+            // Bound the extra microtriangle mapping independently of cell count.
+            constexpr uint64_t subdivision_bytes = 32u;
             const uint64_t budget = config.memory_mib ?
-                uint64_t(config.memory_mib) * mib : metadata + uint64_t(config.cells) * cell_bytes;
-            const uint64_t max_cells = budget > metadata ? (budget - metadata) / cell_bytes : 0u;
+                uint64_t(config.memory_mib) * mib : metadata + uint64_t(config.cells) * (cell_bytes + subdivision_bytes) + 4u;
+            const uint64_t max_cells = budget > metadata + 4u ? (budget - metadata - 4u) / (cell_bytes + subdivision_bytes) : 0u;
             const uint32_t target = uint32_t(std::min<uint64_t>(
                 std::min<uint64_t>(max_cells, config.cells), (1u << 26u) - 1u
             ));
@@ -251,6 +257,8 @@ namespace research
 
             std::vector<uint32_t> map(triangles);
             std::vector<double> cell_areas;
+            std::vector<V> cell_centers, cell_normals;
+            std::vector<uint32_t> micro_map;
             cell_areas.reserve(target);
             uint64_t grouped = 0, split = 0;
             uint32_t attempts = 0;
@@ -269,6 +277,9 @@ namespace research
                 std::unordered_map<Key, uint32_t, KeyHash> groups;
                 groups.reserve(std::min<size_t>(triangles, target));
                 cell_areas.clear();
+                cell_centers.clear();
+                cell_normals.clear();
+                micro_map.clear();
                 grouped = split = 0;
                 bool fits = true;
 
@@ -276,34 +287,7 @@ namespace research
                     return int32_t(std::floor(value));
                 };
 
-                for (size_t i = 0; i < triangles; ++i)
-                {
-                    const auto &t = geometry.triangles[i];
-                    V e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), e3 = sub(t.c, t.b);
-                    float length_max = std::sqrt(std::max({dot(e1, e1), dot(e2, e2), dot(e3, e3)}));
-
-                    if (length_max > spacing)
-                    {
-                        uint32_t n = uint32_t(std::clamp(
-                            std::ceil(double(length_max) / spacing), 2., 32.
-                        ));
-
-                        uint32_t count = n * n;
-                        if (cell_areas.size() + count > target)
-                        {
-                            fits = false;
-                            break;
-                        }
-
-                        map[i] = uint32_t(cell_areas.size()) | ((n - 1u) << 26u);
-                        cell_areas.insert(cell_areas.end(), count, double(areas[i]) / count);
-                        ++split;
-                        continue;
-                    }
-
-                    V center = sub(t.center(), origin);
-                    V normal = scale(cross(e1, e2), .5f / areas[i]);
-
+                auto insert_cell = [&](V center, V normal, double area) {
                     std::array<int32_t, 3> pos{}, orientation{};
                     V local{}, axis{};
 
@@ -311,8 +295,6 @@ namespace research
                     {
                         pos[a] = index(double(center[a]) / spacing);
                         local[a] = float(double(center[a]) - (double(pos[a]) + .5) * spacing);
-
-                        // 8 bins per normal component; signs stay distinct.
                         orientation[a] = index(double(normal[a]) * 4.);
                         axis[a] = (float(orientation[a]) + .5f) * .25f;
                     }
@@ -329,17 +311,71 @@ namespace research
                         if (cell_areas.size() == target)
                         {
                             fits = false;
-                            break;
+                            return 0u;
                         }
 
                         uint32_t id = uint32_t(cell_areas.size());
                         it = groups.emplace(key, id).first;
                         cell_areas.push_back(0.);
+                        cell_centers.push_back({});
+                        cell_normals.push_back({});
                     }
 
-                    map[i] = it->second;
-                    cell_areas[it->second] += double(areas[i]);
-                    ++grouped;
+                    uint32_t id = it->second;
+                    double sum = cell_areas[id] + area;
+                    float weight = float(area / sum);
+                    cell_centers[id] = add(cell_centers[id],
+                        scale(sub(center, cell_centers[id]), weight));
+                    cell_normals[id] = add(cell_normals[id],
+                        scale(sub(normal, cell_normals[id]), weight));
+                    cell_areas[id] = sum;
+                    return id;
+                };
+
+                for (size_t i = 0; i < triangles && fits; ++i)
+                {
+                    const auto &t = geometry.triangles[i];
+                    V e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), e3 = sub(t.c, t.b);
+                    float length_max = std::sqrt(std::max({dot(e1, e1), dot(e2, e2), dot(e3, e3)}));
+                    V normal = scale(cross(e1, e2), .5f / areas[i]);
+                    V base = sub(t.a, origin);
+                    uint32_t n = uint32_t(std::clamp(
+                        std::ceil(double(length_max) / spacing), 1., 32.
+                    ));
+
+                    if (n == 1u)
+                    {
+                        map[i] = insert_cell(add(base, scale(add(e1, e2), 1.f / 3.f)),
+                            normal, areas[i]);
+                        ++grouped;
+                        continue;
+                    }
+
+                    if (micro_map.size() + n * n > uint64_t(target) * 8u ||
+                        micro_map.size() + n * n >= (1u << 26u))
+                    {
+                        fits = false;
+                        break;
+                    }
+
+                    // Subtriangles use the same physical cell table as small
+                    // triangles. Their area is counted exactly once.
+                    map[i] = uint32_t(micro_map.size()) | ((n - 1u) << 26u);
+                    double area = double(areas[i]) / (n * n);
+                    for (uint32_t u = 0; u < n && fits; ++u)
+                    {
+                        for (uint32_t v = 0; v < n - u && fits; ++v)
+                        {
+                            auto deposit = [&](float offset) {
+                                V p = add(base, add(scale(e1, (u + offset) / n),
+                                    scale(e2, (v + offset) / n)));
+                                micro_map.push_back(insert_cell(p, normal, area));
+                            };
+                            deposit(1.f / 3.f);
+                            if (u + v + 1u < n && fits) deposit(2.f / 3.f);
+                        }
+                    }
+                    ++split;
                 }
 
                 if (fits) break;
@@ -354,6 +390,7 @@ namespace research
 
             cell_count = uint32_t(cell_areas.size());
             std::vector<float> inv_area(cell_count);
+            std::vector<luisa::float4> positions(cell_count);
             double mapped_area = 0.;
 
             for (uint32_t i = 0; i < cell_count; ++i)
@@ -366,6 +403,10 @@ namespace research
                     throw std::runtime_error("Photon surface cell reciprocal area overflow");
 
                 mapped_area += cell_areas[i];
+                auto c = cell_centers[i];
+                positions[i] = luisa::make_float4(c[0], c[1], c[2], 0.f);
+                auto n = cell_normals[i];
+                cell_normals[i] = scale(n, 1.f / std::sqrt(std::max(dot(n, n), 1e-20f)));
             }
 
             if (std::abs(mapped_area - total_area) > total_area * 1e-8)
@@ -377,6 +418,55 @@ namespace research
                 triangles, cell_count, spacing,
                 (unsigned long long)grouped, (unsigned long long)split, attempts,
                 std::abs(mapped_area - total_area) / total_area);
+
+            // Compact geometric neighborhood; no lighting or reference
+            // values are used to choose the candidates.
+            std::unordered_map<Key, std::vector<uint32_t>, KeyHash> spatial;
+            spatial.reserve(cell_count);
+            auto bucket = [&](V p) {
+                return Key{{int32_t(std::floor(double(p[0]) / spacing)),
+                    int32_t(std::floor(double(p[1]) / spacing)),
+                    int32_t(std::floor(double(p[2]) / spacing)), 0, 0, 0, 0}};
+            };
+
+            for (uint32_t i = 0; i < cell_count; ++i)
+                spatial[bucket(cell_centers[i])].push_back(i);
+
+            std::vector<uint32_t> adjacency(size_t(cell_count) * neighbor_count, 0xffffffffu);
+            const float support = 2.f * spacing;
+            const float plane_limit = .12f * spacing;
+            for (uint32_t i = 0; i < cell_count; ++i)
+            {
+                auto k = bucket(cell_centers[i]);
+                auto normal = cell_normals[i];
+                std::array<std::pair<float, uint32_t>, neighbor_count> best;
+                best.fill({std::numeric_limits<float>::infinity(), 0xffffffffu});
+                best[0] = {0.f, i};
+                if (config.reconstruct)
+                for (int x = -2; x <= 2; ++x)
+                for (int y = -2; y <= 2; ++y)
+                for (int z = -2; z <= 2; ++z)
+                {
+                    Key q = k;
+                    q.value[0] += x; q.value[1] += y; q.value[2] += z;
+                    auto found = spatial.find(q);
+                    if (found == spatial.end()) continue;
+                    for (uint32_t j : found->second)
+                    {
+                        if (j == i || dot(normal, cell_normals[j]) < .97f) continue;
+                        V d = sub(cell_centers[j], cell_centers[i]);
+                        float d2 = dot(d, d);
+                        if (d2 >= support * support || d2 >= best.back().first ||
+                            std::abs(dot(normal, d)) > plane_limit ||
+                            std::abs(dot(cell_normals[j], d)) > plane_limit) continue;
+                        auto p = std::pair{d2, j};
+                        for (uint32_t slot = 1; slot < neighbor_count; ++slot)
+                            if (p < best[slot]) std::swap(p, best[slot]);
+                    }
+                }
+                for (uint32_t j = 0; j < neighbor_count; ++j)
+                    adjacency[size_t(i) * neighbor_count + j] = best[j].second;
+            }
 
             // Importance sample emissive triangles by area * max RGB emission.
             // Two-sided cosine emission: total source power is 2*pi*A*Le.
@@ -435,17 +525,30 @@ namespace research
             atlas = gpu.create_buffer<uint32_t>(size_t(cell_count) * 6u);
             layout = gpu.create_buffer<uint32_t>(map.size());
             inverse_area = gpu.create_buffer<float>(inv_area.size());
+            if (micro_map.empty()) micro_map.push_back(0u);
+            subdivisions = gpu.create_buffer<uint32_t>(micro_map.size());
+            neighbors = gpu.create_buffer<uint32_t>(adjacency.size());
+            sites = gpu.create_buffer<luisa::float4>(positions.size());
+            receiver_points = gpu.create_buffer<luisa::float4>(receiver_count);
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             receivers = gpu.create_buffer<luisa::uint2>(receiver_count);
-            bytes = size_t(cell_count) * cell_bytes + size_t(metadata);
+            bytes = size_t(cell_count) * cell_bytes + size_t(metadata) + micro_map.size() * sizeof(uint32_t);
 
             stream << layout.copy_from(map.data()) << inverse_area.copy_from(inv_area.data())
-                << light_alias.copy_from(alias.data())
+                << subdivisions.copy_from(micro_map.data()) << neighbors.copy_from(adjacency.data())
+                << sites.copy_from(positions.data()) << light_alias.copy_from(alias.data())
                 << lcompute::synchronize();
 
             auto &tris = scene.triangles;
             auto &lights = scene.lights;
             const uint32_t nl = light_count;
+
+            auto cell_at = [&](UInt id, Float u, Float v) {
+                UInt packed = layout->read(id);
+                UInt cell = photon_cell(packed, u, v);
+                if_((packed >> 26u) != 0u, [&] { cell = subdivisions->read(cell); });
+                return cell;
+            };
 
             clear = gpu.compile<1>([&] {
                 atlas->write(dispatch_id().x, 0u);
@@ -516,7 +619,7 @@ namespace research
                         n = -n;
                     });
 
-                    UInt cell = photon_cell(layout->read(id), u, v);
+                    UInt cell = cell_at(id, u, v);
                     UInt address = (cell * 2u + side) * 3u;
                     add_flux(address, flux.x);
                     add_flux(address + 1u, flux.y);
@@ -558,7 +661,9 @@ namespace research
                         auto e2 = tris->read(id * 5u + 2u).xyz();
                         UInt side = 0u;
                         if_(dot(cross(e1, e2), dir) > 0.f, [&] { side = 1u; });
-                        address = (photon_cell(layout->read(id), u, v) * 2u + side) * 3u;
+                        address = (cell_at(id, u, v) * 2u + side) * 3u;
+                        Float3 p = camera + dir * distance - luisa::make_float3(origin[0], origin[1], origin[2]);
+                        receiver_points->write(pixel * samples + sample, make_float4(p, 0.f));
                     });
 
                     receivers->write(pixel * samples + sample, make_uint2(id, address));
@@ -582,15 +687,40 @@ namespace research
                         auto color = tris->read(id * 5u + 3u).xyz();
                         auto emission = tris->read(id * 5u + 4u).xyz();
                         UInt address = receiver.y;
-                        Float inv_area = inverse_area->read(address / 6u);
-                        Float3 flux = make_float3(
-                            atlas->read(address).as<float>(),
-                            atlas->read(address + 1u).as<float>(),
-                            atlas->read(address + 2u).as<float>()
-                        );
+                        UInt cell = address / 6u;
+                        UInt side_offset = address % 6u;
+                        Float3 flux = make_float3(0.f);
+                        Float area = 0.f;
+                        if (config.reconstruct)
+                        {
+                            auto p = receiver_points->read(pixel * samples + sample).xyz();
+                            for (auto k : dynamic_range(neighbor_count))
+                            {
+                                UInt j = neighbors->read(cell * neighbor_count + k);
+                                if_(j != 0xffffffffu, [&] {
+                                    auto d = sites->read(j).xyz() - p;
+                                    Float r = sqrt(dot(d, d)) / support;
+                                    Float t = max(0.f, 1.f - r);
+                                    Float w = t * t * t * t * (1.f + 4.f * r);
+                                    // Always retain a small contribution from
+                                    // the hit cell, including on sparse surfaces.
+                                    if_(j == cell, [&] { w = max(w, .025f); });
+                                    UInt a = j * 6u + side_offset;
+                                    flux += w * make_float3(atlas->read(a).as<float>(),
+                                        atlas->read(a + 1u).as<float>(), atlas->read(a + 2u).as<float>());
+                                    area += w / inverse_area->read(j);
+                                });
+                            }
+                        }
+                        else
+                        {
+                            flux = make_float3(atlas->read(address).as<float>(),
+                                atlas->read(address + 1u).as<float>(), atlas->read(address + 2u).as<float>());
+                            area = 1.f / inverse_area->read(cell);
+                        }
 
                         value = emission + color * flux *
-                            (inv_batches * .31830988618f * inv_area);
+                            (inv_batches * .31830988618f / max(area, 1e-30f));
                     });
 
                     radiance += value;

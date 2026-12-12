@@ -572,6 +572,7 @@ namespace init
         config.cells = env_uint("LUILLUMINATION_PHOTON_CELLS", 65536u, 1u, 10000000u);
         config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 0u, 0u, 512u);
         config.primary_samples = env_uint("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES", 1u, 1u, 4u);
+        config.reconstruct = env_uint("LUILLUMINATION_PHOTON_RECONSTRUCTION", 1u, 0u, 1u) != 0u;
 
         std::vector<std::unique_ptr<research::Experiment>> algorithms;
         try
