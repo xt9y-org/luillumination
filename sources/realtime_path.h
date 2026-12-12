@@ -26,7 +26,7 @@ namespace research
 
         return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, UInt spp, UInt seed,
-            UInt max_depth, Float environment, Bool profile, Bool hierarchical) {
+            UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool adaptive) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -66,10 +66,22 @@ namespace research
                     footprint = max(1e-5f, t * 2.f * tan_fov / cast<float>(size.y));
                 });
             }
-            for (auto sample : dynamic_range(spp))
+            UInt pilot_count = 0u, final_count = spp, total_count = spp;
+            Float pilot_mean = 0.f, pilot_m2 = 0.f;
+            if_(adaptive & (spp >= 8u), [&] {
+                pilot_count = 4u;
+                final_count = spp - pilot_count;
+            });
+            for (auto work : dynamic_range(spp))
             {
+                if_(work >= total_count, [&] { break_(); });
+                Bool pilot = work < pilot_count;
+                UInt sample = work;
+                UInt sample_seed = pixel_seed;
+                if_(pilot, [&] { sample_seed = sample_hash(pixel_seed ^ 0xb5297a4du); })
+                    .else_([&] { sample = work - pilot_count; });
                 auto rng = [&](UInt dimension) {
-                    return sample_dimension(directions, sample, dimension, pixel_seed);
+                    return sample_dimension(directions, sample, dimension, sample_seed);
                 };
                 Float jitter_x = rng(0u), jitter_y = rng(1u);
                 Float sx = (2.f * (cast<float>(xy.x) + jitter_x) / cast<float>(size.x) - 1.f) *
@@ -179,7 +191,7 @@ namespace research
                             Float pdf = selection_pdf * dist2 / (area * cos_l);
                             Float bsdf = cos_s * .31830988618f;
 
-                            auto shadow_o = point + n * eps;
+                            auto shadow_o = offset_ray(point, n);
                             auto shadow_delta = lp - shadow_o;
                             Float shadow_dist = length(shadow_delta);
                             auto [st, blocker] = trace(
@@ -227,26 +239,48 @@ namespace research
                     // MIS uses the conditional direction PDF. Roulette is independent of direction.
                     previous_pdf = max(dot(n, dir), 0.f) * .31830988618f;
                     previous_point = point;
-                    origin = point + n * eps;
+                    origin = offset_ray(point, n);
                 }
 
-                sum += radiance;
-                if (denoise)
-                {
-                    auto albedo = max(center_albedo, make_float3(.001f));
-                    auto d = direct / albedo, i = indirect / albedo;
-                    sum_primary += primary;
-                    sum_direct += d; sum_indirect += i;
-                    const auto lum = make_float3(.2126f, .7152f, .0722f);
-                    Float ld = dot(d, lum), li = dot(i, lum);
-                    Float delta_d = ld - direct_mean, delta_i = li - indirect_mean;
-                    direct_mean += delta_d / cast<float>(sample + 1u);
-                    indirect_mean += delta_i / cast<float>(sample + 1u);
-                    direct_m2 += delta_d * (ld - direct_mean);
-                    indirect_m2 += delta_i * (li - indirect_mean);
-                }
+                if_(pilot, [&] {
+                    Float value = dot(radiance, make_float3(.2126f, .7152f, .0722f));
+                    Float delta = value - pilot_mean;
+                    pilot_mean += delta / cast<float>(work + 1u);
+                    pilot_m2 += delta * (value - pilot_mean);
+                    if_(work + 1u == pilot_count, [&] {
+                        Float variation = sqrt(max(pilot_m2 / 3.f, 0.f)) / max(abs(pilot_mean), .01f);
+                        // Dark pilots may have missed rare emitters: retain the
+                        // full budget there. Pilot paths never enter the mean.
+                        if_(pilot_mean > .01f, [&] {
+                            if_(variation < .15f, [&] {
+                                final_count = max(4u, final_count / 3u);
+                            }).else_([&] {
+                                if_(variation < .5f, [&] {
+                                    final_count = max(4u, final_count * 2u / 3u);
+                                });
+                            });
+                        });
+                        total_count = pilot_count + final_count;
+                    });
+                }).else_([&] {
+                    sum += radiance;
+                    if (denoise)
+                    {
+                        auto albedo = max(center_albedo, make_float3(.001f));
+                        auto d = direct / albedo, i = indirect / albedo;
+                        sum_primary += primary;
+                        sum_direct += d; sum_indirect += i;
+                        const auto lum = make_float3(.2126f, .7152f, .0722f);
+                        Float ld = dot(d, lum), li = dot(i, lum);
+                        Float delta_d = ld - direct_mean, delta_i = li - indirect_mean;
+                        direct_mean += delta_d / cast<float>(sample + 1u);
+                        indirect_mean += delta_i / cast<float>(sample + 1u);
+                        direct_m2 += delta_d * (ld - direct_mean);
+                        indirect_m2 += delta_i * (li - indirect_mean);
+                    }
+                });
             }
-            Float samples = max(cast<float>(spp), 1.f);
+            Float samples = max(cast<float>(final_count), 1.f);
             mean.write(xy, make_float4(sum / samples, 1.f));
             if (denoise)
             {
