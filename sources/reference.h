@@ -348,13 +348,22 @@ namespace research
         lcompute::UInt id = 0xffffffffu;
     };
 
+    // Optional diffuse path suffix, independent of the first receiver's
+    // albedo and incoming-direction MIS at the second vertex.
+    struct PathSuffix {
+        lcompute::Float3 position = lcompute::make_float3(0.f);
+        lcompute::UInt id = 0xffffffffu;
+        lcompute::Float3 radiance = lcompute::make_float3(0.f);
+    };
+
     // Shared full-path sample in primary sample space. The caller owns the RNG seed.
     // The reference and experiment use the same transport, but never share history.
     static lcompute::Float3 sample_path(
         const GpuScene &scene, lcompute::UInt2 xy, lcompute::UInt2 size,
         lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
         lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
-        lcompute::UInt max_depth, lcompute::Float environment, PrimarySurface *primary = nullptr)
+        lcompute::UInt max_depth, lcompute::Float environment, PrimarySurface *primary = nullptr,
+        PathSuffix *suffix = nullptr)
     {
         using namespace lcompute;
 
@@ -379,6 +388,9 @@ namespace research
         Float3 dir = normalize(forward + tan_fov * (sx * right + sy * up));
         Float3 throughput = make_float3(1.f);
         Float3 radiance = make_float3(0.f);
+        Float3 first_emission = make_float3(0.f);
+        Float3 first_color = make_float3(1.f);
+        Float3 second_emission = make_float3(0.f);
 
         Float3 previous_point = camera;
         Float previous_pdf = 0.f;
@@ -423,7 +435,23 @@ namespace research
                 });
             }
 
-            radiance += throughput * emission * weight;
+            if (suffix)
+            {
+                if_(bounce == 0u, [&] {
+                    first_emission = emission;
+                    first_color = color;
+                }).else_([&] {
+                    if_(bounce == 1u, [&] {
+                        suffix->position = point;
+                        suffix->id = id;
+                        second_emission = emission * weight;
+                    }).else_([&] {
+                        radiance += throughput * emission * weight;
+                    });
+                });
+            }
+            else
+                radiance += throughput * emission * weight;
             if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
 
             // The hybrid experiment supplies its own first-bounce NEE.
@@ -446,7 +474,10 @@ namespace research
 
             if_(bounce + 1u >= max_depth, [&] { break_(); });
 
-            throughput *= color;
+            if (suffix)
+                if_(bounce != 0u, [&] { throughput *= color; });
+            else
+                throughput *= color;
 
             // Roulette is applied after NEE; surviving paths carry inverse survival weight.
             Float survival = 1.f;
@@ -472,6 +503,12 @@ namespace research
             previous_pdf = max(dot(n, dir), 0.f) * .31830988618f;
             previous_point = point;
             origin = point + n * eps;
+        }
+
+        if (suffix)
+        {
+            suffix->radiance = radiance;
+            return first_emission + first_color * (second_emission + radiance);
         }
 
         return radiance;
