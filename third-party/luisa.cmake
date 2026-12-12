@@ -16,6 +16,39 @@ execute_process(
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 
+# An interrupted recursive checkout can leave HEAD at the expected commit
+# while the working tree is missing files. Git's normal submodule update
+# then skips that checkout. Repair only incomplete, unmodified dependencies.
+foreach(dependency glfw reproc)
+    set(directory "${source}/src/ext/${dependency}")
+    if(NOT EXISTS "${directory}/CMakeLists.txt")
+        message(STATUS "Repairing incomplete LuisaCompute dependency: ${dependency}")
+
+        # Refuse to overwrite non-deletion edits or untracked files.
+        execute_process(
+            COMMAND git -C "${directory}" status --porcelain --untracked-files=all
+            RESULT_VARIABLE status_result
+            OUTPUT_VARIABLE changes
+            COMMAND_ERROR_IS_FATAL ANY)
+        string(REPLACE "\r\n" "\n" changes "${changes}")
+        string(REGEX REPLACE "(^|\n)( D|D |DD) [^\n]*" "" changes "${changes}")
+        string(STRIP "${changes}" changes)
+        if(NOT changes STREQUAL "")
+            message(FATAL_ERROR
+                "Incomplete ${dependency} has local edits; preserve them before repairing its checkout")
+        endif()
+
+        execute_process(
+            COMMAND git submodule update --init --checkout --force -- "src/ext/${dependency}"
+            WORKING_DIRECTORY "${source}"
+            COMMAND_ERROR_IS_FATAL ANY)
+
+        if(NOT EXISTS "${directory}/CMakeLists.txt")
+            message(FATAL_ERROR "Dependency checkout still incomplete: ${directory}")
+        endif()
+    endif()
+endforeach()
+
 # Keep the local ImGui texture heap within modest Vulkan descriptor limits.
 set(gui_capacity_patch
     "${root}/third-party/luisa-imgui-bindless-capacity.patch")
