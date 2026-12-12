@@ -449,10 +449,7 @@ namespace renderer
 
                 if (experiment.valid)
                 {
-                    auto *display = experiment.algorithm ? experiment.algorithm->display_image() : nullptr;
-                    if (display)
-                        ImGui::TextUnformatted("Reconstructed display | error uses raw HDR");
-                    init::STREAM << shader.dispatch(display ? *display : experiment.image, EXPOSURE);
+                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
                     image(shader);
                 }
                 else ImGui::TextUnformatted("No current output.");
