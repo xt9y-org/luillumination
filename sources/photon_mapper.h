@@ -256,10 +256,10 @@ namespace research
             uint32_t attempts = 0;
             const V origin = geometry.lo;
             const V span = sub(geometry.hi, origin);
-            const double extent = std::max({double(span[0]), double(span[1]), double(span[2])});
+            const double max_extent = std::max({double(span[0]), double(span[1]), double(span[2])});
             spacing = float(std::max({
                 std::sqrt(total_area / double(target)),
-                extent / 1000000., 1e-8
+                max_extent / 1000000., 1e-8
             }));
 
             // Increase physical spacing until the complete atlas fits.
