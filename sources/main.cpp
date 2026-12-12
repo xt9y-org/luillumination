@@ -770,7 +770,7 @@ int main(int argc, char **argv)
         std::printf("Reciprocal pair ownership: %s\n", ownership ? "PASS" : "FAIL");
         std::printf("Emitter alias sampling: %s\n", lights ? "PASS" : "FAIL");
         std::printf("Partial geometric Jacobian MIS: %s\n", geometric ? "PASS" : "FAIL");
-        std::printf("Single terminal-event estimator: %s\n", terminal ? "PASS" : "FAIL");
+        std::printf("All-contribution event RIS: %s\n", terminal ? "PASS" : "FAIL");
         std::printf("GGX/diffuse inverse dimensions: %s\n", inverse ? "PASS" : "FAIL");
         return ris && pair && ownership && lights && geometric && terminal && inverse ? 0 : 1;
     }

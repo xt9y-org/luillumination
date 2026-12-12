@@ -64,44 +64,52 @@ namespace research::reservoir
         return true;
     }
 
-    // One terminal event must reproduce the sum of all possible contributions,
-    // including the environment exit and an emitter-only final vertex.
+    // Conditional on a continuation, event RIS must preserve the RGB sum.
+    // Zero-visibility events have no selection probability when a positive
+    // contribution exists, and the luminance of the result is deterministic.
     static bool terminal_event_test()
     {
-        constexpr std::array<double, 4> emission{0., 2., 0., 3.};
-        constexpr std::array<double, 4> nee{.5, 1.5, .2, 4.};
-        constexpr std::array<double, 4> throughput{1., .7, .35, .18};
+        constexpr std::array<std::array<double, 3>, 6> contributions{{
+            {0., 0., 0.}, {.001, .002, .003}, {2., 1., .4},
+            {0., 0., 0.}, {.2, .8, 3.}, {.1, .2, .3}
+        }};
+        auto target = [](const std::array<double, 3> &v) {
+            return .2126 * v[0] + .7152 * v[1] + .0722 * v[2];
+        };
 
-        for (int depth = 1; depth <= 4; ++depth)
-        for (bool lights : {false, true})
-        for (bool environment : {false, true})
+        // Enumerate every subset, including entirely occluded paths.
+        for (uint32_t mask = 0; mask < (1u << contributions.size()); ++mask)
         {
-            double expected = 0., estimate = 0., reach = 1.;
-            for (int i = 0; i < depth; ++i)
+            std::array<double, 3> expected{}, estimate{};
+            double sum = 0.;
+            for (size_t i = 0; i < contributions.size(); ++i)
             {
-                if (environment && i == depth - 1)
-                {
-                    expected += throughput[i] * .3;
-                    estimate += reach * throughput[i] * .3 / reach;
-                    break;
-                }
-
-                double e = throughput[i] * emission[i];
-                double l = lights ? throughput[i] * nee[i] : 0.;
-                double pe = emission[i] > 0. ? .25 : 0.;
-                double pl = lights ? .25 : 0.;
-                expected += e + l;
-                if (i == depth - 1 && pe + pl > 0.)
-                {
-                    double total = pe + pl;
-                    pe /= total;
-                    pl /= total;
-                }
-                if (pe > 0.) estimate += reach * pe * e / (reach * pe);
-                if (pl > 0.) estimate += reach * pl * l / (reach * pl);
-                reach *= 1. - pe - pl;
+                if (!(mask & (1u << i))) continue;
+                sum += target(contributions[i]);
+                for (int c = 0; c < 3; ++c) expected[c] += contributions[i][c];
             }
-            if (std::abs(estimate - expected) > 1e-10) return false;
+
+            double probability = 0.;
+            for (size_t i = 0; i < contributions.size(); ++i)
+            {
+                if (!(mask & (1u << i))) continue;
+                const auto &v = contributions[i];
+                double t = target(v);
+                if (t <= 0.) continue;
+                double p = t / sum;
+                probability += p;
+                std::array<double, 3> sample{};
+                for (int c = 0; c < 3; ++c)
+                {
+                    sample[c] = v[c] * sum / t;
+                    estimate[c] += p * sample[c];
+                }
+                if (std::abs(target(sample) - sum) > 1e-12) return false;
+            }
+
+            if (std::abs(probability - (sum > 0. ? 1. : 0.)) > 1e-12) return false;
+            for (int c = 0; c < 3; ++c)
+                if (std::abs(expected[c] - estimate[c]) > 1e-12) return false;
         }
         return true;
     }

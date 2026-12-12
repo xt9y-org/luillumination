@@ -776,14 +776,19 @@ namespace research
                 return value;
             };
 
-            contribute(throughput * light.xyz() * emission_mis, 2u, depth,
-                point, id, path_random(initial_state, dimension));
-
-            if (scene.light_count)
+            // The reverse shift needs only scattering and the connection
+            // density. NEE and event selection cannot influence its prefix.
+            if (!stop_at_connection)
             {
-                Float3 value = throughput * nee();
-                contribute(value, 3u, depth, light_position, light_primitive,
-                    path_random(initial_state, dimension + 0x40000000u));
+                contribute(throughput * light.xyz() * emission_mis, 2u, depth,
+                    point, id, path_random(initial_state, dimension));
+
+                if (scene.light_count)
+                {
+                    Float3 value = throughput * nee();
+                    contribute(value, 3u, depth, light_position, light_primitive,
+                        path_random(initial_state, dimension + 0x40000000u));
+                }
             }
 
             if_(last, [&] { break_(); });
