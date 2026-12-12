@@ -189,7 +189,8 @@ namespace research::restir
     // Stochastic reciprocal matching in shifted 2x2 tiles. All three perfect
     // matchings have support. Geometry scores depend on receivers, not suffixes.
     // Incomplete edge tiles are canonical-only; there are no cross-tile writes.
-    static auto neighbor_shader(Device &gpu, const GpuScene &scene, History &history)
+    template<typename H>
+    static auto neighbor_shader(Device &gpu, const GpuScene &scene, H &history)
     {
         auto &surface = history.surface;
         auto &neighbors = history.neighbors;
@@ -652,6 +653,338 @@ namespace research::restir
         });
     }
 
+    // One reservoir over terminal light paths, regardless of direct, indirect
+    // or environment contribution. A seed identifies all primary dimensions.
+    struct PathReservoir {
+        Reservoir ris;
+        PathEvent selected;
+
+        void add(UInt seed, Float3 rgb, const PathEvent &event, Float w, UInt m, Float u)
+        {
+            Float weight = reservoir::merge_weight(target(rgb), w, cast<float>(m));
+            Float total = ris.sum + weight;
+            if_(u * total < weight, [&] {
+                ris.seed = seed;
+                ris.rgb = rgb;
+                selected.depth = event.depth;
+                selected.kind = event.kind;
+                selected.position = event.position;
+                selected.primitive = event.primitive;
+            });
+            ris.sum = total;
+            ris.count += m;
+        }
+    };
+
+    struct PathHistory {
+        Buffer<luisa::float4> surface, current_value, final_value;
+        Buffer<luisa::uint2> current_meta, final_meta, current_event, final_event;
+        Buffer<luisa::float4> current_endpoint, final_endpoint;
+        Buffer<uint32_t> neighbors, duplication;
+
+        PathHistory(Device &gpu, luisa::uint2 size)
+        {
+            size_t n = size_t(size.x) * size.y;
+            surface = gpu.create_buffer<luisa::float4>(2 * n);
+            current_value = gpu.create_buffer<luisa::float4>(n);
+            final_value = gpu.create_buffer<luisa::float4>(n);
+            current_meta = gpu.create_buffer<luisa::uint2>(n);
+            final_meta = gpu.create_buffer<luisa::uint2>(n);
+            current_event = gpu.create_buffer<luisa::uint2>(n);
+            final_event = gpu.create_buffer<luisa::uint2>(n);
+            current_endpoint = gpu.create_buffer<luisa::float4>(n);
+            final_endpoint = gpu.create_buffer<luisa::float4>(n);
+            neighbors = gpu.create_buffer<uint32_t>(n);
+            duplication = gpu.create_buffer<uint32_t>(n);
+        }
+    };
+
+    static PrimarySurface unpack_surface(Float4 record)
+    {
+        PrimarySurface result;
+        result.position = record.xyz();
+        result.id = 0xffffffffu;
+        if_(record.w >= 0.f, [&] { result.id = cast<uint32_t>(record.w); });
+        return result;
+    }
+
+    static PathEvent unpack_event(UInt2 info, Float4 endpoint)
+    {
+        PathEvent result;
+        result.depth = info.x;
+        result.kind = info.y;
+        result.position = endpoint.xyz();
+        if_(endpoint.w >= 0.f, [&] { result.primitive = cast<uint32_t>(endpoint.w); });
+        return result;
+    }
+
+    static Float4 pack_event(const PathEvent &event)
+    {
+        return make_float4(event.position, select(-1.f, cast<float>(event.primitive),
+            event.primitive != 0xffffffffu));
+    }
+
+    static auto path_temporal_shader(Device &gpu, const GpuScene &scene, PathHistory &history)
+    {
+        auto &surface = history.surface;
+        auto &cm = history.current_meta;
+        auto &cv = history.current_value;
+        auto &ce = history.current_event;
+        auto &cp = history.current_endpoint;
+        auto &fm = history.final_meta;
+        auto &fv = history.final_value;
+        auto &duplication = history.duplication;
+
+        return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right, Float3 up,
+            Float tan_fov, Float environment, UInt max_depth, Float3 old_camera,
+            Float3 old_forward, Float3 old_right, Float3 old_up, Float old_fov,
+            UInt frame, UInt seed, UInt reset, UInt moved, UInt limit,
+            UInt reprojection, UInt duplicate_cap, UInt initial_candidates) {
+
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt n = size.x * size.y;
+            UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * n;
+            UInt previous = n - current;
+            UInt key = hash(index ^ hash(frame + seed));
+
+            // Primary jitter is independent of every reservoir candidate.
+            // Every candidate, including replays, shares one visibility hit.
+            PrimarySurface primary = camera_surface(scene, xy, size, camera, forward,
+                right, up, tan_fov, hash(key ^ 0x2c1b3c6du));
+            Float4 receiver = pack_surface(primary);
+            surface->write(current + index, receiver);
+
+            PathReservoir reservoir;
+
+            for (auto k : dynamic_range(initial_candidates))
+            {
+                UInt path_seed = hash(key ^ hash(k + 0x9e3779b9u));
+                PathEvent event;
+                Float3 rgb = sample_material_path(scene, xy, size, camera, forward, right, up,
+                    tan_fov, path_seed, max_depth, environment, &event, &primary);
+                reservoir.add(path_seed, rgb, event, 1.f, 1u, uniform(key ^ hash(k + 0x43f629adu)));
+            }
+
+            if_((reset == 0u) & (limit > initial_candidates), [&] {
+                Int2 p = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+                if_(moved != 0u, [&] {
+                    p = reproject(receiver, old_camera, old_forward, old_right, old_up, old_fov, size);
+                });
+
+                if_(inside(p, size) & ((moved == 0u) | (reprojection != 0u)), [&] {
+                    UInt j = linear(p, size);
+                    Bool reuse = moved == 0u;
+                    if_(moved != 0u, [&] {
+                        Float4 old_surface = surface->read(previous + j);
+                        Float radius = min(footprint(receiver, camera, tan_fov, size.y),
+                            footprint(old_surface, old_camera, old_fov, size.y));
+                        reuse = compatible(scene, receiver, old_surface, camera, old_camera, radius, 3.f);
+                    });
+
+                    if_(reuse, [&] {
+                        auto meta = fm->read(j);
+                        auto value = fv->read(j);
+                        UInt m = min(meta.y, limit - initial_candidates);
+                        if_(duplicate_cap != 0u, [&] {
+                            m = max(1u, m / max(duplication->read(j), 1u));
+                        });
+                        PathEvent event;
+                        Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
+                            right, up, tan_fov, meta.x, max_depth, environment, &event, &primary);
+                        reservoir.add(meta.x, shifted, event, value.w, m, uniform(key ^ 0x682f3e6du));
+                    });
+                });
+            });
+
+            cm->write(index, make_uint2(reservoir.ris.seed, reservoir.ris.count));
+            cv->write(index, make_float4(reservoir.ris.rgb, reservoir.ris.weight()));
+            ce->write(index, make_uint2(reservoir.selected.depth, reservoir.selected.kind));
+            cp->write(index, pack_event(reservoir.selected));
+        });
+    }
+
+    static auto path_spatial_shader(Device &gpu, const GpuScene &scene, PathHistory &history)
+    {
+        auto &surface = history.surface;
+        auto &cm = history.current_meta;
+        auto &cv = history.current_value;
+        auto &ce = history.current_event;
+        auto &cp = history.current_endpoint;
+        auto &fm = history.final_meta;
+        auto &fv = history.final_value;
+        auto &fe = history.final_event;
+        auto &fp = history.final_endpoint;
+        auto &neighbors = history.neighbors;
+
+        return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
+            Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
+            UInt frame, UInt seed, UInt enabled, UInt gate, UInt limit) {
+
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * size.x * size.y;
+            UInt key = hash(index ^ hash(frame + seed) ^ 0xb5297a4du);
+            Float4 receiver = surface->read(current + index);
+            PrimarySurface primary = unpack_surface(receiver);
+            auto meta = cm->read(index);
+            auto value = cv->read(index);
+            PathEvent own = unpack_event(ce->read(index), cp->read(index));
+            PathReservoir reservoir;
+            reservoir.add(meta.x, value.xyz(), own, value.w, meta.y, 0.f);
+
+            if_(enabled != 0u, [&] {
+                UInt neighbor = neighbors->read(index);
+                if_(neighbor != index, [&] {
+                    Bool reuse = true;
+                    if_(gate != 0u, [&] {
+                        Float4 other = surface->read(current + neighbor);
+                        Float radius = min(footprint(receiver, camera, tan_fov, size.y),
+                            footprint(other, camera, tan_fov, size.y));
+                        reuse = compatible(scene, receiver, other, camera, camera, radius, 3.f);
+                    });
+
+                    if_(reuse, [&] {
+                        auto incoming = cm->read(neighbor);
+                        auto old = cv->read(neighbor);
+                        PathEvent event;
+                        // Shared random dimensions replay the prefix and
+                        // reconnect the same emitter-area sample at its depth.
+                        // Different terminal events remain exact seed replay.
+                        Float3 shifted = sample_material_path(scene, xy, size, camera, forward,
+                            right, up, tan_fov, incoming.x, max_depth, environment, &event, &primary);
+                        reservoir.add(incoming.x, shifted, event, old.w, incoming.y,
+                            uniform(key ^ 0x91e10da5u));
+                    });
+                });
+            });
+
+            Float w = reservoir.ris.weight();
+            fm->write(index, make_uint2(reservoir.ris.seed, min(reservoir.ris.count, limit)));
+            fv->write(index, make_float4(reservoir.ris.rgb, w));
+            fe->write(index, make_uint2(reservoir.selected.depth, reservoir.selected.kind));
+            fp->write(index, pack_event(reservoir.selected));
+            output.write(xy, make_float4(reservoir.ris.rgb * w, 1.f));
+        });
+    }
+
+    static auto path_duplication_shader(Device &gpu, PathHistory &history)
+    {
+        auto &meta = history.final_meta;
+        auto &duplication = history.duplication;
+        return gpu.compile<2>([&]() {
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt index = xy.x + xy.y * size.x;
+            UInt seed = meta->read(index).x;
+            UInt count = 0u;
+            Int2 center = make_int2(cast<int>(xy.x), cast<int>(xy.y));
+
+            for (auto y : dynamic_range(17u))
+            for (auto x : dynamic_range(17u))
+            {
+                Int2 p = center + make_int2(cast<int>(x) - 8, cast<int>(y) - 8);
+                if_(inside(p, size), [&] {
+                    if_(meta->read(linear(p, size)).x == seed, [&] { count += 1u; });
+                });
+            }
+
+            duplication->write(index, count);
+        });
+    }
+
+    class Unified final : public Experiment
+    {
+        PathHistory history;
+        using TemporalShader = decltype(path_temporal_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<PathHistory &>()));
+        using SpatialShader = decltype(path_spatial_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<PathHistory &>()));
+        using NeighborShader = decltype(neighbor_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<PathHistory &>()));
+        using DuplicationShader = decltype(path_duplication_shader(
+            std::declval<Device &>(), std::declval<PathHistory &>()));
+
+        TemporalShader temporal;
+        SpatialShader spatial;
+        NeighborShader neighbors;
+        DuplicationShader duplicate;
+        luisa::uint2 size;
+        Frame previous{};
+        bool dirty = true;
+        bool temporal_reuse = true;
+        bool spatial_reuse = true;
+        bool compatibility = true;
+        bool reprojection = true;
+        bool duplication_cap = false;
+        int initial_candidates = 1;
+        int history_limit = 16;
+
+    public:
+
+        Unified(Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
+            : history(gpu, resolution),
+              temporal(path_temporal_shader(gpu, scene, history)),
+              spatial(path_spatial_shader(gpu, scene, history)),
+              neighbors(neighbor_shader(gpu, scene, history)),
+              duplicate(path_duplication_shader(gpu, history)),
+              size(resolution)
+        {
+        }
+
+        const char *name() const override
+        {
+            return "ReSTIR PT | Unified single-event replay";
+        }
+
+        bool controls() override
+        {
+            ImGui::SeparatorText("Unified path reservoirs");
+            bool changed = ImGui::Checkbox("Temporal path reuse", &temporal_reuse);
+            changed |= ImGui::Checkbox("Spatial path reuse", &spatial_reuse);
+            changed |= ImGui::Checkbox("Compatibility-guided matching", &compatibility);
+            changed |= ImGui::Checkbox("Temporal reprojection", &reprojection);
+            changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
+            changed |= ImGui::SliderInt("Initial path candidates", &initial_candidates, 1, 4);
+            changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
+            ImGui::Text("Path and reservoir buffers: %.2f MiB", size_t(size.x) * size.y * 136. / 1048576.);
+            dirty |= changed;
+            return changed;
+        }
+
+        bool render(Stream &stream, const Frame &frame, Image<float> &output) override
+        {
+            uint32_t reset = dirty || previous.transport_revision != frame.transport_revision;
+            uint32_t moved = previous.revision != frame.revision;
+            uint32_t count = uint32_t(initial_candidates);
+            uint32_t limit = temporal_reuse ? std::max(count, uint32_t(history_limit)) : count;
+
+            stream << temporal(frame.position, frame.forward, frame.right,
+                frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
+                previous.position, previous.forward, previous.right, previous.up,
+                previous.tan_half_fov, frame.frame, frame.seed, reset, moved,
+                limit, uint32_t(reprojection), uint32_t(duplication_cap), count).dispatch(size);
+
+            if (spatial_reuse)
+                stream << neighbors(frame.position, frame.frame, frame.seed,
+                    uint32_t(compatibility)).dispatch(size);
+
+            stream << spatial(output, frame.position, frame.forward, frame.right,
+                frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
+                frame.frame, frame.seed, uint32_t(spatial_reuse),
+                uint32_t(compatibility), limit).dispatch(size);
+
+            if (duplication_cap)
+                stream << duplicate().dispatch(size);
+
+            previous = frame;
+            dirty = false;
+            return true;
+        }
+    };
+
     class Hybrid final : public Experiment
     {
         History history;
@@ -760,7 +1093,10 @@ namespace research
         lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 size)
     {
         std::vector<std::unique_ptr<Experiment>> experiments;
-        experiments.push_back(std::make_unique<restir::Hybrid>(gpu, scene, size));
+        if (scene.unified_transport)
+            experiments.push_back(std::make_unique<restir::Unified>(gpu, scene, size));
+        else
+            experiments.push_back(std::make_unique<restir::Hybrid>(gpu, scene, size));
         return experiments;
     }
 }
