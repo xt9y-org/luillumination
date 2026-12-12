@@ -526,6 +526,38 @@ namespace research
         return radiance;
     }
 
+    // Random-access dimensions keep the light endpoint invariant when the
+    // preceding path changes. The same seed reconnects NEE at every depth,
+    // with an exact primary-space replay fallback if the event changes.
+    static lcompute::Float path_random(lcompute::UInt seed, lcompute::UInt dimension)
+    {
+        using namespace lcompute;
+        UInt x = seed + (dimension + 1u) * 0x9e3779b9u;
+        x ^= x >> 16u;
+        x *= 0x7feb352du;
+        x ^= x >> 15u;
+        x *= 0x846ca68bu;
+        x ^= x >> 16u;
+        return cast<float>(x >> 8u) * (1.f / 16777216.f);
+    }
+
+    static PrimarySurface camera_surface(const GpuScene &scene,
+        lcompute::UInt2 xy, lcompute::UInt2 size, lcompute::Float3 camera,
+        lcompute::Float3 forward, lcompute::Float3 right, lcompute::Float3 up,
+        lcompute::Float tan_fov, lcompute::UInt jitter_seed)
+    {
+        using namespace lcompute;
+        Float jx = path_random(jitter_seed, 0u), jy = path_random(jitter_seed, 1u);
+        Float sx = (2.f * (cast<float>(xy.x) + jx) - cast<float>(size.x)) / cast<float>(size.y);
+        Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(size.y);
+        Float3 direction = normalize(forward + tan_fov * (sx * right + sy * up));
+        auto [t, id] = transport::trace(scene, camera, direction, 1e30f);
+        PrimarySurface result;
+        result.id = id;
+        if_(id != 0xffffffffu, [&] { result.position = camera + direction * t; });
+        return result;
+    }
+
     // The full reference sums every contribution. The unified experiment
     // uses a single terminal event, with inverse probability for each decision.
     // These estimators share BSDF, emitter PDF and MIS, not reservoir state.
@@ -541,24 +573,21 @@ namespace research
         lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
         lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
         lcompute::UInt max_depth, lcompute::Float environment,
-        PathEvent *event = nullptr, PrimarySurface *primary = nullptr)
+        PathEvent *event = nullptr, const PrimarySurface *fixed_primary = nullptr)
     {
         using namespace lcompute;
         using namespace transport;
 
-        UInt state = initial_state;
-        auto rng = [&]() {
-            state = state * 747796405u + 2891336453u;
-            UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-            word = (word >> 22u) ^ word;
-            return cast<float>(word >> 8u) * (1.f / 16777216.f);
-        };
-
-        Float jx = rng(), jy = rng();
+        Float jx = path_random(initial_state, 0u), jy = path_random(initial_state, 1u);
         Float sx = (2.f * (cast<float>(xy.x) + jx) - cast<float>(size.x)) / cast<float>(size.y);
         Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(size.y);
         Float3 origin = camera;
         Float3 direction = normalize(forward + tan_fov * (sx * right + sy * up));
+        if (fixed_primary)
+            if_(fixed_primary->id != 0xffffffffu, [&] {
+                direction = normalize(fixed_primary->position - camera);
+            });
+
         Float3 throughput = make_float3(1.f);
         Float3 radiance = make_float3(0.f);
         Float3 previous_point = camera;
@@ -566,7 +595,24 @@ namespace research
 
         for (auto depth : dynamic_range(max_depth))
         {
-            auto [t, id] = trace(scene, origin, direction, 1e30f);
+            UInt dimension = 2u + depth * 9u;
+            Float t = 0.f;
+            UInt id = 0xffffffffu;
+
+            auto intersect = [&] {
+                auto [distance, primitive] = trace(scene, origin, direction, 1e30f);
+                t = distance;
+                id = primitive;
+            };
+
+            if (fixed_primary)
+                if_(depth == 0u, [&] {
+                    id = fixed_primary->id;
+                    t = length(fixed_primary->position - camera);
+                }).else_(intersect);
+            else
+                intersect();
+
             if_(id == 0xffffffffu, [&] {
                 radiance += throughput * environment;
                 if (event)
@@ -578,18 +624,15 @@ namespace research
             });
 
             Float3 point = origin + direction * t;
+            if (fixed_primary)
+                if_(depth == 0u, [&] { point = fixed_primary->position; });
+
             auto [a, e1, e2] = read_geometry(scene, id);
             Float3 n = normalize(cross(e1, e2));
             if_(dot(n, direction) > 0.f, [&] { n = -n; });
             Float3 wo = -direction;
             auto material = read_material(scene, id);
             auto light = read_light(scene, id);
-
-            if (primary)
-                if_(depth == 0u, [&] {
-                    primary->position = point;
-                    primary->id = id;
-                });
 
             Float emission_mis = 1.f;
             if_((depth > 0u) & (light.w > 0.f), [&] {
@@ -604,11 +647,13 @@ namespace research
                 Float3 value = make_float3(0.f);
                 if (scene.light_count)
                 {
-                    Float column = rng(), coin = rng();
+                    Float column = path_random(initial_state, dimension + 1u);
+                    Float coin = path_random(initial_state, dimension + 2u);
                     UInt light_id = sample_light(scene, column, coin);
                     auto [la, le1, le2] = read_geometry(scene, light_id);
                     auto emitter = read_light(scene, light_id);
-                    Float u = sqrt(rng()), v = rng();
+                    Float u = sqrt(path_random(initial_state, dimension + 3u));
+                    Float v = path_random(initial_state, dimension + 4u);
                     Float3 lp = la + le1 * (u * (1.f - v)) + le2 * (u * v);
                     Float3 delta = lp - point;
                     Float dist2 = dot(delta, delta);
@@ -652,7 +697,7 @@ namespace research
                     pe = pe / max(total, 1e-20f);
                     pl = pl / max(total, 1e-20f);
                 });
-                Float choice = rng();
+                Float choice = path_random(initial_state, dimension);
 
                 if_(choice < pe, [&] {
                     radiance = throughput * light.xyz() * (emission_mis / max(pe, 1e-20f));
@@ -680,7 +725,9 @@ namespace research
                 if_(last, [&] { break_(); });
             }
 
-            Float choice = rng(), u = rng(), v = rng();
+            Float choice = path_random(initial_state, dimension + 5u);
+            Float u = path_random(initial_state, dimension + 6u);
+            Float v = path_random(initial_state, dimension + 7u);
             auto sample = bsdf::sample(material, n, wo, choice, u, v);
             if_(sample.pdf <= 0.f, [&] { break_(); });
             throughput *= sample.weight;
@@ -691,7 +738,7 @@ namespace research
             if (!event)
                 if_(depth >= 3u, [&] {
                     Float survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
-                    if_(rng() >= survival, [&] { break_(); });
+                    if_(path_random(initial_state, dimension + 8u) >= survival, [&] { break_(); });
                     throughput /= survival;
                 });
 
