@@ -17,6 +17,7 @@ namespace research
         auto &normals = scene.normals;
         auto &lights = scene.light_alias;
         auto &probability = scene.light_probability;
+        auto &directions = scene.directions;
         const uint32_t nl = scene.light_count;
 
         return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
@@ -26,15 +27,7 @@ namespace research
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
 
-            UInt state = 0u;
-
-            auto rng = [&]() {
-                state = state * 747796405u + 2891336453u;
-                UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-                word = (word >> 22u) ^ word;
-
-                return cast<float>(word >> 8u) * (1.f / 16777216.f);
-            };
+            UInt pixel_seed = sample_hash(xy.x + xy.y * size.x) ^ seed;
 
             auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit) {
                 Float best = far_t;
@@ -200,8 +193,10 @@ namespace research
             Float3 sum = make_float3(0.f);
             for (auto sample : dynamic_range(spp))
             {
-                state = (xy.x + xy.y * size.x + 1u) ^ ((sample + 1u) * 0x9e3779b9u) ^ seed;
-                Float jitter_x = rng(), jitter_y = rng();
+                auto rng = [&](UInt dimension) {
+                    return sample_dimension(directions, sample, dimension, pixel_seed);
+                };
+                Float jitter_x = rng(0u), jitter_y = rng(1u);
                 Float sx = (2.f * (cast<float>(xy.x) + jitter_x) / cast<float>(size.x) - 1.f) *
                     cast<float>(size.x) / cast<float>(size.y);
                 Float sy = 1.f - 2.f * (cast<float>(xy.y) + jitter_y) / cast<float>(size.y);
@@ -216,6 +211,7 @@ namespace research
 
                 for (auto bounce : dynamic_range(max_depth))
                 {
+                    UInt dimension = 2u + bounce * 7u;
                     auto [t, id] = trace(origin, dir, 1e30f, false);
 
                     if_(id == 0xffffffffu, [&] {
@@ -254,11 +250,11 @@ namespace research
                     // Next-event estimation and power-heuristic MIS.
                     if (nl > 0)
                     {
-                        Float choice = rng() * float(nl);
+                        Float choice = rng(dimension) * float(nl);
                         UInt column = min(cast<uint32_t>(choice), nl - 1u);
                         auto entry = lights->read(column * 2u);
                         UInt light_id = entry.x;
-                        if_(rng() >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
+                        if_(rng(dimension + 1u) >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
                             light_id = lights->read(column * 2u + 1u).x;
                         });
                         auto la = tris->read(light_id * 3u).xyz();
@@ -267,7 +263,7 @@ namespace research
                         auto le = materials->read(light_id * 2u + 1u).xyz();
                         auto light_normal_area = normals->read(light_id);
 
-                        Float a = sqrt(rng()), b = rng();
+                        Float a = sqrt(rng(dimension + 2u)), b = rng(dimension + 3u);
                         auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
                         auto delta = lp - point;
                         Float dist2 = dot(delta, delta);
@@ -312,11 +308,11 @@ namespace research
 
                     if_(bounce >= 3u, [&] {
                         survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
-                        if_(rng() >= survival, [&] { break_(); });
+                        if_(rng(dimension + 4u) >= survival, [&] { break_(); });
                         throughput /= survival;
                     });
 
-                    Float r = sqrt(rng()), phi = 6.28318530718f * rng();
+                    Float r = sqrt(rng(dimension + 5u)), phi = 6.28318530718f * rng(dimension + 6u);
                     Float3 axis = make_float3(0.f, 1.f, 0.f);
 
                     if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
