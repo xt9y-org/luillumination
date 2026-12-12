@@ -61,7 +61,7 @@ namespace research
 
     public:
         RealtimePathTracer(lcompute::Device &device, SoftwareScene &geometry, luisa::uint2 resolution)
-            : gpu(device), scene(geometry), buffers(gpu, resolution),
+            : gpu(device), scene(geometry), buffers(gpu),
               shader(realtime_path_shader(gpu, scene, buffers, false)),
               pixels(size_t(resolution.x) * resolution.y) {}
 
@@ -72,7 +72,7 @@ namespace research
         size_t working_bytes() const override
         {
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
-                pixels * sizeof(luisa::uint4) + (queued ? queued->working_bytes() : 0u);
+                buffers.counter_capacity * sizeof(luisa::uint4) + (queued ? queued->working_bytes() : 0u);
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
@@ -82,6 +82,7 @@ namespace research
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
             bool denoise = frame.denoise && !frame.wavefront;
+            if (frame.profile_rays) buffers.allocate_counters(gpu, pixels);
             // Allocate and compile optional modes once, on explicit activation.
             if (denoise && !guides_ready)
             {
@@ -103,11 +104,11 @@ namespace research
             };
             if (frame.wavefront)
             {
-                if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene, buffers);
+                if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene);
                 queued->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
                     frame.tan_half_fov, spp, seed, frame.max_depth, frame.environment,
                     frame.profile_rays, frame.hierarchical_lights, frame.reorder,
-                    frame.solid_angle, frame.environment_nee);
+                    frame.solid_angle, frame.environment_nee, buffers.counters);
             }
             else
             {
@@ -116,7 +117,7 @@ namespace research
                 stream << trace(raw, frame.position, frame.forward, frame.right,
                     frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
                     frame.environment, frame.profile_rays, frame.hierarchical_lights, frame.adaptive,
-                    frame.solid_angle, frame.environment_nee).dispatch(output.size());
+                    frame.solid_angle, frame.environment_nee, buffers.counters).dispatch(output.size());
             }
 
             finish_pass(0);
