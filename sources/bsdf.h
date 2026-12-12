@@ -77,6 +77,65 @@ namespace research::bsdf
         return result;
     }
 
+    // Conditional directional density of the sampled lobe. The lobe-choice
+    // dimension is held fixed by a geometric primary-space shift.
+    static Float conditional_pdf(const Material &m, Float3 n, Float3 wo,
+        Float3 wi, Float choice)
+    {
+        Float density = 0.f;
+        Float nv = dot(n, wo), nl = dot(n, wi);
+        Float3 sum = wo + wi;
+        if_((nv > 0.f) & (nl > 0.f) & (dot(sum, sum) > 1e-16f), [&] {
+            if_(choice < specular_probability(m, nv), [&] {
+                Float3 h = normalize(sum);
+                Float nh = max(dot(n, h), 0.f);
+                Float vh = max(dot(wo, h), 1e-8f);
+                density = distribution(m.alpha, nh) * nh / (4.f * vh);
+            }).else_([&] {
+                density = nl * .31830988618f;
+            });
+        });
+        return density;
+    }
+
+    struct Inverse {
+        Float2 uv = make_float2(0.f);
+        Bool valid = false;
+    };
+
+    static Inverse invert(const Material &m, Float3 n, Float3 wo,
+        Float3 wi, Float choice)
+    {
+        Inverse result;
+        Float nv = dot(n, wo), nl = dot(n, wi);
+        if_((nv > 0.f) & (nl > 0.f) & (dot(wo + wi, wo + wi) > 1e-16f), [&] {
+            Float3 axis = make_float3(0.f, 1.f, 0.f);
+            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+            Float3 tangent = normalize(cross(axis, n));
+            Float3 bitangent = cross(n, tangent);
+            Float3 h = wi;
+            Float u = max(1.f - nl * nl, 0.f);
+
+            if_(choice < specular_probability(m, nv), [&] {
+                h = normalize(wo + wi);
+                Float c = clamp(dot(n, h), 0.f, 1.f);
+                Float c2 = c * c;
+                Float s2 = max(1.f - c2, 0.f);
+                u = s2 / max(s2 + m.alpha * m.alpha * c2, 1e-20f);
+            });
+
+            Float x = dot(h, tangent), y = dot(h, bitangent);
+            Float v = atan2(y, x) * .15915494309f;
+            v -= floor(v);
+
+            // Poles and the boundary of the primary square are singular.
+            result.valid = (u > 1e-6f) & (u < 1.f - 1e-6f) &
+                (x * x + y * y > 1e-12f);
+            result.uv = make_float2(u, v);
+        });
+        return result;
+    }
+
     struct Sample {
         Float3 direction = make_float3(0.f);
         Float3 weight = make_float3(0.f);

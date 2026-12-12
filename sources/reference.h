@@ -568,12 +568,37 @@ namespace research
         lcompute::UInt primitive = 0xffffffffu;
     };
 
+    // The chosen scattering depth and its two continuous primary dimensions
+    // are explicit, so a connection can invert them without mutating the seed.
+    struct PathShift {
+        lcompute::UInt depth = 0xffffffffu;
+        lcompute::Float2 uv = lcompute::make_float2(0.f);
+        lcompute::Float3 position = lcompute::make_float3(0.f);
+        lcompute::UInt primitive = 0xffffffffu;
+        lcompute::Float density = 0.f;
+    };
+
+    static PathShift initial_shift(lcompute::UInt seed, lcompute::UInt auxiliary,
+        lcompute::UInt max_depth)
+    {
+        using namespace lcompute;
+        PathShift result;
+        if_(max_depth > 1u, [&] {
+            result.depth = min(cast<uint32_t>(path_random(seed, 0xfffffffeu) *
+                cast<float>(max_depth - 1u)), max_depth - 2u);
+        });
+        result.uv = make_float2(path_random(auxiliary, 0u), path_random(auxiliary, 1u));
+        return result;
+    }
+
     static lcompute::Float3 sample_material_path(
         const GpuScene &scene, lcompute::UInt2 xy, lcompute::UInt2 size,
         lcompute::Float3 camera, lcompute::Float3 forward, lcompute::Float3 right,
         lcompute::Float3 up, lcompute::Float tan_fov, lcompute::UInt initial_state,
         lcompute::UInt max_depth, lcompute::Float environment,
-        PathEvent *event = nullptr, const PrimarySurface *fixed_primary = nullptr)
+        PathEvent *event = nullptr, const PrimarySurface *fixed_primary = nullptr,
+        PathShift *shift = nullptr, const PathShift *source_shift = nullptr,
+        bool stop_at_connection = false)
     {
         using namespace lcompute;
         using namespace transport;
@@ -592,6 +617,13 @@ namespace research
         Float3 radiance = make_float3(0.f);
         Float3 previous_point = camera;
         Float previous_pdf = 0.f;
+        Float shift_pdf = 0.f;
+        if (shift)
+        {
+            shift->density = 0.f;
+            shift->primitive = 0xffffffffu;
+            shift->position = make_float3(0.f);
+        }
 
         for (auto depth : dynamic_range(max_depth))
         {
@@ -631,6 +663,41 @@ namespace research
             Float3 n = normalize(cross(e1, e2));
             if_(dot(n, direction) > 0.f, [&] { n = -n; });
             Float3 wo = -direction;
+
+            if (shift)
+            {
+                if_((shift->depth != 0xffffffffu) & (depth == shift->depth + 1u), [&] {
+                    Float distance2 = t * t;
+                    Float density = shift_pdf * abs(dot(n, direction)) / max(distance2, 1e-30f);
+                    Float primary_radius = max(2.f * length(point - camera) * tan_fov /
+                        cast<float>(size.y), 1e-4f);
+                    Bool valid = (t > 4.f * epsilon(previous_point)) &
+                        (density > 1e-20f) & (density * 16.f * primary_radius * primary_radius <= 1.f) &
+                        (shift->uv.x > 1e-6f) & (shift->uv.x < 1.f - 1e-6f);
+
+                    if (source_shift)
+                    {
+                        // Require the actual traced hit to be the requested
+                        // endpoint. A blocked or numerically unstable shift has
+                        // no support and must not enter the shifted proposal.
+                        Float tolerance = max(8.f * epsilon(point), 2e-5f * t);
+                        valid = valid & (id == source_shift->primitive) &
+                            (length(point - source_shift->position) <= tolerance);
+                    }
+
+                    if_(valid, [&] {
+                        shift->position = point;
+                        shift->primitive = id;
+                        shift->density = density;
+                    });
+
+                    if (stop_at_connection)
+                        break_();
+                    else if (source_shift)
+                        if_(!valid, [&] { break_(); });
+                });
+            }
+
             auto material = read_material(scene, id);
             auto light = read_light(scene, id);
 
@@ -728,7 +795,29 @@ namespace research
             Float choice = path_random(initial_state, dimension + 5u);
             Float u = path_random(initial_state, dimension + 6u);
             Float v = path_random(initial_state, dimension + 7u);
+
+            if (shift)
+            {
+                if_(depth == shift->depth, [&] {
+                    if (source_shift)
+                    {
+                        Float3 delta = source_shift->position - (point + n * epsilon(point));
+                        Float distance = length(delta);
+                        auto inverse = bsdf::invert(material, n, wo,
+                            delta / max(distance, 1e-12f), choice);
+                        if_(!inverse.valid | (distance <= 4.f * epsilon(point)), [&] { break_(); });
+                        shift->uv = inverse.uv;
+                    }
+                    u = shift->uv.x;
+                    v = shift->uv.y;
+                });
+            }
+
             auto sample = bsdf::sample(material, n, wo, choice, u, v);
+            if (shift)
+                if_(depth == shift->depth, [&] {
+                    shift_pdf = bsdf::conditional_pdf(material, n, wo, sample.direction, choice);
+                });
             if_(sample.pdf <= 0.f, [&] { break_(); });
             throughput *= sample.weight;
             if_(max(throughput.x, max(throughput.y, throughput.z)) <= 0.f, [&] { break_(); });
