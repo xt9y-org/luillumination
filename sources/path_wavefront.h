@@ -13,6 +13,7 @@ namespace research
     class PathWavefront
     {
         static constexpr uint32_t capacity = 262144u;
+        static constexpr uint32_t sort_bins = 512u;
         using F4 = luisa::float4;
         using U4 = luisa::uint4;
         using Image = lcompute::Image<float>;
@@ -22,6 +23,7 @@ namespace research
         lcompute::Buffer<F4> shadow_origin, shadow_direction, shadow_value;
         lcompute::Buffer<U4> stats;
         UBuffer queues[2], shadows, counts;
+        UBuffer sorted, histogram, offsets, sort_entries;
 
         using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
@@ -36,6 +38,8 @@ namespace research
         Shade shade;
         Shadow shadow;
         Resolve resolve;
+        lcompute::Shader1D<> clear_histogram, prefix;
+        lcompute::Shader1D<UBuffer, uint32_t> histogram_paths, scatter_paths;
 
     public:
         PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, PathBuffers &buffers)
@@ -48,6 +52,9 @@ namespace research
             stats = gpu.create_buffer<U4>(capacity);
             queues[0] = u32(); queues[1] = u32(); shadows = u32();
             counts = gpu.create_buffer<uint32_t>(3u);
+            sorted = u32(); sort_entries = u32();
+            histogram = gpu.create_buffer<uint32_t>(sort_bins);
+            offsets = gpu.create_buffer<uint32_t>(sort_bins);
 
             auto &directions = scene.directions;
             auto &normals = scene.normals;
@@ -205,6 +212,47 @@ namespace research
                 });
             });
 
+            // Coarse 4x4x4 origin cells and eight direction octants. Counting
+            // sort uses bounded GPU buffers and never reads queue sizes on CPU.
+            clear_histogram = gpu.compile<1>([&] {
+                histogram->write(dispatch_id().x, 0u);
+            });
+            histogram_paths = gpu.compile<1>([&](BufferUInt queue, UInt count_slot) {
+                UInt index = dispatch_id().x;
+                if_(index < counts->read(count_slot), [&] {
+                    UInt slot = queue.read(index);
+                    auto o = origin->read(slot).xyz();
+                    auto d = direction->read(slot).xyz();
+                    auto base = scene.boxes->read(0u).xyz();
+                    auto extent = scene.boxes->read(1u).xyz();
+                    auto f = clamp((o - base) / max(extent, make_float3(1e-6f)),
+                        make_float3(0.f), make_float3(.999999f)) * 4.f;
+                    UInt key = (cast<uint32_t>(f.x) | (cast<uint32_t>(f.y) << 2u) |
+                        (cast<uint32_t>(f.z) << 4u)) << 3u;
+                    if_(d.x < 0.f, [&] { key |= 1u; });
+                    if_(d.y < 0.f, [&] { key |= 2u; });
+                    if_(d.z < 0.f, [&] { key |= 4u; });
+                    UInt rank = histogram->atomic(key).fetch_add(1u);
+                    sort_entries->write(index, (key << 19u) | rank);
+                });
+            });
+            prefix = gpu.compile<1>([&] {
+                UInt sum = 0u;
+                for (auto i : dynamic_range(sort_bins))
+                {
+                    offsets->write(i, sum);
+                    sum += histogram->read(i);
+                }
+            });
+            scatter_paths = gpu.compile<1>([&](BufferUInt queue, UInt count_slot) {
+                UInt index = dispatch_id().x;
+                if_(index < counts->read(count_slot), [&] {
+                    UInt entry = sort_entries->read(index);
+                    UInt target = offsets->read(entry >> 19u) + (entry & 0x7ffffu);
+                    sorted->write(target, queue.read(index));
+                });
+            });
+
             resolve = gpu.compile<1>([&](ImageFloat output, UInt base, UInt width, UInt spp, Bool profile) {
                 UInt pixel = dispatch_id().x;
                 Float3 sum = make_float3(0.f);
@@ -224,12 +272,12 @@ namespace research
 
         static constexpr size_t working_bytes()
         {
-            return size_t(capacity) * (sizeof(F4) * 8 + sizeof(U4) + sizeof(uint32_t) * 3) + 3 * sizeof(uint32_t);
+            return size_t(capacity) * (sizeof(F4) * 8 + sizeof(U4) + sizeof(uint32_t) * 5) + (3 + 2 * sort_bins) * sizeof(uint32_t);
         }
 
         void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
             luisa::float3 forward, luisa::float3 right, luisa::float3 up, float tan_fov,
-            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical)
+            uint32_t spp, uint32_t seed, uint32_t max_depth, float environment, bool profile, bool hierarchical, bool reorder)
         {
             auto size = output.size();
             uint32_t total = size.x * size.y;
@@ -243,9 +291,17 @@ namespace research
                 for (uint32_t bounce = 0; bounce < max_depth; ++bounce)
                 {
                     uint32_t in = bounce & 1u, out = in ^ 1u;
+                    auto &active = reorder && bounce > 0u ? sorted : queues[in];
                     commands << reset(out, 0u).dispatch(1u)
-                        << shade(queues[in], queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical).dispatch(paths)
+                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical).dispatch(paths)
                         << shadow(profile).dispatch(paths);
+                    if (reorder && bounce + 1u < max_depth)
+                    {
+                        commands << clear_histogram().dispatch(sort_bins)
+                            << histogram_paths(queues[out], out).dispatch(paths)
+                            << prefix().dispatch(1u)
+                            << scatter_paths(queues[out], out).dispatch(paths);
+                    }
                 }
                 commands << resolve(output, base, size.x, spp, profile).dispatch(pixels);
             }
