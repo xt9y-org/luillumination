@@ -191,6 +191,7 @@ namespace renderer
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
     static bool SELF_CHECK = false;
+    static bool RUN_EXPERIMENTS = true;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -248,6 +249,7 @@ namespace renderer
                 ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
 
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
+            ImGui::Checkbox("Run realtime path tracer", &RUN_EXPERIMENTS);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
             {
                 CHECK_SPP = 0;
@@ -351,7 +353,7 @@ namespace renderer
             check.valid = CHECK_SPP != 0;
         }
 
-        for (size_t i = 1; i < EXPERIMENTS.size(); ++i)
+        for (size_t i = 1; RUN_EXPERIMENTS && i < EXPERIMENTS.size(); ++i)
         {
             auto &experiment = *EXPERIMENTS[i];
 
@@ -433,6 +435,9 @@ namespace renderer
             if (opened)
             {
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
+                else if (experiment.valid)
+                    ImGui::Text("%u SPP | 1 SPP/frame%s", experiment.algorithm->samples(),
+                        RUN_EXPERIMENTS ? "" : " | paused");
                 if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms", experiment.milliseconds);
 
                 if (experiment.valid)
