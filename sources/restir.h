@@ -56,7 +56,7 @@ namespace research::restir
     // Residual-path history is pixel-local, and spatial reuse is never fed back.
     struct History {
         Buffer<luisa::float4> surface, direct_sample, indirect_sample, filtered;
-        Buffer<luisa::float4> fresh, endpoint, suffix;
+        Buffer<luisa::float4> fresh, endpoint, suffix, paired;
         Buffer<luisa::uint2> direct_meta, indirect_meta;
         Buffer<uint32_t> duplication;
 
@@ -72,6 +72,7 @@ namespace research::restir
             fresh = gpu.create_buffer<luisa::float4>(n);
             endpoint = gpu.create_buffer<luisa::float4>(n);
             suffix = gpu.create_buffer<luisa::float4>(n);
+            paired = gpu.create_buffer<luisa::float4>(n);
             filtered = gpu.create_buffer<luisa::float4>(2 * n);
         }
     };
@@ -233,11 +234,13 @@ namespace research::restir
 
     // Pairwise balance MIS on the common visible same-side endpoint domain.
     // Canonical samples outside that domain keep their full contribution.
-    static Float3 reconnect_pair(const GpuScene &scene, Float4 receiver,
+    static std::pair<Float3, Float3> reconnect_pair(const GpuScene &scene, Float4 receiver,
         Float4 other, Float4 own_endpoint, Float3 own_suffix, Float3 own_value,
-        Float4 incoming_endpoint, Float3 incoming_suffix, Float3 camera)
+        Float4 incoming_endpoint, Float3 incoming_suffix, Float3 incoming_value,
+        Float3 camera)
     {
         Float3 result = own_value;
+        Float3 other_result = incoming_value;
 
         if_((receiver.w >= 0.f) & (other.w >= 0.f), [&] {
             auto own = connection(scene, receiver, own_endpoint, own_suffix, camera, false);
@@ -250,16 +253,19 @@ namespace research::restir
                 Float3 emission = transport::read_light(scene, cast<uint32_t>(receiver.w)).xyz();
                 Float balance = own.density / (own.density + reverse.density);
                 result = emission + (own_value - emission) * balance;
+                other_result += reverse.value * (1.f - balance);
             });
 
             if_((source.density > 0.f) & (shifted.density > 0.f) &
                 (source.side * shifted.side > 0.f), [&] {
                 Float balance = shifted.density / (source.density + shifted.density);
                 result += shifted.value * balance;
+                Float3 emission = transport::read_light(scene, cast<uint32_t>(other.w)).xyz();
+                other_result -= (incoming_value - emission) * balance;
             });
         });
 
-        return result;
+        return {result, other_result};
     }
 
     static auto temporal_shader(Device &gpu, const GpuScene &scene, History &history)
@@ -356,6 +362,56 @@ namespace research::restir
         });
     }
 
+    // Each reciprocal pair has exactly one owner. Evaluate the two cross
+    // visibility rays once, then publish both balance-weighted estimates.
+    static auto pair_shader(Device &gpu, const GpuScene &scene, History &history)
+    {
+        auto &surface = history.surface;
+        auto &fresh = history.fresh;
+        auto &endpoints = history.endpoint;
+        auto &suffixes = history.suffix;
+        auto &paired = history.paired;
+
+        return gpu.compile<2>([&](Float3 camera, Float tan_fov, UInt frame, UInt gate) {
+            auto xy = dispatch_id().xy();
+            auto size = dispatch_size().xy();
+            UInt index = xy.x + xy.y * size.x;
+            UInt current = (frame & 1u) * size.x * size.y;
+            Int2 p = partner(xy, frame);
+
+            if_(inside(p, size), [&] {
+                UInt neighbor = linear(p, size);
+                if_(index < neighbor, [&] {
+                    Float3 own = fresh->read(index).xyz();
+                    Float3 other_value = fresh->read(neighbor).xyz();
+                    Float4 receiver = surface->read(current + index);
+                    Float4 other = surface->read(current + neighbor);
+
+                    Bool reuse = true;
+                    if_(gate != 0u, [&] {
+                        Float radius = min(footprint(receiver, camera, tan_fov, size.y),
+                            footprint(other, camera, tan_fov, size.y));
+                        reuse = compatible(scene, receiver, other, camera, camera, radius, 3.f);
+                    });
+
+                    if_(reuse, [&] {
+                        auto [a, b] = reconnect_pair(scene, receiver, other,
+                            endpoints->read(index), suffixes->read(index).xyz(), own,
+                            endpoints->read(neighbor), suffixes->read(neighbor).xyz(), other_value,
+                            camera);
+                        own = a;
+                        other_value = b;
+                    });
+
+                    paired->write(index, make_float4(own, 1.f));
+                    paired->write(neighbor, make_float4(other_value, 1.f));
+                });
+            }).else_([&] {
+                paired->write(index, fresh->read(index));
+            });
+        });
+    }
+
     static auto spatial_shader(Device &gpu, const GpuScene &scene, History &history)
     {
         auto &surface = history.surface;
@@ -364,9 +420,7 @@ namespace research::restir
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &duplication = history.duplication;
-        auto &fresh = history.fresh;
-        auto &endpoints = history.endpoint;
-        auto &suffixes = history.suffix;
+        auto &paired = history.paired;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
@@ -388,10 +442,9 @@ namespace research::restir
             direct.add(dmeta.x, d.xyz(), d.w, dmeta.y, 0.f);
             indirect.add(imeta.x, i.xyz(), i.w, imeta.y, 0.f);
 
-            Float3 spatial_indirect = fresh->read(index).xyz();
             Int2 p = partner(xy, frame);
 
-            if_((direct_enabled != 0u) | (replay_enabled != 0u) | (suffix_enabled != 0u), [&] {
+            if_((direct_enabled != 0u) | (replay_enabled != 0u), [&] {
                 if_(inside(p, size), [&] {
                     UInt neighbor = linear(p, size);
                     Bool use_direct = true;
@@ -407,13 +460,6 @@ namespace research::restir
                         auto old = ds->read(current + neighbor);
                         Float3 shifted = reconnect(scene, receiver, camera, incoming.x, max_depth);
                         direct.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x43f629adu));
-                    });
-
-                    if_((suffix_enabled != 0u) & use_direct, [&] {
-                        spatial_indirect = reconnect_pair(scene, receiver,
-                            surface->read(current + neighbor),
-                            endpoints->read(index), suffixes->read(index).xyz(), spatial_indirect,
-                            endpoints->read(neighbor), suffixes->read(neighbor).xyz(), camera);
                     });
 
                     // Identity primary-sample replay retains full support for
@@ -450,6 +496,7 @@ namespace research::restir
             Float3 visible = reconnect(scene, receiver, camera, direct.seed, max_depth, true);
             Float3 residual = indirect.rgb * indirect.weight();
             if_(suffix_enabled != 0u, [&] {
+                Float3 spatial_indirect = paired->read(index).xyz();
                 residual = spatial_indirect;
                 if_((temporal_enabled != 0u) | (replay_enabled != 0u), [&] {
                     residual = .5f * (spatial_indirect + indirect.rgb * indirect.weight());
@@ -531,11 +578,14 @@ namespace research::restir
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using SpatialShader = decltype(spatial_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
+        using PairShader = decltype(pair_shader(
+            std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
         using ReconstructionShader = decltype(reconstruction_shader(
             std::declval<Device &>(), std::declval<const GpuScene &>(), std::declval<History &>()));
 
         TemporalShader temporal;
         SpatialShader spatial;
+        PairShader pair;
         ReconstructionShader reconstruct;
         Image<float> display;
         luisa::uint2 size;
@@ -557,6 +607,7 @@ namespace research::restir
             : history(gpu, resolution),
               temporal(temporal_shader(gpu, scene, history)),
               spatial(spatial_shader(gpu, scene, history)),
+              pair(pair_shader(gpu, scene, history)),
               reconstruct(reconstruction_shader(gpu, scene, history)),
               display(gpu.create_image<float>(PixelStorage::FLOAT4, resolution)),
               size(resolution)
@@ -585,7 +636,7 @@ namespace research::restir
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             changed |= ImGui::Checkbox("Reconstructed display", &reconstruction);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 204. / 1048576.);
+            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 220. / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -601,6 +652,10 @@ namespace research::restir
                 previous.position, previous.forward, previous.right, previous.up,
                 previous.tan_half_fov, frame.frame, frame.seed, reset, moved,
                 limit, uint32_t(reprojection), uint32_t(duplication_cap)).dispatch(size);
+
+            if (suffix_reuse)
+                stream << pair(frame.position, frame.tan_half_fov, frame.frame,
+                    uint32_t(compatibility)).dispatch(size);
 
             stream << spatial(output, frame.position, frame.forward, frame.right,
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
