@@ -18,7 +18,7 @@ Sponza is the reference scene. Supply the USD model path as the executable's onl
 LUILLUMINATION_WIDTH=1280 LUILLUMINATION_HEIGHT=720 c build run -- Sponza/NewSponza_Main_USD_Yup_003.usda
 ```
 
-The first build initializes the submodules and configures/builds the dependency SDKs. Do not use a plain recursive clone: LuisaCompute's pinned SPIRV-Headers fork is unavailable, so the build script redirects it to the Khronos repository without changing its pinned commit. macOS accepts LUISA_VULKAN_LIBRARY pointing to libMoltenVK.dylib.
+The first build initializes only the LuisaCompute dependencies required by Vulkan, ImGui and the system STL, plus OpenUSD, then configures/builds the SDKs. Disabled HIPRT, TVM and other backend dependencies are not initialized or repaired. Do not use a plain recursive clone: LuisaCompute's pinned SPIRV-Headers fork is unavailable, so the build script redirects it to the Khronos repository without changing its pinned commit. macOS accepts LUISA_VULKAN_LIBRARY pointing to libMoltenVK.dylib.
 
 ## Research windows
 

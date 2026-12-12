@@ -11,22 +11,27 @@ def git(directory, *args, data=None):
     ).stdout
 
 
-def repair(directory, expected=None):
-    head = git(directory, 'rev-parse', 'HEAD').strip().decode('ascii')
-    if expected is not None and head != expected:
-        raise RuntimeError(f'{directory}: expected {expected}, found {head}')
+def tree(directory):
+    for entry in git(directory, 'ls-tree', '-r', '-z', 'HEAD').split(b'\0'):
+        if entry:
+            metadata, name = entry.split(b'\t', 1)
+            mode, kind, oid = metadata.split()
+            yield mode, oid, name
+
+
+def repair(directory, expected):
+    head = git(directory, 'rev-parse', 'HEAD').strip()
+    if head != expected:
+        raise RuntimeError(f'{directory}: expected {expected.decode()}, found {head.decode()}')
 
     missing = []
-    children = []
-    for entry in git(directory, 'ls-tree', '-r', '-z', 'HEAD').split(b'\0'):
-        if not entry:
+    for mode, _, name in tree(directory):
+        # Never restore symlinks or nested gitlinks. On Windows a symlink
+        # may already be represented by a real directory (HIPRT, etc.).
+        if mode not in (b'100644', b'100755'):
             continue
-        metadata, name = entry.split(b'\t', 1)
-        mode, kind, oid = metadata.split()
         path = directory / os.fsdecode(name)
-        if mode == b'160000':
-            children.append((path, oid.decode('ascii')))
-        elif expected is not None and not os.path.lexists(path):
+        if not os.path.lexists(path):
             missing.append(name)
 
     if missing:
@@ -35,12 +40,24 @@ def repair(directory, expected=None):
             '--ignore-skip-worktree-bits', '--pathspec-from-file=-', '--pathspec-file-nul',
             data=b'\0'.join(missing) + b'\0')
         for name in missing:
-            if not os.path.lexists(directory / os.fsdecode(name)):
+            if not (directory / os.fsdecode(name)).is_file():
                 raise RuntimeError(f'File still missing: {directory / os.fsdecode(name)}')
 
-    for path, oid in children:
-        repair(path, oid)
+
+def pinned_modules(directory):
+    return {os.fsdecode(name): oid for mode, oid, name in tree(directory) if mode == b'160000'}
+
+
+def main(root, modules):
+    pins = pinned_modules(root)
+    luisa = root / 'third-party/LuisaCompute'
+    # Top-level source files are checked, but do not traverse disabled modules.
+    repair(luisa, pins['third-party/LuisaCompute'])
+    repair(root / 'third-party/OpenUSD', pins['third-party/OpenUSD'])
+    pins = pinned_modules(luisa)
+    for name in modules:
+        repair(luisa / name, pins[name])
 
 
 if __name__ == '__main__':
-    repair(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), sys.argv[2:])

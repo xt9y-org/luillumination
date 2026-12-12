@@ -6,23 +6,40 @@ set(binary "${root}/build/luisa")
 set(sdk "${root}/build/luisa-sdk")
 file(REMOVE "${sdk}/ready" "${sdk}/ready.cpp")
 
-# LuisaCompute's pinned SPIRV-Headers fork is no longer accessible.
-# The same pinned commit exists in KhronosGroup/SPIRV-Headers. Apply the
-# URL rewrite only to this Git invocation (including recursive children).
+# Initialize only the dependencies used by the Vulkan/GUI/system-STL build.
+# In particular, do not recursively initialize HIPRT, TVM, CUDA, or EASTL.
 execute_process(
-    COMMAND git
-        -c "url.https://github.com/KhronosGroup/SPIRV-Headers.git.insteadOf=https://github.com/LuisaGroup/SPIRV-Headers.git"
-        submodule update --init --recursive
+    COMMAND git submodule update --init --checkout -- third-party/LuisaCompute third-party/OpenUSD
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 
-# Verify against committed trees rather than the index or git status:
-# interrupted checkouts can leave files absent even from the index.
-# Restore only missing paths; do not reset existing or staged edits.
+set(vulkan_modules
+    src/ext/spdlog
+    src/ext/xxHash
+    src/ext/magic_enum
+    src/ext/glfw
+    src/ext/reproc
+    src/ext/yyjson
+    src/ext/marl
+    src/ext/stb/stb
+    src/ext/imgui
+    src/ext/glslang
+    src/ext/SPIRV-Tools
+    src/ext/spirv-headers)
+
+# The pinned SPIRV-Headers revision is also in the upstream Khronos repo.
+execute_process(
+    COMMAND git
+        -c "url.https://github.com/KhronosGroup/SPIRV-Headers.git.insteadOf=https://github.com/LuisaGroup/SPIRV-Headers.git"
+        submodule update --init --checkout -- ${vulkan_modules}
+    WORKING_DIRECTORY "${source}"
+    COMMAND_ERROR_IS_FATAL ANY)
+
+# Repair only missing regular files in the dependencies we actually build.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 execute_process(
     COMMAND "${Python3_EXECUTABLE}"
-        "${root}/third-party/repair_submodules.py" "${root}"
+        "${root}/third-party/repair_submodules.py" "${root}" ${vulkan_modules}
     COMMAND_ERROR_IS_FATAL ANY)
 
 # Keep the local ImGui texture heap within modest Vulkan descriptor limits.
