@@ -1,0 +1,89 @@
+#pragma once
+
+#include "sources/reference.h"
+
+namespace research
+{
+    // First six direction numbers of 32 Joe-Kuo Sobol dimensions.
+    // Supports the UI's 1..64 samples; deeper dimensions use a hash fallback.
+    static constexpr uint32_t sobol_directions[] = {
+        0x80000000u, 0x40000000u, 0x20000000u, 0x10000000u, 0x08000000u, 0x04000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0xf0000000u, 0x88000000u, 0xcc000000u,
+        0x80000000u, 0xc0000000u, 0x60000000u, 0x90000000u, 0xe8000000u, 0x5c000000u,
+        0x80000000u, 0xc0000000u, 0x20000000u, 0x50000000u, 0xf8000000u, 0x74000000u,
+        0x80000000u, 0x40000000u, 0x20000000u, 0xb0000000u, 0xf8000000u, 0xdc000000u,
+        0x80000000u, 0x40000000u, 0x60000000u, 0x30000000u, 0xc8000000u, 0x24000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0xd0000000u, 0x58000000u, 0x94000000u,
+        0x80000000u, 0x40000000u, 0xa0000000u, 0x50000000u, 0x88000000u, 0x24000000u,
+        0x80000000u, 0x40000000u, 0xa0000000u, 0x50000000u, 0x28000000u, 0xd4000000u,
+        0x80000000u, 0x40000000u, 0xe0000000u, 0xb0000000u, 0x98000000u, 0x94000000u,
+        0x80000000u, 0x40000000u, 0xa0000000u, 0x10000000u, 0x08000000u, 0x6c000000u,
+        0x80000000u, 0x40000000u, 0x20000000u, 0x30000000u, 0x58000000u, 0xac000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0x50000000u, 0xf8000000u, 0x8c000000u,
+        0x80000000u, 0xc0000000u, 0x60000000u, 0x90000000u, 0x38000000u, 0xc4000000u,
+        0x80000000u, 0x40000000u, 0x20000000u, 0xf0000000u, 0xa8000000u, 0x54000000u,
+        0x80000000u, 0xc0000000u, 0x20000000u, 0xd0000000u, 0xd8000000u, 0xc4000000u,
+        0x80000000u, 0x40000000u, 0x20000000u, 0xf0000000u, 0x38000000u, 0x14000000u,
+        0x80000000u, 0xc0000000u, 0x20000000u, 0xf0000000u, 0x68000000u, 0x64000000u,
+        0x80000000u, 0x40000000u, 0xa0000000u, 0x50000000u, 0x98000000u, 0xf4000000u,
+        0x80000000u, 0x40000000u, 0xe0000000u, 0xb0000000u, 0xb8000000u, 0x3c000000u,
+        0x80000000u, 0xc0000000u, 0xe0000000u, 0xd0000000u, 0x68000000u, 0x3c000000u,
+        0x80000000u, 0x40000000u, 0x60000000u, 0xd0000000u, 0x38000000u, 0x8c000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0x90000000u, 0x08000000u, 0x64000000u,
+        0x80000000u, 0xc0000000u, 0x20000000u, 0xd0000000u, 0x48000000u, 0x8c000000u,
+        0x80000000u, 0x40000000u, 0x20000000u, 0x50000000u, 0xd8000000u, 0xf4000000u,
+        0x80000000u, 0x40000000u, 0xa0000000u, 0xb0000000u, 0x98000000u, 0xa4000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0x30000000u, 0x18000000u, 0x34000000u,
+        0x80000000u, 0x40000000u, 0xe0000000u, 0xd0000000u, 0x08000000u, 0x4c000000u,
+        0x80000000u, 0xc0000000u, 0xe0000000u, 0x50000000u, 0x68000000u, 0x4c000000u,
+        0x80000000u, 0x40000000u, 0x60000000u, 0x90000000u, 0xc8000000u, 0x74000000u,
+        0x80000000u, 0xc0000000u, 0xa0000000u, 0xd0000000u, 0xb8000000u, 0x04000000u,
+        0x80000000u, 0x40000000u, 0xe0000000u, 0x30000000u, 0x68000000u, 0xec000000u,
+    };
+
+    static lcompute::UInt sample_hash(lcompute::UInt x)
+    {
+        x ^= x >> 16u;
+        x *= 0x7feb352du;
+        x ^= x >> 15u;
+        x *= 0x846ca68bu;
+        x ^= x >> 16u;
+        return x;
+    }
+
+    static lcompute::UInt reverse_bits(lcompute::UInt x)
+    {
+        x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
+        x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
+        x = ((x & 0x0f0f0f0fu) << 4u) | ((x >> 4u) & 0x0f0f0f0fu);
+        x = ((x & 0x00ff00ffu) << 8u) | ((x >> 8u) & 0x00ff00ffu);
+        return (x << 16u) | (x >> 16u);
+    }
+
+    // Fast Owen-style nested scrambling (Burley/Laine-Karras).
+    static lcompute::Float sample_dimension(lcompute::Buffer<uint32_t> &directions,
+        lcompute::UInt index, lcompute::UInt dimension, lcompute::UInt seed)
+    {
+        using namespace lcompute;
+        UInt scramble = sample_hash(seed ^ (dimension * 0x9e3779b9u));
+        UInt value = sample_hash(index ^ scramble);
+        if_(dimension < 32u, [&] {
+            UInt gray = index ^ (index >> 1u);
+            UInt x = 0u;
+            for (uint32_t bit = 0; bit < 6; ++bit)
+            {
+                if_((gray & (1u << bit)) != 0u, [&] {
+                    x ^= directions->read(dimension * 6u + bit);
+                });
+            }
+            x = reverse_bits(x);
+            x ^= x * 0x3d20adeau;
+            x += scramble;
+            x *= (scramble >> 16u) | 1u;
+            x ^= x * 0x05526c56u;
+            x ^= x * 0x53a22864u;
+            value = reverse_bits(x);
+        });
+        return cast<float>(value >> 8u) * (1.f / 16777216.f);
+    }
+}
