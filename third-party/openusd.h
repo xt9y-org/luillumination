@@ -850,39 +850,39 @@ namespace openusd
 
                 const GfMatrix4d instancerWorld =
                     xforms.GetLocalToWorldTransform(instancer.GetPrim());
-                VtVec3fArray positions, velocities, accelerations, scales;
-                UsdTimeCode velocitiesSampleTime, angularVelocitiesSampleTime;
-                if (!UsdGeom_GetPositionsVelocitiesAndAccelerations(
-                        instancer.GetPositionsAttr(), instancer.GetVelocitiesAttr(),
-                        instancer.GetAccelerationsAttr(), UsdTimeCode::Default(),
-                        protoIndices.size(), &positions, &velocities,
-                        &velocitiesSampleTime, &accelerations,
-                        instancer.GetPrim()))
-                    throw std::runtime_error("Could not read USD PointInstancer positions: " +
+                // The importer evaluates only Default() time. OpenUSD's
+                // internal samplingUtils functions are not exported by the
+                // Windows usdGeom DLL, and at Default() they do not evaluate
+                // velocity, acceleration, or angular-velocity samples.
+                const UsdTimeCode time = UsdTimeCode::Default();
+                VtVec3fArray positions, scales;
+                if (!instancer.GetPositionsAttr().Get(&positions, time) ||
+                    positions.size() != protoIndices.size())
+                    throw std::runtime_error("Invalid USD PointInstancer positions: " +
                                              instancer.GetPath().GetString());
-                (void)UsdGeom_GetScales(
-                    instancer.GetScalesAttr(), UsdTimeCode::Default(),
-                    protoIndices.size(), &scales, instancer.GetPrim());
 
-                VtVec3fArray angularVelocities;
+                // Missing optional arrays mean identity scale/rotation.
+                // Reject malformed nonempty arrays before passing them to
+                // the public transform API, which expects one value per point.
+                auto read_optional = [&](const UsdAttribute &attr, auto &values) {
+                    if (!attr.Get(&values, time)) values.clear();
+                    if (!values.empty() && values.size() != protoIndices.size())
+                        throw std::runtime_error("USD PointInstancer attribute count mismatch: " +
+                                                 attr.GetPath().GetString());
+                };
+                read_optional(instancer.GetScalesAttr(), scales);
+
                 UsdAttribute orientationsAttr;
                 const bool orientationsAreFloat =
                     instancer.UsesOrientationsf(&orientationsAttr);
                 VtQuatfArray orientationsFloat;
                 VtQuathArray orientationsHalf;
-                if (orientationsAreFloat) {
-                    (void)UsdGeom_GetOrientationsAndAngularVelocities(
-                        orientationsAttr, instancer.GetAngularVelocitiesAttr(),
-                        UsdTimeCode::Default(), protoIndices.size(),
-                        &orientationsFloat, &angularVelocities,
-                        &angularVelocitiesSampleTime, instancer.GetPrim());
-                } else {
-                    (void)UsdGeom_GetOrientationsAndAngularVelocities(
-                        orientationsAttr, instancer.GetAngularVelocitiesAttr(),
-                        UsdTimeCode::Default(), protoIndices.size(),
-                        &orientationsHalf, &angularVelocities,
-                        &angularVelocitiesSampleTime, instancer.GetPrim());
-                }
+                if (orientationsAreFloat)
+                    read_optional(orientationsAttr, orientationsFloat);
+                else
+                    read_optional(orientationsAttr, orientationsHalf);
+
+                const VtVec3fArray noMotion;
 
                 UsdStageWeakPtr weakStage = instancer.GetPrim().GetStage();
                 std::vector<bool> noMask;
@@ -891,20 +891,16 @@ namespace openusd
                                                     const auto &sourceOrientations) {
                     VtIntArray batchIndices = slice_array(protoIndices, first, count);
                     VtVec3fArray batchPositions = slice_array(positions, first, count);
-                    VtVec3fArray batchVelocities = slice_array(velocities, first, count);
-                    VtVec3fArray batchAccelerations = slice_array(accelerations, first, count);
                     VtVec3fArray batchScales = slice_array(scales, first, count);
-                    VtVec3fArray batchAngularVelocities =
-                        slice_array(angularVelocities, first, count);
                     auto batchOrientations = slice_array(
                         sourceOrientations, first, count);
                     VtArray<GfMatrix4d> result;
                     if (!UsdGeomPointInstancer::ComputeInstanceTransformsAtTime(
-                            &result, weakStage, UsdTimeCode::Default(),
-                            batchIndices, batchPositions, batchVelocities,
-                            velocitiesSampleTime, batchAccelerations, batchScales,
-                            batchOrientations, batchAngularVelocities,
-                            angularVelocitiesSampleTime, prototypePaths, noMask))
+                            &result, weakStage, time,
+                            batchIndices, batchPositions, noMotion,
+                            time, noMotion, batchScales,
+                            batchOrientations, noMotion,
+                            time, prototypePaths, noMask))
                         throw std::runtime_error(
                             "Could not evaluate USD PointInstancer transforms: " +
                             instancer.GetPath().GetString());
