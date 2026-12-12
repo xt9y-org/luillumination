@@ -30,14 +30,14 @@ namespace research
     class RealtimePathTracer final : public Experiment
     {
         using Shader = decltype(realtime_path_shader(
-            std::declval<lcompute::Device &>(), std::declval<GpuScene &>()
+            std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>()
         ));
 
         Shader shader;
         uint32_t spp = 0;
 
     public:
-        RealtimePathTracer(lcompute::Device &gpu, GpuScene &scene)
+        RealtimePathTracer(lcompute::Device &gpu, SoftwareScene &scene)
             : shader(realtime_path_shader(gpu, scene)) {}
 
         const char *name() const override { return "Path tracing"; }
@@ -46,23 +46,19 @@ namespace research
         bool render(lcompute::Stream &stream, const Frame &frame,
             lcompute::Image<float> &output) override
         {
-            // Sample zero overwrites the previous frame. Only samples in this
-            // batch contribute to the output, even when the camera is stationary.
+            // Each dispatch writes an independent frame from local sample sums.
             spp = frame.samples_per_frame;
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
 
-            auto commands = stream.command_buffer();
-            for (uint32_t i = 0; i < spp; ++i)
-                commands << shader(output, frame.position, frame.forward, frame.right,
-                    frame.up, frame.tan_half_fov, i, seed, frame.max_depth,
-                    frame.environment).dispatch(output.size());
-            commands << lcompute::commit();
+            stream << shader(output, frame.position, frame.forward, frame.right,
+                frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
+                frame.environment).dispatch(output.size());
             return true;
         }
     };
 
     static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &gpu, GpuScene &scene, luisa::uint2)
+        lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2)
     {
         std::vector<std::unique_ptr<Experiment>> result;
         result.push_back(std::make_unique<RealtimePathTracer>(gpu, scene));
