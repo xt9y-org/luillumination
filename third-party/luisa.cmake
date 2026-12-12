@@ -16,36 +16,41 @@ execute_process(
     WORKING_DIRECTORY "${root}"
     COMMAND_ERROR_IS_FATAL ANY)
 
-# An interrupted recursive checkout can leave HEAD at the expected commit
-# while the working tree is missing files. Git's normal submodule update
-# then skips that checkout. Repair only incomplete, unmodified dependencies.
-foreach(dependency glfw reproc)
-    set(directory "${source}/src/ext/${dependency}")
-    if(NOT EXISTS "${directory}/CMakeLists.txt")
-        message(STATUS "Repairing incomplete LuisaCompute dependency: ${dependency}")
+# Git can skip a submodule whose HEAD is correct even when its worktree
+# was only partially populated by an interrupted checkout. Restore missing
+# tracked files in every initialized dependency, including nested modules.
+# Restore from the index, not HEAD: do not reset existing or staged edits,
+# discard untracked files, or reapply an entire checkout over local patches.
+set(repair_missing [=[
+    if git diff --quiet --diff-filter=D --ignore-submodules=all --; then
+        exit 0
+    else
+        result=$?
+        if test "$result" -ne 1; then exit "$result"; fi
+    fi
+    echo "Repairing missing tracked files: $displaypath"
+    git ls-files --deleted -z | git restore --worktree --pathspec-from-file=- --pathspec-file-nul || exit $?
+    git diff --quiet --diff-filter=D --ignore-submodules=all --
+]=])
+execute_process(
+    COMMAND git submodule foreach --recursive "${repair_missing}"
+    WORKING_DIRECTORY "${root}"
+    COMMAND_ERROR_IS_FATAL ANY)
 
-        # Refuse to overwrite non-deletion edits or untracked files.
-        execute_process(
-            COMMAND git -C "${directory}" status --porcelain --untracked-files=all
-            RESULT_VARIABLE status_result
-            OUTPUT_VARIABLE changes
-            COMMAND_ERROR_IS_FATAL ANY)
-        string(REPLACE "\r\n" "\n" changes "${changes}")
-        string(REGEX REPLACE "(^|\n)( D|D |DD) [^\n]*" "" changes "${changes}")
-        string(STRIP "${changes}" changes)
-        if(NOT changes STREQUAL "")
-            message(FATAL_ERROR
-                "Incomplete ${dependency} has local edits; preserve them before repairing its checkout")
-        endif()
-
-        execute_process(
-            COMMAND git submodule update --init --checkout --force -- "src/ext/${dependency}"
-            WORKING_DIRECTORY "${source}"
-            COMMAND_ERROR_IS_FATAL ANY)
-
-        if(NOT EXISTS "${directory}/CMakeLists.txt")
-            message(FATAL_ERROR "Dependency checkout still incomplete: ${directory}")
-        endif()
+# Catch incomplete indexes or missing core dependency sources before CMake.
+foreach(required
+        CMakeLists.txt
+        src/ext/glfw/CMakeLists.txt
+        src/ext/reproc/CMakeLists.txt
+        src/ext/yyjson/src/yyjson.c
+        src/ext/yyjson/src/yyjson.h
+        src/ext/xxHash/xxhash.h
+        src/ext/imgui/imgui.cpp
+        src/ext/spirv-headers/include/spirv/unified1/spirv.h
+        src/ext/glslang/CMakeLists.txt
+        src/ext/SPIRV-Tools/CMakeLists.txt)
+    if(NOT EXISTS "${source}/${required}")
+        message(FATAL_ERROR "Incomplete dependency after repair: ${source}/${required}")
     endif()
 endforeach()
 
