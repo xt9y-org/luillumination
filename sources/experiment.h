@@ -12,7 +12,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder;
+        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -94,7 +94,8 @@ namespace research
                 if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene, buffers);
                 queued->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
                     frame.tan_half_fov, spp, seed, frame.max_depth, frame.environment,
-                    frame.profile_rays, frame.hierarchical_lights, frame.reorder);
+                    frame.profile_rays, frame.hierarchical_lights, frame.reorder,
+                    frame.solid_angle, frame.environment_nee);
             }
             else
             {
@@ -102,7 +103,8 @@ namespace research
                 auto &raw = denoise ? buffers.raw : output;
                 stream << trace(raw, frame.position, frame.forward, frame.right,
                     frame.up, frame.tan_half_fov, spp, seed, frame.max_depth,
-                    frame.environment, frame.profile_rays, frame.hierarchical_lights, frame.adaptive).dispatch(output.size());
+                    frame.environment, frame.profile_rays, frame.hierarchical_lights, frame.adaptive,
+                    frame.solid_angle, frame.environment_nee).dispatch(output.size());
             }
 
             if (denoise)
