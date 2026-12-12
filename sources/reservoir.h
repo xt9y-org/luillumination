@@ -72,36 +72,41 @@ namespace research::reservoir
         for (int w = 1; w <= 19; ++w)
         for (int h = 1; h <= 19; ++h)
         for (int phase = 0; phase < 4; ++phase)
+        for (int mode = 0; mode < 3; ++mode)
         {
+            std::array<int, 361> partner{};
             std::array<uint32_t, 361> writes{};
-            auto partner = [&](int x, int y) {
-                int parity = phase >> 1;
-                if ((phase & 1) == 0) x += ((x + parity) & 1) ? -1 : 1;
-                else y += ((y + parity) & 1) ? -1 : 1;
-                return std::array<int, 2>{x, y};
+            auto link = [&](int a, int b) {
+                partner[a] = b;
+                partner[b] = a;
+                ++writes[a];
+                ++writes[b];
             };
 
+            int ox = phase & 1, oy = (phase >> 1) & 1;
             for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
             {
-                auto p = partner(x, y);
+                int tx = ((x + ox) / 2) * 2 - ox;
+                int ty = ((y + oy) / 2) * 2 - oy;
                 int i = x + y * w;
-                if (p[0] < 0 || p[1] < 0 || p[0] >= w || p[1] >= h)
-                    ++writes[i];
-                else
+
+                if (tx < 0 || ty < 0 || tx + 1 >= w || ty + 1 >= h)
                 {
-                    int j = p[0] + p[1] * w;
-                    if (partner(p[0], p[1]) != std::array<int, 2>{x, y}) return false;
-                    if (i < j)
-                    {
-                        ++writes[i];
-                        ++writes[j];
-                    }
+                    partner[i] = i;
+                    ++writes[i];
+                }
+                else if (x == tx && y == ty)
+                {
+                    int a = i, b = i + 1, c = i + w, d = c + 1;
+                    if (mode == 0) { link(a, b); link(c, d); }
+                    else if (mode == 1) { link(a, c); link(b, d); }
+                    else { link(a, d); link(b, c); }
                 }
             }
 
             for (int i = 0; i < w * h; ++i)
-                if (writes[i] != 1) return false;
+                if (writes[i] != 1 || partner[partner[i]] != i) return false;
         }
         return true;
     }
