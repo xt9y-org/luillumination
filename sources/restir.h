@@ -56,6 +56,7 @@ namespace research::restir
     // Residual-path history is pixel-local, and spatial reuse is never fed back.
     struct History {
         Buffer<luisa::float4> surface, direct_sample, indirect_sample, filtered;
+        Buffer<luisa::float4> fresh, endpoint, suffix;
         Buffer<luisa::uint2> direct_meta, indirect_meta;
         Buffer<uint32_t> duplication;
 
@@ -68,6 +69,9 @@ namespace research::restir
             indirect_sample = gpu.create_buffer<luisa::float4>(n);
             indirect_meta = gpu.create_buffer<luisa::uint2>(n);
             duplication = gpu.create_buffer<uint32_t>(n);
+            fresh = gpu.create_buffer<luisa::float4>(n);
+            endpoint = gpu.create_buffer<luisa::float4>(n);
+            suffix = gpu.create_buffer<luisa::float4>(n);
             filtered = gpu.create_buffer<luisa::float4>(2 * n);
         }
     };
@@ -174,6 +178,90 @@ namespace research::restir
         return p;
     }
 
+    // Cosine continuation density in endpoint-area measure.
+    struct Connection {
+        Float density = 0.f;
+        Float side = 0.f;
+        Float3 value = make_float3(0.f);
+    };
+
+    static Connection connection(const GpuScene &scene, Float4 receiver,
+        Float4 endpoint, Float3 suffix, Float3 camera, bool visibility)
+    {
+        Connection result;
+        if_((receiver.w >= 0.f) & (endpoint.w >= 0.f), [&] {
+            auto [a, e1, e2] = transport::read_geometry(scene, cast<uint32_t>(endpoint.w));
+            Float3 ny = normalize(cross(e1, e2));
+            Float3 nx = normal(scene, receiver, camera);
+            Float eps = transport::epsilon(receiver.xyz());
+            Float3 origin = receiver.xyz() + nx * eps;
+            Float3 delta = endpoint.xyz() - origin;
+            Float distance2 = dot(delta, delta);
+            Float distance = sqrt(distance2);
+            Float3 direction = delta / max(distance, 1e-12f);
+            Float cosine = max(dot(nx, direction), 0.f);
+            Float signed_cosine = dot(ny, -direction);
+            Float3 color = transport::read_color(scene, cast<uint32_t>(receiver.w));
+
+            if_((distance > 4.f * eps) & (cosine > 1e-6f) &
+                (abs(signed_cosine) > 1e-6f) &
+                (max(color.x, max(color.y, color.z)) > 0.f), [&] {
+                Bool visible = true;
+                if (visibility)
+                {
+                    auto [t, blocker] = transport::trace(scene, origin, direction,
+                        max(distance - max(2.f * eps, transport::epsilon(endpoint.xyz())), 0.f), true);
+                    visible = blocker == 0xffffffffu;
+                }
+
+                if_(visible, [&] {
+                    Float bsdf = cosine * .31830988618f;
+                    result.density = bsdf * abs(signed_cosine) / distance2;
+                    result.side = signed_cosine;
+                    auto light = transport::read_light(scene, cast<uint32_t>(endpoint.w));
+                    Float3 d = endpoint.xyz() - receiver.xyz();
+                    Float area = .5f * length(cross(e1, e2));
+                    Float light_pdf = light.w * dot(d, d) /
+                        max(area * abs(signed_cosine), 1e-30f);
+                    Float mis = select(1.f, transport::power(bsdf, light_pdf), light.w > 0.f);
+                    result.value = color * (suffix + light.xyz() * mis);
+                });
+            });
+        });
+        return result;
+    }
+
+    // Pairwise balance MIS on the common visible same-side endpoint domain.
+    // Canonical samples outside that domain keep their full contribution.
+    static Float3 reconnect_pair(const GpuScene &scene, Float4 receiver,
+        Float4 other, Float4 own_endpoint, Float3 own_suffix, Float3 own_value,
+        Float4 incoming_endpoint, Float3 incoming_suffix, Float3 camera)
+    {
+        Float3 result = own_value;
+
+        if_((receiver.w >= 0.f) & (other.w >= 0.f), [&] {
+            auto own = connection(scene, receiver, own_endpoint, own_suffix, camera, false);
+            auto reverse = connection(scene, other, own_endpoint, own_suffix, camera, true);
+            auto source = connection(scene, other, incoming_endpoint, incoming_suffix, camera, false);
+            auto shifted = connection(scene, receiver, incoming_endpoint, incoming_suffix, camera, true);
+
+            if_((own.density > 0.f) & (reverse.density > 0.f) &
+                (own.side * reverse.side > 0.f), [&] {
+                Float3 emission = transport::read_light(scene, cast<uint32_t>(receiver.w)).xyz();
+                Float balance = own.density / (own.density + reverse.density);
+                result = emission + (own_value - emission) * balance;
+            });
+
+            if_((source.density > 0.f) & (shifted.density > 0.f) &
+                (source.side * shifted.side > 0.f), [&] {
+                Float balance = shifted.density / (source.density + shifted.density);
+                result += shifted.value * balance;
+            });
+        });
+
+        return result;
+    }
+
     static auto temporal_shader(Device &gpu, const GpuScene &scene, History &history)
     {
         auto &surface = history.surface;
@@ -182,6 +270,9 @@ namespace research::restir
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &duplication = history.duplication;
+        auto &fresh = history.fresh;
+        auto &endpoints = history.endpoint;
+        auto &suffixes = history.suffix;
 
         return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right,
             Float3 up, Float tan_fov, Float environment, UInt max_depth,
@@ -199,8 +290,13 @@ namespace research::restir
 
             UInt path_seed = hash(key ^ 0x9e3779b9u);
             PrimarySurface primary;
+            PathSuffix path;
             Float3 residual = sample_path(scene, xy, size, camera, forward,
-                right, up, tan_fov, path_seed, max_depth, environment, &primary);
+                right, up, tan_fov, path_seed, max_depth, environment, &primary, &path);
+            fresh->write(index, make_float4(residual, 1.f));
+            endpoints->write(index, make_float4(path.position, select(-1.f,
+                cast<float>(path.id), path.id != 0xffffffffu)));
+            suffixes->write(index, make_float4(path.radiance, 0.f));
             Float4 receiver = pack_surface(primary);
             surface->write(current + index, receiver);
 
@@ -268,10 +364,14 @@ namespace research::restir
         auto &im = history.indirect_meta;
         auto &is = history.indirect_sample;
         auto &duplication = history.duplication;
+        auto &fresh = history.fresh;
+        auto &endpoints = history.endpoint;
+        auto &suffixes = history.suffix;
 
         return gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
             Float3 right, Float3 up, Float tan_fov, Float environment, UInt max_depth,
-            UInt frame, UInt seed, UInt direct_enabled, UInt replay_enabled, UInt gate) {
+            UInt frame, UInt seed, UInt direct_enabled, UInt replay_enabled, UInt gate,
+            UInt suffix_enabled, UInt temporal_enabled) {
 
             const auto xy = dispatch_id().xy();
             const auto size = dispatch_size().xy();
@@ -288,9 +388,10 @@ namespace research::restir
             direct.add(dmeta.x, d.xyz(), d.w, dmeta.y, 0.f);
             indirect.add(imeta.x, i.xyz(), i.w, imeta.y, 0.f);
 
+            Float3 spatial_indirect = fresh->read(index).xyz();
             Int2 p = partner(xy, frame);
 
-            if_((direct_enabled != 0u) | (replay_enabled != 0u), [&] {
+            if_((direct_enabled != 0u) | (replay_enabled != 0u) | (suffix_enabled != 0u), [&] {
                 if_(inside(p, size), [&] {
                     UInt neighbor = linear(p, size);
                     Bool use_direct = true;
@@ -308,6 +409,13 @@ namespace research::restir
                         direct.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x43f629adu));
                     });
 
+                    if_((suffix_enabled != 0u) & use_direct, [&] {
+                        spatial_indirect = reconnect_pair(scene, receiver,
+                            surface->read(current + neighbor),
+                            endpoints->read(index), suffixes->read(index).xyz(), spatial_indirect,
+                            endpoints->read(neighbor), suffixes->read(neighbor).xyz(), camera);
+                    });
+
                     // Identity primary-sample replay retains full support for
                     // residual paths. Geometry-dependent gating is deliberately
                     // not applied to these seed-dependent proposals.
@@ -315,8 +423,9 @@ namespace research::restir
                         auto incoming = im->read(neighbor);
                         auto old = is->read(neighbor);
                         PrimarySurface unused;
+                        PathSuffix unused_suffix;
                         Float3 shifted = sample_path(scene, xy, size, camera, forward, right,
-                            up, tan_fov, incoming.x, max_depth, environment, &unused);
+                            up, tan_fov, incoming.x, max_depth, environment, &unused, &unused_suffix);
                         indirect.add(incoming.x, shifted, old.w, incoming.y, uniform(key ^ 0x91e10da5u));
                     });
                 });
@@ -339,8 +448,15 @@ namespace research::restir
             // Resampling used unoccluded targets. Trace visibility only for
             // the selected light and retain the original target normalization.
             Float3 visible = reconnect(scene, receiver, camera, direct.seed, max_depth, true);
-            output.write(xy, make_float4(visible * direct.weight() +
-                indirect.rgb * indirect.weight(), 1.f));
+            Float3 residual = indirect.rgb * indirect.weight();
+            if_(suffix_enabled != 0u, [&] {
+                residual = spatial_indirect;
+                if_((temporal_enabled != 0u) | (replay_enabled != 0u), [&] {
+                    residual = .5f * (spatial_indirect + indirect.rgb * indirect.weight());
+                });
+            });
+
+            output.write(xy, make_float4(visible * direct.weight() + residual, 1.f));
         });
     }
 
@@ -431,7 +547,8 @@ namespace research::restir
         bool compatibility = true;
         bool reprojection = true;
         bool duplication_cap = false;
-        bool reconstruction = true;
+        bool reconstruction = false;
+        bool suffix_reuse = true;
         int history_limit = 16;
 
     public:
@@ -448,7 +565,7 @@ namespace research::restir
 
         const char *name() const override
         {
-            return "ReSTIR | Direct reconnection + residual replay";
+            return "ReSTIR | Diffuse path reconnection + replay";
         }
 
         Image<float> *display_image() override
@@ -461,13 +578,14 @@ namespace research::restir
             ImGui::SeparatorText("ReSTIR hybrid");
             bool changed = ImGui::Checkbox("Temporal reservoirs", &temporal_reuse);
             changed |= ImGui::Checkbox("Direct spatial reconnection", &direct_reuse);
+            changed |= ImGui::Checkbox("Indirect suffix reconnection", &suffix_reuse);
             changed |= ImGui::Checkbox("Residual spatial replay (slow)", &indirect_replay);
             changed |= ImGui::Checkbox("Surface compatibility", &compatibility);
             changed |= ImGui::Checkbox("Direct temporal reprojection", &reprojection);
             changed |= ImGui::Checkbox("Duplication confidence cap (heuristic)", &duplication_cap);
             changed |= ImGui::Checkbox("Reconstructed display", &reconstruction);
             changed |= ImGui::SliderInt("History samples", &history_limit, 1, 64);
-            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 156. / 1048576.);
+            ImGui::Text("History + display: %.2f MiB", size_t(size.x) * size.y * 204. / 1048576.);
             dirty |= changed;
             return changed;
         }
@@ -487,7 +605,8 @@ namespace research::restir
             stream << spatial(output, frame.position, frame.forward, frame.right,
                 frame.up, frame.tan_half_fov, frame.environment, frame.max_depth,
                 frame.frame, frame.seed, uint32_t(direct_reuse),
-                uint32_t(indirect_replay), uint32_t(compatibility)).dispatch(size);
+                uint32_t(indirect_replay), uint32_t(compatibility),
+                uint32_t(suffix_reuse), uint32_t(temporal_reuse)).dispatch(size);
 
             if (reconstruction)
                 stream << reconstruct(output, display, frame.position, frame.tan_half_fov,
