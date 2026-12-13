@@ -14,7 +14,7 @@ namespace research
         uint32_t frame, seed, max_depth;
         float reflectivity = 0.f;
         bool raster = false;
-        bool raster_capture = false;
+        bool raster_capture = true;
         bool material_colors = false;
         float reflection_roughness = .15f;
         bool parallax = true;
@@ -28,6 +28,8 @@ namespace research
         float light_environment = .3f;
         float gi_intensity = 1.f;
         uint32_t gi_bounces = 3u;
+        float bake_budget_ms = 3.f;
+        bool bake_paused = false, profile_stages = false;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
@@ -42,6 +44,10 @@ namespace research
         virtual bool raster_probes() const { return false; }
         virtual bool baking() const { return false; }
         virtual uint32_t ready_gi() const { return 0u; }
+        virtual const char *bake_stage() const { return "Idle"; }
+        virtual uint32_t timing_count() const { return 0u; }
+        virtual const char *timing_name(uint32_t) const { return ""; }
+        virtual double timing_ms(uint32_t) const { return 0.0; }
         virtual luisa::float3 probe_position(uint32_t) const { return {}; }
 
         virtual bool render(
