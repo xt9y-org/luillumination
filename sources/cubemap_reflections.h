@@ -200,13 +200,15 @@ namespace research
         // Cube-local geometry hierarchy and Jacobi radiance fields. No external GI grid.
         B4 _gi_position, _gi_normal, _gi_albedo, _gi_base, _gi_field, _gi_next;
         B4 _gi_atlas, _gi_cones, _gi_cone_atlas, _gi_indirect, _gi_receiver;
+        B4 _gi_history, _gi_history_atlas;
+        lcompute::Shader1D<U> _gi_store_history, _gi_publish_history;
         B4 _lit_atlas;
         S1 _lit_source;
         lcompute::Shader1D<U> _lit_publish, _gi_publish_cones, _gi_publish_receivers;
         lcompute::Buffer<U> _gi_valid;
         lcompute::Shader1D<F3> _gi_leaves;
         lcompute::Shader1D<U> _gi_parents, _gi_reduce, _gi_copy, _gi_cone_mip, _gi_publish;
-        lcompute::Shader1D<U, U> _gi_bounce;
+        lcompute::Shader1D<U, U, U> _gi_bounce;
         lcompute::Shader1D<U> _gi_mark;
         S1 _gi_cone_base;
         lcompute::Buffer<U> _mesh_probes;
@@ -237,6 +239,12 @@ namespace research
         bool _light_published = false;
         U _lit_source_level = 1u, _lit_level = 1u, _lit_offset = 0u;
         std::array<bool, probes::COUNT> _gi_ready{};
+        std::array<float, probes::COUNT> _baked_environment{};
+        std::array<U, probes::COUNT> _baked_bounces{};
+        std::array<bool, probes::COUNT> _needs_refresh{};
+        lcompute::Shader1D<U> _restore_capture;
+        bool _refresh = false;
+        U _refresh_passes = 0u;
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false, _geometry_published = false;
         float _capture_env = .025f, _capture_light_env = .3f;
@@ -609,10 +617,104 @@ namespace research
             return ite(d2 > 1e-8f, omega * cr * cs, 0.f);
         }
 
-        // Traverse all six cube-face trees. A coherent far node is an area
-        // emitter; mixed-depth/normal nodes split. The budget is per face;
-        // coarse nodes beyond that budget are ignored rather than merged
-        // across unrelated walls.
+        // Test whether a source is already represented by a nearer-priority
+        // capture. This rejects duplicate surfaces, not whole overlapping boxes.
+        lcompute::Bool represented(lcompute::UInt slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 n, lcompute::Float radius, bool scratch)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Bool found = false;
+            auto delta = p - center;
+            Float len = length(delta);
+            if_(len > 1e-5f, [&] {
+                UInt i = raw_index(delta / len);
+                auto g = scratch ? _geometry_scratch->read(i) :
+                    _geometry_atlas->read(slot * CAPTURE_TEXELS + i);
+                // Small depth tolerance: do not classify a surface behind a
+                // foreground wall as a duplicate merely because a node is large.
+                Float tolerance = max(.015f, len * .025f + min(radius * .05f, .05f));
+                found = (g.w > 0.f) & (abs(g.w - len) < tolerance) &
+                    (dot(g.xyz(), n) > .75f);
+            });
+            return found;
+        }
+
+        // Traverse each quadrant independently so a bounded traversal does not
+        // systematically discard the latter half of a face. Mixed-depth and
+        // mixed-normal nodes are split, never used as fictitious area emitters.
+        void gather_tree(lcompute::UInt source_slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 n, U budget, bool scratch,
+            lcompute::UInt receiver_slot, lcompute::UInt iteration, bool exchange,
+            lcompute::Float3 &energy, lcompute::Float &weights)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            for (auto face : dynamic_range(6u))
+            {
+                for (auto quadrant : dynamic_range(4u))
+                {
+                    UInt root = quadrant + 1u, node = root, visits = 0u;
+                    loop([&] {
+                        if_((node >= GI_FACE_NODES) | (visits >= budget), [&] { break_(); });
+                        ++visits;
+                        UInt local = face * GI_FACE_NODES + node;
+                        UInt index = scratch ? local : source_slot * GI_NODES + local;
+                        auto src = scratch ? _gi_position->read(index) : _gi_atlas->read(index * 3u);
+                        auto shape = scratch ? _gi_normal->read(index) : _gi_atlas->read(index * 3u + 1u);
+                        Float3 rgb = make_float3(0.f);
+                        if (scratch) rgb = _gi_field->read(index).xyz();
+                        else if (exchange)
+                            rgb = _gi_history_atlas->read((source_slot * 4u + iteration) * GI_NODES + local).xyz();
+                        else rgb = _gi_atlas->read(index * 3u + 2u).xyz();
+                        Float dist = length(src.xyz() - p);
+                        Bool leaf = node >= GI_LEAF_START;
+                        Bool split = !leaf & (src.w > 0.f) &
+                            ((shape.w < 0.f) | (dist < abs(shape.w) * 4.f));
+                        if (exchange)
+                        {
+                            // Cross-probe sources use finer cells for ownership
+                            // checks so two adjacent rooms are not merged.
+                            split = !leaf & (src.w > 0.f);
+                        }
+                        if_(split, [&] { node = node * 4u + 1u; }).else_([&] {
+                            if_((src.w > 0.f) & (dot(rgb, make_float3(1.f)) > 1e-7f), [&] {
+                                Float w = form_factor(p, n, src, shape);
+                                if_(w > 1e-6f, [&] {
+                                    if (exchange)
+                                    {
+                                        auto receiver_center = _metadata->read(receiver_slot * 3u).xyz();
+                                        Bool duplicate = represented(receiver_slot, receiver_center,
+                                            src.xyz(), shape.xyz(), abs(shape.w), true);
+                                        for (auto other : dynamic_range(COUNT))
+                                        {
+                                            if_((other < source_slot) & (other != receiver_slot) &
+                                                (_gi_valid->read(other) != 0u), [&] {
+                                                auto c = _metadata->read(other * 3u).xyz();
+                                                duplicate = duplicate | represented(other, c,
+                                                    src.xyz(), shape.xyz(), abs(shape.w), false);
+                                            });
+                                        }
+                                        if_(duplicate, [&] { w = 0.f; });
+                                    }
+                                    if_(w > 1e-6f, [&] {
+                                        w *= cube_visibility(source_slot, center, p, src.xyz(), abs(shape.w), scratch);
+                                        energy += rgb * w;
+                                        weights += w;
+                                    });
+                                });
+                            });
+                            loop([&] {
+                                if_(node == root, [&] { node = GI_FACE_NODES; break_(); });
+                                if_((node & 3u) != 0u, [&] { ++node; break_(); });
+                                node = (node - 1u) / 4u;
+                            });
+                        });
+                    });
+                }
+            }
+        }
+
         lcompute::Float3 gather(lcompute::UInt slot, lcompute::Float3 center,
             lcompute::Float3 p, lcompute::Float3 n, U budget, bool scratch)
         {
@@ -620,41 +722,29 @@ namespace research
             using namespace probes;
             Float3 energy = make_float3(0.f);
             Float weights = 0.f;
-            for (auto face : dynamic_range(6u))
+            gather_tree(slot, center, p, n, budget / 4u, scratch,
+                slot, UInt(0u), false, energy, weights);
+            return safe_radiance(energy / max(PI, weights), make_float3(0.f));
+        }
+
+        lcompute::Float3 exchange_gather(lcompute::UInt slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 n, lcompute::UInt iteration)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float3 energy = make_float3(0.f);
+            Float weights = 0.f;
+            gather_tree(slot, center, p, n, 85u, true, slot, iteration,
+                false, energy, weights);
+            for (auto other : dynamic_range(COUNT))
             {
-                UInt node = 0u, visits = 0u;
-                loop([&] {
-                    if_((node >= GI_FACE_NODES) | (visits >= budget), [&] { break_(); });
-                    ++visits;
-                    UInt local = face * GI_FACE_NODES + node;
-                    UInt index = scratch ? local : slot * GI_NODES + local;
-                    auto src = scratch ? _gi_position->read(index) : _gi_atlas->read(index * 3u);
-                    auto shape = scratch ? _gi_normal->read(index) : _gi_atlas->read(index * 3u + 1u);
-                    auto rgb = scratch ? _gi_field->read(index).xyz() : _gi_atlas->read(index * 3u + 2u).xyz();
-                    Float dist = length(src.xyz() - p);
-                    Bool leaf = node >= GI_LEAF_START;
-                    Bool split = !leaf & (src.w > 0.f) &
-                        ((shape.w < 0.f) | (dist < abs(shape.w) * 4.f));
-                    if_(split, [&] { node = node * 4u + 1u; }).else_([&] {
-                        if_((src.w > 0.f) & (dot(rgb, make_float3(1.f)) > 1e-7f), [&] {
-                            Float w = form_factor(p, n, src, shape);
-                            if_(w > 1e-6f, [&] {
-                                w *= cube_visibility(slot, center, p, src.xyz(), abs(shape.w), scratch);
-                                energy += rgb * w;
-                                weights += w;
-                            });
-                        });
-                        // Move to next sibling, or ascend until one exists.
-                        loop([&] {
-                            if_(node == 0u, [&] { node = GI_FACE_NODES; break_(); });
-                            if_((node & 3u) != 0u, [&] { ++node; break_(); });
-                            node = (node - 1u) / 4u;
-                        });
-                    });
+                if_((other != slot) & (_gi_valid->read(other) != 0u), [&] {
+                    auto c = _metadata->read(other * 3u).xyz();
+                    gather_tree(other, c, p, n, 85u, false, slot, iteration,
+                        true, energy, weights);
                 });
             }
-            // Sum of diffuse geometric weights cannot exceed pi. This also
-            // bounds the Jacobi iteration for a nearly white enclosure.
+            // One common energy bound for all captures, not one per cube.
             return safe_radiance(energy / max(PI, weights), make_float3(0.f));
         }
 
@@ -766,7 +856,11 @@ namespace research
                 _gi_field->write(face * GI_FACE_NODES + local, make_float4(rgb / max(area, 1e-12f), 0.f));
             });
 
-            _gi_bounce = _gpu.compile<1>([&](UInt start, UInt slot) {
+            _gi_store_history = _gpu.compile<1>([&](UInt iteration) {
+                UInt i = dispatch_id().x;
+                _gi_history->write(iteration * GI_NODES + i, _gi_field->read(i));
+            });
+            _gi_bounce = _gpu.compile<1>([&](UInt start, UInt slot, UInt iteration) {
                 UInt i = start + dispatch_id().x;
                 UInt node = i / (GI_SIDE * GI_SIDE) * GI_FACE_NODES + GI_LEAF_START + i % (GI_SIDE * GI_SIDE);
                 auto p = _gi_position->read(node);
@@ -774,7 +868,7 @@ namespace research
                 Float3 incoming = make_float3(0.f);
                 if_(p.w > 0.f, [&] {
                     auto center = _metadata->read(slot * 3u).xyz();
-                    incoming = gather(slot, center, p.xyz(), n, 192u, true);
+                    incoming = exchange_gather(slot, center, p.xyz(), n, iteration);
                 });
                 Float3 value = _gi_base->read(node).xyz() + _gi_albedo->read(node).xyz() * incoming;
                 _gi_indirect->write(node, make_float4(incoming, 0.f));
@@ -821,6 +915,16 @@ namespace research
             _gi_publish_cones = _gpu.compile<1>([&](UInt slot) {
                 UInt i = dispatch_id().x;
                 _gi_cone_atlas->write(slot * GI_MIPS + i, _gi_cones->read(i));
+            });
+            _gi_publish_history = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                _gi_history_atlas->write(slot * 4u * GI_NODES + i, _gi_history->read(i));
+            });
+            _restore_capture = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x, base = slot * CAPTURE_TEXELS + i;
+                _geometry_scratch->write(i, _geometry_atlas->read(base));
+                _id_scratch->write(i, _id_atlas->read(base));
+                _radiance_scratch->write(i, _radiance_atlas->read(base));
             });
             _gi_publish_receivers = _gpu.compile<1>([&](UInt slot) {
                 UInt i = dispatch_id().x;
@@ -1366,6 +1470,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _capture_materials = frame.material_colors;
             _capture_raster = frame.raster_capture;
             _baking = true;
+            _refresh = false;
             _geometry_published = false;
             _light_published = false;
             _gi_stage = 0u; _gi_iteration = 0u; _gi_offset = 0u; _gi_level = 0u;
@@ -1401,7 +1506,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_baking && _active == selected) _baking = false;
                 _probes[selected].ready = false;
                 _gi_ready[selected] = false;
+                _needs_refresh[selected] = false;
                 stream << _remove(selected).dispatch(1u);
+                _refresh_passes = _gi_bounces;
+                for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready;
             }
             if (frame.assignment_serial != _assignment_serial)
             {
@@ -1413,6 +1521,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (frame.material_colors != _capture_materials || frame.environment != _capture_env ||
                 frame.light_environment != _capture_light_env || frame.gi_bounces != _gi_bounces)
             {
+                _refresh_passes = std::clamp(frame.gi_bounces, 1u, 4u);
+                for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready && k != selected;
                 // Rebuild the selected cube explicitly when its unlit source changes.
                 F3 origin = _baking && _active == selected ? _pending.origin :
                     (_probes[selected].ready ? _probes[selected].origin : frame.initial_probe);
@@ -1441,7 +1551,34 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
             }
             if (_baking && _active == selected) { _pending.lo = lo; _pending.hi = hi; }
-            if (!_baking) return;
+            if (!_baking)
+            {
+                if (_refresh_passes && std::none_of(_needs_refresh.begin(), _needs_refresh.end(), [](bool v) { return v; }))
+                {
+                    --_refresh_passes;
+                    if (_refresh_passes)
+                        for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready;
+                }
+                for (U k = 0u; k < COUNT; ++k)
+                {
+                    if (!_needs_refresh[k] || !_probes[k].ready) continue;
+                    _needs_refresh[k] = false;
+                    auto previous = _probes[k];
+                    begin(k, previous.origin, previous.lo, previous.hi, frame);
+                    // Environment changes need a new direct bake; ordinary
+                    // inter-probe exchange can reuse all the static data.
+                    if (_baked_environment[k] == frame.light_environment)
+                    {
+                        stream << _restore_capture(k).dispatch(CAPTURE_TEXELS);
+                        _refresh = true;
+                        _face = 6u; _source_level = LEVELS; _level = LEVELS;
+                        _geometry_published = true; _light_published = true;
+                        _light_offset = CAPTURE_TEXELS;
+                    }
+                    break;
+                }
+                if (!_baking) return;
+            }
             if (_face < 6u)
             {
                 if (!_capture_raster || !raster_capture(stream, _pending.origin, _face, _capture_env, U(_capture_materials)))
@@ -1517,13 +1654,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 U w = _gi_level;
                 stream << _gi_reduce(w).dispatch(6u * w * w);
                 _gi_level >>= 1u;
-                if (!_gi_level) { _gi_stage = 3u; _gi_offset = 0u; }
+                if (!_gi_level)
+                {
+                    stream << _gi_store_history(_gi_iteration).dispatch(GI_NODES);
+                    _gi_stage = 3u; _gi_offset = 0u;
+                }
                 return;
             }
             if (_gi_stage == 3u)
             {
                 U count = std::min(128u, GI_LEAVES - _gi_offset);
-                stream << _gi_bounce(_gi_offset, _active).dispatch(count);
+                stream << _gi_bounce(_gi_offset, _active, _gi_iteration).dispatch(count);
                 _gi_offset += count;
                 if (_gi_offset == GI_LEAVES)
                 {
@@ -1554,7 +1695,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 stream << _gi_publish(_active).dispatch(GI_NODES)
                     << _gi_publish_receivers(_active).dispatch(GI_LEAVES)
-                    << _gi_publish_cones(_active).dispatch(GI_MIPS)
+                    << _gi_publish_cones(_active).dispatch(GI_MIPS);
+                // Fill unused history levels with the last available field so
+                // another probe with a higher bounce count cannot read garbage.
+                for (U j = _gi_bounces; j < 4u; ++j)
+                    stream << _gi_store_history(j).dispatch(GI_NODES);
+                stream << _gi_publish_history(_active).dispatch(4u * GI_NODES)
                     << _lit_source().dispatch(CAPTURE_TEXELS);
                 _gi_stage = 7u; return;
             }
@@ -1575,6 +1721,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             stream << _lit_publish(_active).dispatch(TEXELS) << _gi_mark(_active).dispatch(1u);
             _gi_ready[_active] = true;
+            _baked_environment[_active] = _capture_light_env;
+            _baked_bounces[_active] = _gi_bounces;
+            if (!_refresh)
+            {
+                // New captures alter coverage. Refresh other existing probes
+                // in bounded sweeps using their matching bounce histories.
+                U ready = 0u;
+                for (const auto &p : _probes) ready += p.ready;
+                if (ready > 1u && !_refresh_passes)
+                {
+                    _refresh_passes = _gi_bounces;
+                    for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready;
+                }
+            }
             _baking = false;
         }
 
@@ -1602,6 +1762,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _gi_next = gpu.create_buffer<F4>(GI_NODES);
             _gi_indirect = gpu.create_buffer<F4>(GI_NODES);
             _gi_atlas = gpu.create_buffer<F4>(COUNT * GI_NODES * 3u);
+            _gi_history = gpu.create_buffer<F4>(4u * GI_NODES);
+            _gi_history_atlas = gpu.create_buffer<F4>(COUNT * 4u * GI_NODES);
             _gi_cones = gpu.create_buffer<F4>(GI_MIPS);
             _gi_cone_atlas = gpu.create_buffer<F4>(COUNT * GI_MIPS);
             _gi_receiver = gpu.create_buffer<F4>(COUNT * GI_LEAVES);
