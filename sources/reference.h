@@ -278,7 +278,7 @@ namespace research
         return color;
     }
 
-    static auto reference_trace(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 direction,lcompute::Float far_t)
+    static auto reference_trace(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 direction,lcompute::Float far_t,bool any_hit=false)
     {
         using namespace lcompute;
         const auto &tris=scene.triangles,&boxes=scene.bounds;
@@ -290,6 +290,7 @@ namespace research
 
                 loop([&] {
                     if_(node >= nn, [&] { break_(); });
+                    if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
 
                     auto meta = nodes->read(node);
                     auto lo = boxes->read(node * 2u).xyz();
@@ -338,6 +339,7 @@ namespace research
                                         hit = i;
                                     });
                                 });
+                                if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
                             }
 
                             node = meta.x;
@@ -350,12 +352,10 @@ namespace research
                 return std::pair{best, hit};
     }
 
-    // One shared estimator for both the screen reference and surface-cache bake.
-    // The first hit can come from exact traversal or a validated raster capture.
-    struct PathLighting { lcompute::Float3 direct,indirect; };
-    static PathLighting reference_path(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 dir,
+    // Independent optional ground-truth renderer; never called by direct lighting.
+    static lcompute::Float3 reference_path(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 dir,
         lcompute::Float first_t,lcompute::UInt first_id,lcompute::UInt max_depth,lcompute::Float environment,
-        lcompute::UInt state,bool unit_primary=false)
+        lcompute::UInt state)
     {
         using namespace lcompute;
         const auto &tris=scene.triangles;
@@ -397,7 +397,7 @@ namespace research
             };
 
             Float3 throughput = make_float3(1.f);
-            Float3 direct = make_float3(0.f), indirect = make_float3(0.f);
+            Float3 radiance = make_float3(0.f);
 
             Float3 previous_point = origin;
             Float previous_pdf = 0.f;
@@ -411,15 +411,13 @@ namespace research
                 });
 
                 if_(id == 0xffffffffu, [&] {
-                    if_(bounce<=1u,[&]{direct+=throughput*environment;})
-                        .else_([&]{indirect+=throughput*environment;});
+                    radiance+=throughput*environment;
                     break_();
                 });
 
                 auto e1 = tris->read(id * 5u + 1u).xyz();
                 auto e2 = tris->read(id * 5u + 2u).xyz();
                 Float3 color = base_color(scene, id, origin + dir * t);
-                if(unit_primary)if_(bounce==0u,[&]{color=make_float3(1.f);});
                 auto emission = tris->read(id * 5u + 4u).xyz();
 
                 Float3 point = origin + dir * t;
@@ -443,10 +441,7 @@ namespace research
                     });
                 }
 
-                if_((bounce!=0u)|Bool(!unit_primary),[&]{
-                    if_(bounce<=1u,[&]{direct+=throughput*emission*weight;})
-                        .else_([&]{indirect+=throughput*emission*weight;});
-                });
+                radiance+=throughput*emission*weight;
                 if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
 
                 // Next-event estimation and power-heuristic MIS.
@@ -491,7 +486,7 @@ namespace research
                             });
 
                             auto value=throughput*color*le*(bsdf*mis/max(pdf,1e-30f));
-                             if_(bounce==0u,[&]{direct+=value;}).else_([&]{indirect+=value;});
+                             radiance+=value;
                         });
                     });
                 }
@@ -526,7 +521,7 @@ namespace research
                 origin = point + n * eps;
             }
 
-        return {direct,indirect};
+        return radiance;
     }
 
     static auto reference_shader(lcompute::Device &gpu,GpuScene &scene)
@@ -553,8 +548,7 @@ namespace research
             Float3 origin = camera;
             Float3 dir = normalize(forward + tan_fov * (sx * right + sy * up));
             auto hit=reference_trace(scene,origin,dir,1e30f);
-            auto lighting=reference_path(scene,origin,dir,hit.first,hit.second,max_depth,environment,state);
-            auto radiance=lighting.direct+lighting.indirect;
+            auto radiance=reference_path(scene,origin,dir,hit.first,hit.second,max_depth,environment,state);
             if_(spp == 0u, [&] {
                 mean.write(xy, make_float4(radiance, 1.f));
             }).else_([&] {
