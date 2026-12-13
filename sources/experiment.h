@@ -30,6 +30,7 @@ namespace research
         bool normal_lights = false;
         bool fused_wavefront = false, dense_wavefront = false;
         bool deferred_adaptive = false, packet_shadows = false, persistent_wavefront = false;
+        uint32_t deferred_coverage = 1u;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -185,11 +186,12 @@ namespace research
             if (use_deferred)
             {
                 if (!deferred || deferred->compact() != frame.compact_bvh || deferred->voxel() != frame.voxel_dda ||
-                    deferred->cache_enabled() != frame.radiance_cache || deferred->raster_enabled() != frame.raster_primary)
+                    deferred->cache_enabled() != frame.radiance_cache || deferred->raster_enabled() != frame.raster_primary ||
+                    deferred->coverage() != std::clamp(frame.deferred_coverage, 1u, 4u))
                 {
                     if (deferred) stream.synchronize();
                     deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache, frame.compact_bvh, frame.voxel_dda,
-                        frame.radiance_cache, frame.raster_primary);
+                        frame.radiance_cache, frame.raster_primary, std::clamp(frame.deferred_coverage, 1u, 4u));
                 }
                 spp = std::clamp(std::min(frame.deferred_indirect, spp), 1u, 16u);
                 if (frame.primary_beams && cache_revision != frame.revision)
