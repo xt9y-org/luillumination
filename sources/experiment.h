@@ -32,6 +32,9 @@ namespace research
         virtual const char *name() const = 0;
         virtual void set_visibility(const Visibility &) {}
         virtual void set_capture(nanite_renderer *, const Visibility &) {}
+        virtual uint32_t ready_probes() const { return 0u; }
+        virtual uint32_t capacity_probes() const { return 0u; }
+        virtual bool raster_probes() const { return false; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
