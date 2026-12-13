@@ -293,16 +293,50 @@ namespace research
             // traversal with the closest distance already found.
             ArrayVar<uint32_t, 16> stack;
             UInt sp = 0u, node = group, mask = 0u;
-            Bool enter = true, overflow = false;
+            Bool enter = true, overflow = false, reload = true;
+            UInt octant = select(0u, 1u, direction.x < 0.f) |
+                select(0u, 2u, direction.y < 0.f) | select(0u, 4u, direction.z < 0.f);
+            auto permute = [&](UInt value) {
+                UInt result = value;
+                if_((octant & 1u) != 0u, [&] {
+                    result = ((result & 0x55u) << 1u) | ((result & 0xaau) >> 1u);
+                });
+                if_((octant & 2u) != 0u, [&] {
+                    result = ((result & 0x33u) << 2u) | ((result & 0xccu) >> 2u);
+                });
+                if_((octant & 4u) != 0u, [&] {
+                    result = ((result & 0x0fu) << 4u) | ((result & 0xf0u) >> 4u);
+                });
+                return result;
+            };
+            UInt4 meta = make_uint4(0u);
+            UInt leaf_order = 0u;
             const auto shifts = make_uint4(0u, 8u, 16u, 24u);
             auto lane_mask = [](Bool4 v) { return select(make_uint4(0u), make_uint4(1u), v); };
             loop([&] {
                 if_(node == SoftwareScene::invalid, [&] { break_(); });
                 if (any_hit) if_(hit != SoftwareScene::invalid, [&] { break_(); });
-                auto meta = scene.compact_nodes->read(node * 5u + 1u);
+                if_(reload, [&] {
+                    meta = scene.compact_nodes->read(node * 5u + 1u);
+                    if (any_hit)
+                    {
+                        UInt leaves = 0u;
+                        for (uint32_t j = 0u; j < 8u; ++j)
+                        {
+                            UInt word = j < 4u ? meta.z : meta.w;
+                            UInt code = (word >> ((j & 3u) * 8u)) & 255u;
+                            leaves |= select(0u, 1u << j, (code != 0u) & ((code & 128u) == 0u));
+                        }
+                        leaf_order = permute(leaves);
+                    }
+                    reload = false;
+                });
                 if_(enter, [&] {
                     auto header = scene.compact_nodes->read(node * 5u);
                     Float3 base = make_float3(as<float>(header.x), as<float>(header.y), as<float>(header.z));
+                    UInt4 qx = scene.compact_nodes->read(node * 5u + 2u);
+                    UInt4 qy = scene.compact_nodes->read(node * 5u + 3u);
+                    UInt4 qz = scene.compact_nodes->read(node * 5u + 4u);
                     mask = 0u;
                     for (uint32_t half = 0u; half < 2u; ++half)
                     {
@@ -313,7 +347,7 @@ namespace research
                         Float4 near_t = make_float4(0.f), end_t = make_float4(best);
                         for (uint32_t a = 0u; a < 3u; ++a)
                         {
-                            auto q = scene.compact_nodes->read(node * 5u + 2u + a);
+                            auto &q = a == 0u ? qx : (a == 1u ? qy : qz);
                             UInt low = half == 0u ? q.x : q.y;
                             UInt high = half == 0u ? q.z : q.w;
                             Float scale = as<float>(((header.w >> (a * 8u)) & 255u) << 23u);
@@ -332,6 +366,7 @@ namespace research
                         UInt bits = valid.x | (valid.y << 1u) | (valid.z << 2u) | (valid.w << 3u);
                         mask |= bits << (half * 4u);
                     }
+                    mask = permute(mask);
                     enter = false;
                 });
                 if_(mask == 0u, [&] {
@@ -340,14 +375,15 @@ namespace research
                             sp -= 1u;
                             UInt entry = stack[sp];
                             node = entry >> 8u; mask = entry & 255u;
+                            reload = true;
                         });
                 }).else_([&] {
-                    UInt slot = 0u;
-                    loop([&] {
-                        if_((mask & (1u << slot)) != 0u, [&] { break_(); });
-                        slot += 1u;
-                    });
-                    mask &= ~(1u << slot);
+                    UInt candidates = mask;
+                    if (any_hit)
+                        if_((mask & leaf_order) != 0u, [&] { candidates = mask & leaf_order; });
+                    UInt ordered_slot = ctz(candidates);
+                    mask &= ~(1u << ordered_slot);
+                    UInt slot = ordered_slot ^ octant;
                     UInt word = select(meta.z, meta.w, slot >= 4u);
                     UInt code = (word >> ((slot & 3u) * 8u)) & 255u;
                     if_((code & 128u) != 0u, [&] {
@@ -359,7 +395,7 @@ namespace research
                                 });
                         });
                         node = meta.x + (code & 127u) - 1u;
-                        enter = true;
+                        enter = true; reload = true;
                     }).else_([&] {
                         test_leaf(scene.compact_leaves->read(meta.y + code - 1u));
                     });
