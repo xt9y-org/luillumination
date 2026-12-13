@@ -128,9 +128,8 @@ namespace research
                 UInt slot = i % primary_capacity, count = beam_cache->read(base);
                 if_((count != SoftwareScene::invalid) & (slot < count), [&] {
                     UInt id = beam_cache->read(base + 1u + slot);
-                    auto a = scene.vertices->read(id * 3u).xyz() - camera;
-                    auto b = scene.vertices->read(id * 3u + 1u).xyz() - camera;
-                    auto c = scene.vertices->read(id * 3u + 2u).xyz() - camera;
+                    auto tri = scene.triangle(id);
+                    auto a = tri.a - camera, b = tri.b - camera, c = tri.c - camera;
                     Float za = dot(a, forward), zb = dot(b, forward), zc = dot(c, forward);
                     Float4 pa = make_float4(0.f), pb = make_float4(0.f), pc = make_float4(0.f);
                     if_((za > 1e-5f) & (zb > 1e-5f) & (zc > 1e-5f), [&] {
