@@ -309,7 +309,7 @@ namespace research
         U _reconstruct_offset=0u,_lit_source_offset=0u;
         std::array<bool,probes::COUNT> _auto_attempted{};
         U _gi_stage = 0u, _gi_level = 0u, _gi_iteration = 0u, _gi_offset = 0u;
-        U _gi_bounces = 3u;
+        U _gi_bounces = 2u;
         bool _light_published = false;
         U _lit_source_level = 1u, _lit_level = 1u, _lit_offset = 0u;
         std::array<bool, probes::COUNT> _gi_ready{};
@@ -347,7 +347,8 @@ namespace research
         U batch(Stage stage, U remaining, U initial)
         {
             if (!_batch[stage]) _batch[stage] = initial;
-            U minimum=128u;
+            U minimum=(stage==DirectReconstruct||stage==LitSource)?8192u:
+                ((stage==GGX||stage==LitGGX)?2048u:128u);
             U maximum=(stage==Bounce||stage==ReceiverGather)?2048u:
                 ((stage==DirectReconstruct||stage==LitSource)?65536u:16384u);
             return std::min(remaining, std::clamp(_batch[stage], minimum, maximum));
@@ -359,7 +360,8 @@ namespace research
             // Submission-to-completion latency includes queue delay. It is
             // deliberately conservative for pacing, not a GPU timestamp.
             double ratio = std::clamp(double(_budget_ms) / std::max(ms, .1), .25, 2.0);
-            U minimum=128u;
+            U minimum=(stage==DirectReconstruct||stage==LitSource)?8192u:
+                ((stage==GGX||stage==LitGGX)?2048u:128u);
             U maximum=(stage==Bounce||stage==ReceiverGather)?2048u:
                 ((stage==DirectReconstruct||stage==LitSource)?65536u:16384u);
             _batch[stage] = std::clamp(U(double(count) * ratio), minimum, maximum);
@@ -978,7 +980,7 @@ namespace research
             Float weights = 0.f,potential=0.f;
             gather_tree(slot,center,p,n,gn,budget/4u,scratch,
                 slot,UInt(0u),false,true,energy,weights,potential);
-            return safe_radiance(energy / max(PI, weights), make_float3(0.f));
+            return safe_radiance(energy / max(PI, potential), make_float3(0.f));
         }
 
         // Fast redistribution over the captured surface patches. This is
@@ -2502,6 +2504,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         U capacity_probes() const override { return probes::COUNT; }
         bool raster_probes() const override { return bool(_static_raster); }
         bool baking() const override { return _baking || _refresh_passes != 0u; }
+        bool ready_direct() const override { return _light_published || ready_gi()!=0u; }
         const char *bake_stage() const override
         {
             return stage_name(_pending_stage != Idle ? _pending_stage : (_baking ? _submitted : Idle));
