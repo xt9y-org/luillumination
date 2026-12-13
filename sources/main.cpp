@@ -249,6 +249,7 @@ namespace renderer
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
             ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
                 GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
+            ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
             ImGui::Text("Reference: %u SPP | revision %llu",
                 REFERENCE.spp, (unsigned long long)REVISION);
 
