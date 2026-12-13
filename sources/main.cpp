@@ -273,6 +273,13 @@ namespace renderer
                 COMPARISON.measured = false;
             ImGui::Checkbox("Rasterized primary visibility", &RASTER);
             ImGui::Checkbox("Rasterized probe captures", &RASTER_CAPTURE);
+            if (EXPERIMENTS.size() > 1)
+            {
+                auto &gi = *EXPERIMENTS[1]->algorithm;
+                ImGui::Text("Radiance probes: %u / %u", gi.ready_probes(), gi.capacity_probes());
+                ImGui::TextUnformatted(RASTER_CAPTURE && gi.raster_probes() ?
+                    "Probe capture: raster + exact fallback" : "Probe capture: software BVH");
+            }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
@@ -541,7 +548,9 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (REFERENCE.spp && experiment.valid)
+            if (REFLECTIVITY > 0.f && COMPARISON.selected != 0)
+                ImGui::TextWrapped("Disable scene reflectivity override for reference comparisons.");
+            else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
 
