@@ -201,6 +201,8 @@ namespace renderer
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
     static bool FAST_RAW = true, PRIMARY_BEAMS = true;
     static int SAMPLE_GROUP_LIMIT = 4;
+    static bool SURFACE_PROBES = true;
+    static int PROBE_SPACING = 4, DIRECT_SPP = 2;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -287,6 +289,16 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial light cache", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
+            if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
+                COMPARISON.measured = false;
+            if (SURFACE_PROBES)
+            {
+                if (ImGui::SliderInt("Probe spacing (px)", &PROBE_SPACING, 2, 16))
+                    COMPARISON.measured = false;
+                if (ImGui::SliderInt("Direct samples / pixel", &DIRECT_SPP, 1, 16))
+                    COMPARISON.measured = false;
+                ImGui::TextWrapped("Full-resolution center visibility, fresh indirect paths per probe. Other tracing modes require probes off.");
+            }
             if (ImGui::Checkbox("Fast raw kernel (3 bounces)", &FAST_RAW))
                 COMPARISON.measured = false;
             if (FAST_RAW)
@@ -389,7 +401,8 @@ namespace renderer
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
             static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
             HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW,
-            PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT)
+            PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES,
+            static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP)
         };
     }
 
@@ -530,25 +543,27 @@ namespace renderer
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
                 else if (experiment.valid)
                     ImGui::Text("%u %s/frame | no history%s", experiment.algorithm->samples(),
-                        ADAPTIVE ? "max SPP" : "SPP",
+                        SURFACE_PROBES && REFERENCE.depth == 3 ? "paths/probe" : (ADAPTIVE ? "max SPP" : "SPP"),
                         RUN_EXPERIMENTS ? "" : " | paused");
                 if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms%s", experiment.milliseconds,
                     PROFILE_RAYS && i != 0 ? " (includes counters/readback)" : "");
                 if (i != 0)
                 {
                     ImGui::Text("Software | %s | %.1f MiB scratch",
-                        WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"), experiment.algorithm->working_bytes() / 1048576.0);
-                    ImGui::Text("Sample groups: %u", experiment.algorithm->sample_groups());
+                        SURFACE_PROBES && REFERENCE.depth == 3 ? "surface probes" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR")), experiment.algorithm->working_bytes() / 1048576.0);
+                    if (SURFACE_PROBES && REFERENCE.depth == 3)
+                        ImGui::Text("Probe spacing %d px | direct %d SPP", PROBE_SPACING, DIRECT_SPP);
+                    else ImGui::Text("Sample groups: %u", experiment.algorithm->sample_groups());
                     if (PROFILE && experiment.valid)
                     {
                         auto ms = experiment.algorithm->pass_times();
                         ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
-                        if (FAST_RAW && PRIMARY_BEAMS)
+                        if (FAST_RAW && PRIMARY_BEAMS && !SURFACE_PROBES)
                             ImGui::Text("Primary beam rebuild %.2f ms | %u px tiles",
                                 experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
                         if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
                     }
-                    if (PROFILE_RAYS && experiment.valid)
+                    if (PROFILE_RAYS && experiment.valid && !(SURFACE_PROBES && REFERENCE.depth == 3))
                     {
                         auto counts = experiment.algorithm->ray_counts();
                         ImGui::Text("Path %.2f M | shadow %.2f M",
@@ -809,22 +824,28 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
             {"beam-4", true, 4u, false},
             {"beam-8", true, 8u, false},
-            {"beam-rebuild", true, 4u, true}
+            {"beam-rebuild", true, 4u, true},
+            {"surface-2", false, 1u, false, 2u},
+            {"surface-4", false, 1u, false, 4u},
+            {"surface-8", false, 1u, false, 8u}
         };
         auto size = experiment.image.size();
-        std::printf("[path-bench] %ux%u, 16 SPP, depth 3, software, %u measured frames/case\n",
+        std::printf("[path-bench] %ux%u, 16 paths/pixel or probe, depth 3, software, %u measured frames/case\n",
             size.x, size.y, samples);
         for (uint32_t k = 0u; k < sizeof(cases) / sizeof(cases[0]); ++k)
         {
             const auto &test = cases[k];
             input.primary_beams = test.beams;
             input.group_limit = test.groups;
+            input.surface_probes = test.spacing != 0u;
+            input.probe_spacing = test.spacing;
+            input.direct_spp = 2u;
             std::vector<double> times;
             times.reserve(samples);
             for (uint32_t i = 0u; i < samples + 3u; ++i)
