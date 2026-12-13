@@ -477,20 +477,26 @@ namespace research
                 constexpr U step=SIDE/CACHE_SIDE;
                 UInt x=(q%CACHE_SIDE)*step+step/2u,y=(q/CACHE_SIDE)*step+step/2u;
                 UInt raw=face*SIDE*SIDE+y*SIDE+x,index=slot*CAPTURE_TEXELS+raw;
-                UInt id=_id_atlas->read(index);
-                auto g=_geometry_atlas->read(index);
                 auto d=raw_direction(raw);
+                UInt id=INVALID;Float t=1e30f;
+                if_(spp==0u,[&]{
+                    auto hit=reference_trace(_scene,center,d,1e30f);
+                    id=hit.second;t=hit.first;
+                }).else_([&]{
+                    id=_surface_ids->read(slot*CACHE_TEXELS+i);
+                    t=_surface_atlas->read(slot*CACHE_TEXELS+i).w;
+                });
                 Float3 direct=make_float3(0.f),indirect=make_float3(0.f);
                 if_(id!=INVALID,[&]{
                     if_(spp==0u,[&]{
-                        auto p=center+d*g.w;
+                        auto p=center+d*t;
                         auto n=face_normal(id,d);
-                        _surface_atlas->write(slot*CACHE_TEXELS+i,make_float4(p,g.w));
+                        _surface_atlas->write(slot*CACHE_TEXELS+i,make_float4(p,t));
                         _surface_normal->write(slot*CACHE_TEXELS+i,make_float4(n,1.f));
                         _surface_ids->write(slot*CACHE_TEXELS+i,id);
                     });
                     UInt seed=(i+1u)*0x9e3779b9u^(spp+1u)*0x85ebca6bu^(slot+1u)*0xc2b2ae35u;
-                    auto light=reference_path(_scene,center,d,g.w,id,depth,environment,seed,true);
+                    auto light=reference_path(_scene,center,d,t,id,depth,environment,seed,true);
                     direct=safe_radiance(light.direct,make_float3(0.f));
                     indirect=safe_radiance(light.indirect,make_float3(0.f));
                 }).else_([&]{
@@ -563,6 +569,7 @@ namespace research
             if(_static_raster)_fallback_raster=make_fallback(&_primary_visibility);
         }
 
+        float scene_radius() const{return std::max(_scene.extent,.1f);}
         static lcompute::Float3 raw_direction(lcompute::UInt i)
         {
             using namespace lcompute;using namespace probes;
@@ -605,8 +612,8 @@ namespace research
             Bool same=(id==other)|(_scene.triangles->read(id*5u).w==_scene.triangles->read(other*5u).w);
             // A receiver on another side of a wall must not receive the
             // value, even if its projected cube UV happens to be the same.
-            Float tolerance=max(0.002f,radius*.035f);
-            if_(same&(facing>.96f)&(plane<tolerance)&(dist2<radius*radius),[&]{
+            Float tolerance=max(0.003f,radius*.065f);
+            if_(same&(facing>.92f)&(plane<tolerance)&(abs(dot(delta,gn))<tolerance)&(dist2<radius*radius),[&]{
                 Float t=clamp(1.f-dist2/max(radius*radius,1e-8f),0.f,1.f);
                 w=t*t*clamp(1.f-plane/tolerance,0.f,1.f);
             });
@@ -635,11 +642,11 @@ namespace research
                 if_(visible,[&]{
                     auto [face,uv]=coordinates(d);
                     Float2 pixel=(uv*.5f+.5f)*float(CACHE_SIDE)-.5f;
-                    auto cell=floor(pixel);
+                    auto cell=floor(pixel+.5f);
                     Int x=cast<int>(cell.x),y=cast<int>(cell.y);
                     Float radius=max(distance*5.f/float(CACHE_SIDE),.025f);
                     for(auto k:dynamic_range(9u)){
-                        UInt i=surface_index(face,x+cast<int>(k%3u),y+cast<int>(k/3u));
+                        UInt i=surface_index(face,x+cast<int>(k%3u)-1,y+cast<int>(k/3u)-1);
                         UInt idx=slot*CACHE_TEXELS+i;
                         UInt other=_surface_ids->read(idx);
                         if_(other!=INVALID,[&]{
@@ -705,10 +712,13 @@ namespace research
                             direct+=safe_radiance(light.direct,make_float3(0.f));
                             indirect+=safe_radiance(light.indirect,make_float3(0.f));
                         }
-                        direct*=.25f;indirect*=.25f;stored=id;
-                        _fallback_position->write(index,make_float4(p,t));
-                        _fallback_normal->write(index,make_float4(n,1.f));
+                        direct*=.25f;indirect*=.25f;
+                    }).else_([&]{
+                        direct=cached.direct;indirect=cached.indirect;
                     });
+                    stored=id;
+                    _fallback_position->write(index,make_float4(p,t));
+                    _fallback_normal->write(index,make_float4(n,1.f));
                 });
                 _fallback_ids->write(index,stored);
                 _fallback_direct->write(index,make_float4(direct,1.f));
@@ -720,10 +730,10 @@ namespace research
             using namespace lcompute;using namespace probes;
             Float3 direct=make_float3(0.f),indirect=make_float3(0.f);Float sum=0.f;
             Float2 f=(make_float2(cast<float>(pixel.x),cast<float>(pixel.y))+.5f)/float(FALLBACK_SCALE)-.5f;
-            auto cell=floor(f);
+            auto cell=floor(f+.5f);
             for(auto k:dynamic_range(9u)){
-                UInt x=cast<U>(clamp(cast<int>(cell.x)+cast<int>(k%3u),0,int(_fallback_size.x)-1));
-                UInt y=cast<U>(clamp(cast<int>(cell.y)+cast<int>(k/3u),0,int(_fallback_size.y)-1));
+                UInt x=cast<U>(clamp(cast<int>(cell.x)+cast<int>(k%3u)-1,0,int(_fallback_size.x)-1));
+                UInt y=cast<U>(clamp(cast<int>(cell.y)+cast<int>(k/3u)-1,0,int(_fallback_size.y)-1));
                 UInt i=y*_fallback_size.x+x,other=_fallback_ids->read(i);
                 if_(other!=INVALID,[&]{
                     auto q=_fallback_position->read(i);
@@ -752,7 +762,7 @@ namespace research
             auto emission=_scene.triangles->read(id*5u+4u).xyz();
             auto light=sample_cubes(id,p,n);
             Bool covered=light.weight>1e-12f,filled=false;
-            if_(!covered&(mode!=12u)&(mode!=14u),[&]{
+            if_(!covered&(mode!=9u)&(mode!=12u)&(mode!=14u),[&]{
                 auto other=sample_fallback(pixel,id,p,n);
                 light.direct=other.direct;light.indirect=other.indirect;
                 filled=other.weight>1e-8f;
@@ -943,7 +953,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         // Validate attachment IDs and reconstruct distance from the actual
         // triangle plane. Depth from the attachment is only a consistency check.
-        auto resolved_hit(lcompute::UInt id, lcompute::Float stored,
+        std::pair<lcompute::Float,lcompute::UInt> resolved_hit(lcompute::UInt id, lcompute::Float stored,
             lcompute::Float3 origin, lcompute::Float3 dir, bool recover = true)
         {
             using namespace lcompute;
@@ -1218,7 +1228,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if(frame.rebake_serial!=_rebake_serial){
                 _rebake_serial=frame.rebake_serial;
-                if(_probes[selected].ready)begin(selected,_probes[selected].origin,lo,hi,frame,false);
+                if(_probes[selected].ready){begin(selected,_probes[selected].origin,lo,hi,frame,false);_needs_refresh[selected]=false;}
             }
             if(_probes[selected].ready){
                 bool changed=false;
@@ -1407,7 +1417,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
             }
             U mode=frame.reflection_mode;
-            bool surface_view=(mode>=7u&&mode<=14u&&mode!=11u&&mode!=12u&&mode!=14u);
+            bool surface_view=(mode>=7u&&mode<=14u&&mode!=9u&&mode!=11u&&mode!=12u&&mode!=14u);
             if(surface_view&&(_fallback_revision!=frame.revision||_fallback_cache_revision!=_cache_revision||
                 _fallback_env!=frame.light_environment||_fallback_depth!=frame.gi_bounces)){
                 if(frame.profile_stages)stream.synchronize();
