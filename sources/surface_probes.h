@@ -145,14 +145,14 @@ namespace research
     static lcompute::Float3 probe_indirect(SoftwareScene &scene, lcompute::Float3 point,
         lcompute::Float3 normal, lcompute::UInt sample, lcompute::UInt seed,
         lcompute::Float environment, lcompute::Bool spatial, TraceStats *stats = nullptr,
-        lcompute::UInt depth = 2u)
+        lcompute::UInt depth = 2u, bool compact = false, bool voxel = false)
     {
         using namespace lcompute;
         auto rng = [&](UInt d) { return sample_dimension(scene.directions, sample, d, seed); };
         Float3 result = make_float3(0.f);
         auto d = sample_cosine(normal, rng(0u), rng(1u));
         auto o = offset_ray(point, normal);
-        auto [t, id] = probe_trace(scene, o, d, 1e30f, false, stats);
+        auto [t, id] = probe_trace(scene, o, d, 1e30f, false, stats, compact, voxel);
         if_(id == SoftwareScene::invalid, [&] { result = make_float3(environment); })
             .else_([&] {
                 auto p = o + d * t;
@@ -161,12 +161,12 @@ namespace research
                 auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
                 if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
                     if_(depth == 1u, [&] {
-                        result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, false, stats);
+                        result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, false, stats, compact, voxel);
                     }).else_([&] {
-                    result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats);
+                    result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats, compact, voxel);
                     auto d2 = sample_cosine(n, rng(6u), rng(7u));
                     auto o2 = offset_ray(p, n);
-                    auto [t2, id2] = probe_trace(scene, o2, d2, 1e30f, false, stats);
+                    auto [t2, id2] = probe_trace(scene, o2, d2, 1e30f, false, stats, compact, voxel);
                     if_(id2 == SoftwareScene::invalid, [&] { result += color * environment; })
                         .else_([&] {
                             auto p2 = o2 + d2 * t2;
@@ -183,7 +183,7 @@ namespace research
                                 result += color * le * probe_mis(max(dot(n, d2), 0.f) * .31830988618f, pdf);
                             });
                             auto c2 = scene.materials->read(mat).xyz();
-                            result += color * c2 * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats);
+                            result += color * c2 * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats, compact, voxel);
                         });
                     });
                 });
