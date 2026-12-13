@@ -99,15 +99,13 @@ namespace research
                     if_(ref == SoftwareScene::invalid, [&] { slot += 1u; })
                         .else_([&] {
                             auto base = boxes->read(group * 2u).xyz();
-                            auto extent = boxes->read(group * 2u + 1u).xyz();
+                            auto scale = boxes->read(group * 2u + 1u).xyz();
                             Float3 lo = make_float3(0.f), hi = make_float3(0.f);
                             for (uint32_t axis = 0u; axis < 3u; ++axis)
                             {
                                 UInt bits = children->read(group * 4u + axis)[slot];
-                                Float scale = extent[axis] * (1.f / 65535.f);
-                                Float pad = max(1e-8f, (abs(base[axis]) + abs(extent[axis])) * 4.76837158e-7f);
-                                lo[axis] = base[axis] + cast<float>(bits & 65535u) * scale - pad;
-                                hi[axis] = base[axis] + cast<float>(bits >> 16u) * scale + pad;
+                                lo[axis] = base[axis] + cast<float>(bits & 65535u) * scale[axis];
+                                hi[axis] = base[axis] + cast<float>(bits >> 16u) * scale[axis];
                             }
                             slot += 1u;
                             if_(intersects(lo, hi), [&] {
