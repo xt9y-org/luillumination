@@ -24,6 +24,7 @@ namespace research
         lcompute::Buffer<uint32_t> texture_pixels, corner_normals;
         uint32_t texture_count = 0u, mesh_count = 0u;
         lcompute::Buffer<uint32_t> lights;
+        lcompute::Buffer<float> light_cdf;
         uint32_t node_count{}, light_count{}, material_count{};
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
@@ -165,6 +166,17 @@ namespace research
             light_count = static_cast<uint32_t>(geometry.lights.size());
 
             auto light_ids = geometry.lights;
+            std::vector<float> cdf;
+            double sum=0.0;
+            for(uint32_t id: light_ids){
+                const auto &t=geometry.triangles[id];
+                auto n=cross(sub(t.b,t.a),sub(t.c,t.a));
+                double area=.5*std::sqrt(double(dot(n,n)));
+                sum+=area*double(.2126f*t.emission[0]+.7152f*t.emission[1]+.0722f*t.emission[2]);
+                cdf.push_back(float(sum));
+            }
+            if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
+            if(cdf.empty())cdf.push_back(1.f);
             if (light_ids.empty()) light_ids.push_back(0);
 
             if (uv.empty()) uv.resize(2u);
@@ -180,12 +192,13 @@ namespace research
             bounds = gpu.create_buffer<luisa::float4>(b.size());
             nodes = gpu.create_buffer<luisa::uint4>(n.size());
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
+            light_cdf=gpu.create_buffer<float>(cdf.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
-                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
+                n.size() * sizeof(n[0]) + cdf.size()*sizeof(float) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
                 normals.size()*sizeof(uint32_t) + uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
 
-            stream << corner_normals.copy_from(normals.data()) << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
+            stream << light_cdf.copy_from(cdf.data()) << corner_normals.copy_from(normals.data()) << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
                 << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
@@ -505,7 +518,11 @@ namespace research
         Float3 rgb = safe_radiance(source.read(xy).xyz(), make_float3(0.f)) * exp2(exposure);
         rgb = rgb / (1.f + rgb);
 
-        output.write(xy, make_float4(pow(rgb, make_float3(1.f / 2.2f)), 1.f));
+        for(uint32_t k=0;k<3u;++k){
+            Float v=rgb[k];
+            rgb[k]=ite(v<=.0031308f,12.92f*v,1.055f*pow(v,1.f/2.4f)-.055f);
+        }
+        output.write(xy, make_float4(rgb, 1.f));
     }
 
     static void error(lcompute::ImageFloat &output, lcompute::ImageFloat &reference,
