@@ -25,6 +25,7 @@ namespace research
         uint32_t split_stage = 3u;
         bool deferred = false, radiance_cache = false;
         uint32_t deferred_direct = 2u, deferred_indirect = 2u;
+        bool compact_bvh = false;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -174,7 +175,11 @@ namespace research
                 !denoise && !frame.adaptive && !frame.solid_angle && !frame.environment_nee;
             if (use_deferred)
             {
-                if (!deferred) deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache);
+                if (!deferred || deferred->compact() != frame.compact_bvh)
+                {
+                    if (deferred) stream.synchronize();
+                    deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache, frame.compact_bvh);
+                }
                 spp = std::clamp(frame.deferred_indirect, 1u, 16u);
                 if (frame.primary_beams && cache_revision != frame.revision)
                 {
