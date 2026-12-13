@@ -9,12 +9,13 @@ namespace research
     namespace probes
     {
         using namespace lcompute;
-        static constexpr uint32_t SIDE = 32u;
-        static constexpr uint32_t LEVELS = 6u;
-        static constexpr uint32_t TEXELS = 8190u;
+        static constexpr uint32_t SIDE = 64u;
+        static constexpr uint32_t LEVELS = 7u;
+        static constexpr uint32_t TEXELS = 32766u;
         static constexpr uint32_t GRID = 4u;
         static constexpr uint32_t CASCADE = 64u;
         static constexpr uint32_t COUNT = 192u;
+        static constexpr uint32_t ATLAS_TEXELS = CASCADE * (32766u + 8190u + 2046u);
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
 
@@ -50,13 +51,22 @@ namespace research
             return std::pair{f, uv};
         }
 
-        static auto offset(UInt width)
+        static auto offset(UInt side, UInt width)
         {
-            return 8u * (SIDE * SIDE - width * width);
+            return 8u * (side * side - width * width);
+        }
+
+        static auto atlas_base(UInt slot)
+        {
+            UInt cascade = slot / CASCADE;
+            UInt stride = 8u * (SIDE >> cascade) * (SIDE >> cascade) - 2u;
+            UInt start = ite(cascade == 0u, 0u, ite(cascade == 1u,
+                CASCADE * 32766u, CASCADE * (32766u + 8190u)));
+            return start + (slot % CASCADE) * stride;
         }
 
         // Remap taps crossing a face edge onto the adjacent face.
-        static auto tap(const Buffer<luisa::float4> &atlas, UInt base, UInt width,
+        static auto tap(const Buffer<luisa::float4> &atlas, UInt base, UInt side, UInt width,
             UInt face, Int x, Int y)
         {
             UInt f = face;
@@ -71,10 +81,10 @@ namespace research
             });
             UInt cx = cast<uint32_t>(clamp(ix, 0, cast<int>(width) - 1));
             UInt cy = cast<uint32_t>(clamp(iy, 0, cast<int>(width) - 1));
-            return atlas->read(base + offset(width) + f * width * width + cy * width + cx);
+            return atlas->read(base + offset(side, width) + f * width * width + cy * width + cx);
         }
 
-        static auto sample(const Buffer<luisa::float4> &atlas, UInt base, UInt width,
+        static auto sample(const Buffer<luisa::float4> &atlas, UInt base, UInt side, UInt width,
             Float3 d, bool moments = false)
         {
             auto [face, uv] = coordinates(d);
@@ -84,7 +94,7 @@ namespace research
             Float4 result = make_float4(0.f);
             for (uint32_t k = 0; k < 4u; ++k)
             {
-                auto a = tap(atlas, base, width, face, x + int(k & 1u), y + int(k >> 1u));
+                Float4 a = tap(atlas, base, side, width, face, x + int(k & 1u), y + int(k >> 1u));
                 if (moments) a = make_float4(a.w, a.w * a.w, 0.f, 0.f);
                 Float w = (k & 1u ? t.x : 1.f - t.x) * (k & 2u ? t.y : 1.f - t.y);
                 result += a * w;
@@ -214,9 +224,9 @@ namespace research
         B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut;
         S1 _clear, _build_lut;
         lcompute::Shader1D<F3, float> _relocate;
-        lcompute::Shader1D<U, float, float> _capture;
-        lcompute::Shader1D<U> _filter, _publish;
-        S1 _project;
+        lcompute::Shader1D<U, U, float, float> _capture;
+        lcompute::Shader1D<U, U> _filter, _publish;
+        lcompute::Shader1D<U> _project;
         MainShader _main, _raster;
         std::array<Slot, probes::COUNT> _slots{};
         int _active = -1;
@@ -233,7 +243,8 @@ namespace research
             auto delta = p + n * (meta.w * .025f) - meta.xyz();
             Float distance = length(delta);
             auto d = delta / max(distance, 1e-6f);
-            auto moments = sample(_atlas, slot * TEXELS, UInt(SIDE), d, true);
+            UInt side = SIDE >> (slot / CASCADE);
+            auto moments = sample(_atlas, atlas_base(slot), side, side, d, true);
             Float mean = moments.x;
             Float variance = max(moments.y - mean * mean, meta.w * meta.w * .0004f);
             Float excess = max(distance - mean - meta.w * .035f, 0.f);
@@ -249,6 +260,8 @@ namespace research
             auto meta = _metadata->read(slot * 4u + 1u);
             auto lo = _metadata->read(slot * 4u + 2u).xyz();
             auto hi = _metadata->read(slot * 4u + 3u).xyz();
+            UInt side = SIDE >> (slot / CASCADE);
+            UInt base = atlas_base(slot);
             Float3 d = r;
             if_(all(p >= lo) & all(p <= hi), [&] {
                 Float t = 1e20f;
@@ -264,7 +277,7 @@ namespace research
             });
             // Depth-assisted radial reprojection; reject invalid or backward solutions.
             if_(roughness < .45f, [&] {
-                Float depth = sample(_atlas, slot * TEXELS, UInt(SIDE), d).w;
+                Float depth = sample(_atlas, base, side, side, d).w;
                 auto o = p - meta.xyz();
                 Float b = dot(o, r);
                 Float disc = b * b + depth * depth - dot(o, o);
@@ -276,11 +289,12 @@ namespace research
                     });
                 });
             });
-            Float mip = clamp(roughness, 0.f, 1.f) * float(LEVELS - 1u);
+            UInt last = LEVELS - 1u - slot / CASCADE;
+            Float mip = clamp(roughness, 0.f, 1.f) * cast<float>(last);
             UInt l = cast<U>(floor(mip));
-            UInt h = min(l + 1u, LEVELS - 1u);
-            auto a = sample(_atlas, slot * TEXELS, SIDE >> l, d).xyz();
-            auto b = sample(_atlas, slot * TEXELS, SIDE >> h, d).xyz();
+            UInt h = min(l + 1u, last);
+            auto a = sample(_atlas, base, side, side >> l, d).xyz();
+            auto b = sample(_atlas, base, side, side >> h, d).xyz();
             return a + (b - a) * (mip - cast<float>(l));
         }
 
@@ -424,10 +438,10 @@ namespace research
                 _scratch_meta->write(1u, make_float4(p, step));
             });
 
-            _capture = _gpu.compile<1>([&](UInt face, Float environment, Float step) {
+            _capture = _gpu.compile<1>([&](UInt face, UInt side, Float environment, Float step) {
                 UInt i = dispatch_id().x;
-                Float u = (cast<float>(i % SIDE) + .5f) * (2.f / float(SIDE)) - 1.f;
-                Float v = (cast<float>(i / SIDE) + .5f) * (2.f / float(SIDE)) - 1.f;
+                Float u = (cast<float>(i % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                Float v = (cast<float>(i / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
                 auto d = direction(face, u, v);
                 auto center = _scratch_meta->read(1u).xyz();
                 auto [t, id] = trace(_scene, center, d, 1e30f);
@@ -443,17 +457,17 @@ namespace research
                     radiance = emission + clamp(color.xyz(), make_float3(0.f), make_float3(.96f)) *
                         (1.f - color.w) * irradiance / PI;
                 });
-                _scratch->write(face * SIDE * SIDE + i, make_float4(radiance, depth));
+                _scratch->write(face * side * side + i, make_float4(radiance, depth));
             });
 
-            _filter = _gpu.compile<1>([&](UInt level) {
-                UInt width = SIDE >> level;
+            _filter = _gpu.compile<1>([&](UInt level, UInt side) {
+                UInt width = side >> level;
                 UInt i = dispatch_id().x;
                 UInt face = i / (width * width), pixel = i % (width * width);
                 auto n = direction(face,
                     (cast<float>(pixel % width) + .5f) * 2.f / cast<float>(width) - 1.f,
                     (cast<float>(pixel / width) + .5f) * 2.f / cast<float>(width) - 1.f);
-                Float rough = cast<float>(level) / float(LEVELS - 1u);
+                Float rough = cast<float>(level) / log2(cast<float>(side));
                 Float3 sum = make_float3(0.f);
                 Float weight = 0.f;
                 for (auto j : dynamic_range(64u))
@@ -462,22 +476,22 @@ namespace research
                     auto l = normalize(2.f * dot(n, h) * h - n);
                     Float nl = max(dot(n, l), 0.f);
                     if_(nl > 0.f, [&] {
-                        sum += sample(_scratch, UInt(0u), UInt(SIDE), l).xyz() * nl;
+                        sum += sample(_scratch, UInt(0u), side, side, l).xyz() * nl;
                         weight += nl;
                     });
                 }
-                _scratch->write(offset(width) + i, make_float4(sum / max(weight, 1e-6f), 0.f));
+                _scratch->write(offset(side, width) + i, make_float4(sum / max(weight, 1e-6f), 0.f));
             });
 
-            _project = _gpu.compile<1>([&] {
+            _project = _gpu.compile<1>([&](UInt side) {
                 UInt j = dispatch_id().x;
                 Float3 value = make_float3(0.f);
                 Float weight = 0.f;
-                for (auto i : dynamic_range(6u * SIDE * SIDE))
+                for (auto i : dynamic_range(6u * side * side))
                 {
-                    UInt face = i / (SIDE * SIDE), pixel = i % (SIDE * SIDE);
-                    Float u = (cast<float>(pixel % SIDE) + .5f) * (2.f / float(SIDE)) - 1.f;
-                    Float v = (cast<float>(pixel / SIDE) + .5f) * (2.f / float(SIDE)) - 1.f;
+                    UInt face = i / (side * side), pixel = i % (side * side);
+                    Float u = (cast<float>(pixel % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                    Float v = (cast<float>(pixel / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
                     Float q = 1.f + u * u + v * v;
                     Float solid = 1.f / (q * sqrt(q));
                     value += _scratch->read(i).xyz() * (sh(j, direction(face, u, v)) * solid);
@@ -487,9 +501,9 @@ namespace research
                 _scratch_sh->write(j, make_float4(value * (4.f * PI * band / weight), 0.f));
             });
 
-            _publish = _gpu.compile<1>([&](UInt slot) {
+            _publish = _gpu.compile<1>([&](UInt slot, UInt side) {
                 UInt i = dispatch_id().x;
-                _atlas->write(slot * TEXELS + i, _scratch->read(i));
+                _atlas->write(atlas_base(slot) + i, _scratch->read(i));
                 if_(i < 9u, [&] {
                     _coefficients->write(slot * 9u + i, _scratch_sh->read(i));
                 });
@@ -500,8 +514,8 @@ namespace research
                     for (U a = 0; a < 3u; ++a)
                     {
                         auto d = direction(UInt(a * 2u), Float(0.f), Float(0.f));
-                        Float plus = sample(_scratch, UInt(0u), UInt(SIDE), d).w;
-                        Float minus = sample(_scratch, UInt(0u), UInt(SIDE), -d).w;
+                        Float plus = sample(_scratch, UInt(0u), side, side, d).w;
+                        Float minus = sample(_scratch, UInt(0u), side, side, -d).w;
                         hi[a] += clamp(plus, p.w * .10f, p.w * 4.f);
                         lo[a] -= clamp(minus, p.w * .10f, p.w * 4.f);
                     }
@@ -674,21 +688,23 @@ namespace research
             select(frame.position);
             U i = U(_active);
             float s = spacing(i);
+            U side = SIDE >> (i / CASCADE);
+            U levels = LEVELS - i / CASCADE;
             // One bounded stage per frame, no host readbacks or synchronization.
             if (_stage == 0u)
                 stream << _relocate(center(i), s).dispatch(1u);
             else if (_stage <= 6u)
-                stream << _capture(_stage - 1u, frame.environment, s).dispatch(SIDE * SIDE);
-            else if (_stage < 6u + LEVELS)
+                stream << _capture(_stage - 1u, side, frame.environment, s).dispatch(side * side);
+            else if (_stage < 6u + levels)
             {
-                U level = _stage - 6u, w = SIDE >> level;
-                stream << _filter(level).dispatch(6u * w * w);
+                U level = _stage - 6u, w = side >> level;
+                stream << _filter(level, side).dispatch(6u * w * w);
             }
-            else if (_stage == 6u + LEVELS)
-                stream << _project().dispatch(9u);
+            else if (_stage == 6u + levels)
+                stream << _project(side).dispatch(9u);
             else
             {
-                stream << _publish(i).dispatch(TEXELS);
+                stream << _publish(i, side).dispatch(8u * side * side - 2u);
                 auto &slot = _slots[i];
                 slot.ready = true; slot.published = slot.wanted; slot.stamp = _clock;
                 _active = -1; _stage = 0;
@@ -703,7 +719,7 @@ namespace research
               _spacing(std::max(scene.extent / 32.f, .25f))
         {
             using namespace probes;
-            _atlas = gpu.create_buffer<F4>(COUNT * TEXELS);
+            _atlas = gpu.create_buffer<F4>(ATLAS_TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 4u);
             _coefficients = gpu.create_buffer<F4>(COUNT * 9u);
             _scratch = gpu.create_buffer<F4>(TEXELS);
