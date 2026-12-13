@@ -624,8 +624,12 @@ namespace research
             using namespace lcompute;
             using namespace probes;
             Float3 incoming = make_float3(0.f);
-            Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
-            auto origin = p + n * eps;
+            auto e1g=_scene.triangles->read(id*5u+1u).xyz();
+            auto e2g=_scene.triangles->read(id*5u+2u).xyz();
+            Float3 gn=normalize(cross(e1g,e2g));
+            if_(dot(gn,n)<0.f,[&]{gn=-gn;});
+            Float eps=max(std::max(1e-4f,_scene.extent*1e-5f),1e-7f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+            auto origin=p+gn*eps;
             const U nl = _scene.light_count;
             for (auto j : dynamic_range(samples))
             {
@@ -657,7 +661,7 @@ namespace research
                     Float area = .5f * length(cross_light);
                     Float cos_s = max(dot(n, l), 0.f);
                     Float cos_l = abs(dot(cross_light / max(2.f * area, 1e-12f), -l));
-                    if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) &
+                    if_((cos_s > 0.f) & (dot(gn,l)>0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) &
                         (area > 1e-12f), [&] {
                         Float pdf = dist2 * probability / (area * cos_l);
                         auto sd = lp - origin;
@@ -680,8 +684,10 @@ namespace research
                 for(auto j:dynamic_range(samples)){
                     Float u=(cast<float>(j)+.5f)/float(samples), phi=2.f*PI*radical_inverse(j);
                     auto d=normalize(tx*(sqrt(u)*cos(phi))+ty*(sqrt(u)*sin(phi))+n*sqrt(1.f-u));
-                    auto hit=trace(_scene,origin,d,1e30f);
-                    if_(hit.second==INVALID,[&]{sky+=1.f;});
+                    if_(dot(gn,d)>0.f,[&]{
+                        auto hit=trace(_scene,origin,d,1e30f);
+                        if_(hit.second==INVALID,[&]{sky+=1.f;});
+                    });
                 }
             });
             return safe_radiance((incoming+make_float3(environment*sky))/float(samples),make_float3(0.f));
@@ -949,7 +955,10 @@ namespace research
                             Float v = (cast<float>(y) + .5f) * 2.f / float(SIDE) - 1.f;
                             Float q = 1.f + u*u + v*v;
                             Float omega = (4.f / float(SIDE * SIDE)) / (q * sqrt(q));
-                            Float a = g.w * g.w * omega / max(abs(dot(g.xyz(), -d)), .2f);
+                            auto ge1=_scene.triangles->read(id*5u+1u).xyz();
+                            auto ge2=_scene.triangles->read(id*5u+2u).xyz();
+                            auto geometric=normalize(cross(ge1,ge2));
+                            Float a = g.w * g.w * omega / max(abs(dot(geometric, -d)), .2f);
                             auto c = clamp(base_color(_scene, id, p), make_float3(0.f), make_float3(.95f));
                             auto e = _scene.triangles->read(id * 5u + 4u).xyz();
                             auto direct = max(_radiance_scratch->read(index).xyz() - e, make_float3(0.f));
@@ -2205,18 +2214,25 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             using namespace probes;
             if(!_baking)return 1.f;
-            if(_face<6u)return float(_face)/6.f;
-            if(_source_level<LEVELS)return float(_source_level-1u)/float(LEVELS-1u);
-            if(_level<LEVELS)return (float(_level-1u)+float(_offset)/float(6u*(SIDE>>_level)*(SIDE>>_level)))/float(LEVELS-1u);
-            if(_light_offset<RECEIVERS)return float(_light_offset)/float(RECEIVERS);
-            if(!_direct_reconstructed)return float(_reconstruct_offset)/float(CAPTURE_TEXELS);
-            if(_gi_stage<4u)return (float(_gi_iteration)+float(_gi_offset)/float(GI_LEAVES))/float(_gi_bounces);
-            if(_receiver_offset<RECEIVERS)return float(_receiver_offset)/float(RECEIVERS);
-            if(_gi_stage<7u)return float(_gi_stage-4u)/3.f;
-            if(_lit_source_offset<CAPTURE_TEXELS)return float(_lit_source_offset)/float(CAPTURE_TEXELS);
-            if(_lit_source_level<LEVELS)return float(_lit_source_level-1u)/float(LEVELS-1u);
-            if(_lit_level<LEVELS)return (float(_lit_level-1u)+float(_lit_offset)/float(6u*(SIDE>>_lit_level)*(SIDE>>_lit_level)))/float(LEVELS-1u);
-            return 1.f;
+            Stage stage=_pending_stage!=Idle?_pending_stage:_submitted;
+            auto mip_fraction=[](U level,U offset){
+                if(level>=LEVELS)return 1.f;
+                U w=SIDE>>level;
+                return (float(level-1u)+float(offset)/float(6u*w*w))/float(LEVELS-1u);
+            };
+            switch(stage){
+                case Capture:return float(_face)/6.f;
+                case RadianceMips:return float(_source_level-1u)/float(LEVELS-1u);
+                case GGX:return mip_fraction(_level,_offset);
+                case Direct:return float(_light_offset)/float(RECEIVERS);
+                case DirectReconstruct:return float(_reconstruct_offset)/float(CAPTURE_TEXELS);
+                case Bounce:return (float(_gi_iteration)+(_gi_offset==GI_LEAVES?0.f:float(_gi_offset)/float(GI_LEAVES)))/float(_gi_bounces);
+                case ReceiverGather:return float(_receiver_offset)/float(RECEIVERS);
+                case LitSource:return float(_lit_source_offset)/float(CAPTURE_TEXELS);
+                case LitMips:return float(_lit_source_level-1u)/float(LEVELS-1u);
+                case LitGGX:return mip_fraction(_lit_level,_lit_offset);
+                default:return 1.f;
+            }
         }
         U active_probe() const override{return _active;}
         U timing_count() const override { return StageCount - 1u; }
@@ -2248,6 +2264,27 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stats.direct_peak=std::max(stats.direct_peak,d);stats.indirect_peak=std::max(stats.indirect_peak,g);
             }
             if(stats.samples){stats.direct_mean/=stats.samples;stats.indirect_mean/=stats.samples;}
+            // Every gather divides by max(pi,sum(weights)), and transport
+            // albedo is <= .95. Check the resulting conservative luminance
+            // bound against all currently published source histories.
+            std::vector<F4> history(COUNT*4u*GI_NODES);
+            for(U k=0;k<COUNT;++k)if(_gi_ready[k])
+                stream << _gi_history_atlas.view(k*4u*GI_NODES,4u*GI_NODES).copy_to(history.data()+k*4u*GI_NODES);
+            stream << lcompute::synchronize();
+            double base=0.0;
+            for(U k=0;k<COUNT;++k)if(_gi_ready[k])for(U i=0;i<GI_NODES;++i){
+                double d=luminance(history[k*4u*GI_NODES+i]);
+                if(std::isfinite(d)&&d>=0.0)base=std::max(base,d);
+            }
+            double scale=0.0;
+            for(U j=0;j<4u;++j)scale+=std::pow(.95,double(j));
+            stats.transport_bound=base*scale;
+            for(U k=0;k<COUNT;++k)if(_gi_ready[k])for(U j=0;j<4u*GI_NODES;++j){
+                double d=luminance(history[k*4u*GI_NODES+j]);
+                if(!std::isfinite(d)||d<0.0){++stats.invalid;continue;}
+                stats.transport_peak=std::max(stats.transport_peak,d);
+                if(d>stats.transport_bound*1.001+1e-6)++stats.bound_violations;
+            }
             return true;
         }
         U ready_gi() const override { U count = 0u; for (bool v : _gi_ready) count += v; return count; }
