@@ -665,7 +665,8 @@ namespace research
                         if_((node >= GI_FACE_NODES) | (visits >= budget), [&] { break_(); });
                         ++visits;
                         UInt local = face * GI_FACE_NODES + node;
-                        UInt index = scratch ? local : source_slot * GI_NODES + local;
+                        UInt index = local;
+                        if (!scratch) index = source_slot * GI_NODES + local;
                         auto src = scratch ? _gi_position->read(index) : _gi_atlas->read(index * 3u);
                         auto shape = scratch ? _gi_normal->read(index) : _gi_atlas->read(index * 3u + 1u);
                         Float3 rgb = make_float3(0.f);
@@ -972,6 +973,32 @@ namespace research
             return min(_mesh_probes->read(mesh), COUNT - 1u);
         }
 
+        // Keep the manual assignment for reflections. For diffuse lighting,
+        // another ready capture may supply a receiver hidden from that probe.
+        lcompute::UInt receiver_slot(lcompute::UInt assigned, lcompute::Float3 p,
+            lcompute::Float3 n, bool require_gi)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            UInt chosen = assigned;
+            Bool found = false;
+            const auto &valid = require_gi ? _gi_valid : _light_valid;
+            if_(valid->read(assigned) != 0u, [&] {
+                auto center = _metadata->read(assigned * 3u).xyz();
+                found = represented(assigned, center, p, n, Float(0.f), false);
+            });
+            for (auto k : dynamic_range(COUNT))
+            {
+                if_(!found & (k != assigned) & (valid->read(k) != 0u), [&] {
+                    auto center = _metadata->read(k * 3u).xyz();
+                    if_(represented(k, center, p, n, Float(0.f), false), [&] {
+                        chosen = k; found = true;
+                    });
+                });
+            }
+            return chosen;
+        }
+
         // Fast direct-light reuse is restricted to geometrically compatible
         // samples. The fallback evaluates the actual source, never fake ambient.
         lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
@@ -1081,21 +1108,26 @@ namespace research
         {
             using namespace lcompute;
             using namespace probes;
-            UInt slot = assigned_slot(id);
+            UInt assigned = assigned_slot(id);
+            UInt slot = receiver_slot(assigned, p, n, true);
             auto color = base_color(_scene, id, p);
             Float3 indirect = make_float3(0.f), reflected = make_float3(0.f);
             Float3 direct = make_float3(0.f);
-            if_((mode == 8u), [&] { direct = direct_lookup(slot, id, p, n, environment); });
+            if_(mode == 8u, [&] {
+                UInt light_slot = receiver_slot(slot, p, n, false);
+                direct = direct_lookup(light_slot, id, p, n, environment);
+            });
             if_(_gi_valid->read(slot) != 0u, [&] {
                 if_(mode == 9u, [&] { indirect = cones(slot, p, n, corrected); }).else_([&] {
                     if_(mode == 10u, [&] {
                         indirect = gather(slot, _metadata->read(slot * 3u).xyz(), p, n, 192u, false);
                     }).else_([&] { indirect = cached_indirect(slot, p, n); });
                 });
-                if_((mode == 8u) & (mirror > 0.f), [&] {
+            });
+            // Specular reflection still obeys the explicit mesh assignment.
+            if_((_gi_valid->read(assigned) != 0u) & (mode == 8u) & (mirror > 0.f), [&] {
                     auto r = normalize(d - 2.f * dot(d, n) * n);
-                    reflected = lookup(slot, p, r, rough, corrected, true);
-                });
+                    reflected = lookup(assigned, p, r, rough, corrected, true);
             });
             auto diffuse = color * indirect * intensity;
             // Keep the diagnostic reflectivity override, but no unlit palette
@@ -1103,7 +1135,7 @@ namespace research
             Float3 result = diffuse;
             if_(mode == 8u, [&] {
                 auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
-                Float weight = ite(_gi_valid->read(slot) != 0u, mirror, 0.f);
+                Float weight = ite(_gi_valid->read(assigned) != 0u, mirror, 0.f);
                 result = emission + (max(direct - emission, make_float3(0.f)) + diffuse) *
                     (1.f - weight) + reflected * weight;
             });
@@ -1453,7 +1485,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             rgb = gi_shade(id, p, n, d, light_environment, gi_intensity, rough, mirror, mode, corrected != 0u);
                         }).else_([&] {
                         if_(mode == 7u, [&] {
-                            rgb = direct_lookup(assigned_slot(id), id, p, n, light_environment);
+                            rgb = direct_lookup(receiver_slot(assigned_slot(id), p, n, false), id, p, n, light_environment);
                         }).else_([&] {
                         if_(mode == 2u, [&] { rgb = albedo; }).else_([&] {
                             Float rough = ite(override_roughness != 0u, roughness, mat.w);
@@ -1588,6 +1620,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         _face = 6u; _source_level = LEVELS; _level = LEVELS;
                         _geometry_published = true; _light_published = true;
                         _light_offset = CAPTURE_TEXELS;
+                        stream << _mark_light(k).dispatch(1u);
                     }
                     break;
                 }
@@ -1801,7 +1834,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         }
         U capacity_probes() const override { return probes::COUNT; }
         bool raster_probes() const override { return bool(_static_raster); }
-        bool baking() const override { return _baking; }
+        bool baking() const override { return _baking || _refresh_passes != 0u; }
         U ready_gi() const override { U count = 0u; for (bool v : _gi_ready) count += v; return count; }
         F3 probe_position(U slot) const override
         {
