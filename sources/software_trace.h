@@ -103,104 +103,90 @@ namespace research
             }
         };
 
-        auto child_near = [&](UInt4 child, Float3 base, Float3 extent) {
-            if_(profile & (child.w != SoftwareScene::invalid), [&] { box_tests += 1u; });
-            Float near_t = 0.f, end_t = best;
-            Bool valid = child.w != SoftwareScene::invalid;
-            for (uint32_t a = 0; a < 3; ++a)
-            {
-                UInt bits = child[a];
-                Float lo = base[a] + extent[a] * (cast<float>(bits & 65535u) / 65535.f);
-                Float hi = base[a] + extent[a] * (cast<float>(bits >> 16u) / 65535.f);
-                // Outward quantization plus a roundoff guard on decode.
-                Float pad = max(1e-8f, (abs(base[a]) + abs(extent[a])) * 4.76837158e-7f);
-                lo -= pad; hi += pad;
-                if_(parallel[a], [&] {
-                    valid = valid & (origin[a] >= lo) & (origin[a] <= hi);
-                }).else_([&] {
-                    Float t0 = (lo - origin[a]) * inverse[a];
-                    Float t1 = (hi - origin[a]) * inverse[a];
-                    near_t = max(near_t, min(t0, t1));
-                    end_t = min(end_t, max(t0, t1));
-                });
-            }
-            if_(!valid | (near_t > end_t), [&] { near_t = 1e30f; });
-            return near_t;
-        };
-
-        // Near-first wide traversal. Defer the remaining children in a
-        // bounded local stack; overflow restarts with parent-linked DFS.
-        ArrayVar<uint32_t, 24> stack;
-        ArrayVar<float, 24> distances;
-        UInt sp = 0u, ref = 0u;
-        Bool overflow = false;
+        // Four children are evaluated together, with no per-child loop or
+        // dynamic local arrays. A packed mask trail stores pending siblings.
+        const auto lane_bits = make_uint4(1u, 2u, 4u, 8u);
+        Float3 safe_inverse = select(inverse, make_float3(0.f), parallel);
+        UInt group = 0u, pending = 15u, depth = 0u;
+        UInt trail0 = 0u, trail1 = 0u, trail2 = 0u;
         loop([&] {
-            if_(ref == SoftwareScene::invalid, [&] { break_(); });
-            if_((ref & SoftwareScene::leaf_bit) != 0u, [&] {
-                test_leaf(ref);
-                ref = SoftwareScene::invalid;
-            }).else_([&] {
-                auto base = boxes->read(ref * 2u).xyz();
-                auto extent = boxes->read(ref * 2u + 1u).xyz();
-                UInt nearest = SoftwareScene::invalid;
-                Float near_t = 1e30f;
-                for (auto j : dynamic_range(8u))
-                {
-                    auto child = children->read(ref * 8u + j);
-                    Float t = child_near(child, base, extent);
-                    if_(t < 1e30f, [&] {
-                        UInt pending = child.w;
-                        Float distance = t;
-                        if_(t < near_t, [&] {
-                            pending = nearest; distance = near_t;
-                            nearest = child.w; near_t = t;
-                        });
-                        if_(pending != SoftwareScene::invalid, [&] {
-                            if_(sp < 24u, [&] {
-                                stack[sp] = pending;
-                                distances[sp] = distance;
-                                sp += 1u;
-                            }).else_([&] { overflow = true; });
-                        });
-                    });
-                }
-                ref = nearest;
-            });
+            if_(group == SoftwareScene::invalid, [&] { break_(); });
             if (any_hit)
                 if_(hit != SoftwareScene::invalid, [&] { break_(); });
-            if_(overflow, [&] { break_(); });
-            if_(ref == SoftwareScene::invalid, [&] {
-                loop([&] {
-                    if_(sp == 0u, [&] { break_(); });
-                    sp -= 1u;
-                    if_(distances[sp] <= best, [&] {
-                        ref = stack[sp]; break_();
+            if_(pending == 0u, [&] {
+                auto p = parents->read(group);
+                group = p.x;
+                if_(group != SoftwareScene::invalid, [&] {
+                    depth -= 1u;
+                    if_(depth < 24u, [&] {
+                        pending = trail0 & 15u;
+                        trail0 = (trail0 >> 4u) | (trail1 << 28u);
+                        trail1 = (trail1 >> 4u) | (trail2 << 28u);
+                        trail2 >>= 4u;
+                    }).else_([&] {
+                        // Deep trees use ordered parent-linked traversal below
+                        // the packed trail; no dropped work or restart.
+                        pending = 15u & ~((1u << (p.y + 1u)) - 1u);
                     });
                 });
-            });
-        });
-
-        if_(overflow & ((hit == SoftwareScene::invalid) | Bool(!any_hit)), [&] {
-            UInt group = 0u, slot = 0u;
-            loop([&] {
-                if_(group == SoftwareScene::invalid, [&] { break_(); });
-                if_(slot >= 8u, [&] {
-                    auto p = parents->read(group);
-                    group = p.x; slot = p.y + 1u;
-                }).else_([&] {
-                    auto child = children->read(group * 8u + slot);
-                    auto base = boxes->read(group * 2u).xyz();
-                    auto extent = boxes->read(group * 2u + 1u).xyz();
-                    Float t = child_near(child, base, extent);
-                    slot += 1u;
-                    if_(t < 1e30f, [&] {
-                        if_((child.w & SoftwareScene::leaf_bit) != 0u, [&] {
-                            test_leaf(child.w);
-                        }).else_([&] { group = child.w; slot = 0u; });
+            }).else_([&] {
+                auto base = boxes->read(group * 2u).xyz();
+                auto extent = boxes->read(group * 2u + 1u).xyz();
+                auto refs = children->read(group * 4u + 3u);
+                Bool4 valid = (refs != make_uint4(SoftwareScene::invalid)) &
+                    ((make_uint4(pending) & lane_bits) != make_uint4(0u));
+                Float4 near_t = make_float4(0.f), end_t = make_float4(best);
+                for (uint32_t axis = 0; axis < 3; ++axis)
+                {
+                    auto bits = children->read(group * 4u + axis);
+                    Float scale = extent[axis] * (1.f / 65535.f);
+                    Float pad = max(1e-8f, (abs(base[axis]) + abs(extent[axis])) * 4.76837158e-7f);
+                    auto lo = make_float4(base[axis] - pad) + cast<float4>(bits & make_uint4(65535u)) * scale;
+                    auto hi = make_float4(base[axis] + pad) + cast<float4>(bits >> 16u) * scale;
+                    auto t0 = (lo - origin[axis]) * safe_inverse[axis];
+                    auto t1 = (hi - origin[axis]) * safe_inverse[axis];
+                    auto slab_valid = (lo <= make_float4(origin[axis])) & (hi >= make_float4(origin[axis]));
+                    valid = valid & select(make_bool4(true), slab_valid, make_bool4(parallel[axis]));
+                    near_t = max(near_t, select(min(t0, t1), make_float4(0.f), make_bool4(parallel[axis])));
+                    end_t = min(end_t, select(max(t0, t1), make_float4(best), make_bool4(parallel[axis])));
+                }
+                valid = valid & (near_t <= end_t);
+                if_(profile, [&] {
+                    auto tested = (refs != make_uint4(SoftwareScene::invalid)) &
+                        ((make_uint4(pending) & lane_bits) != make_uint4(0u));
+                    box_tests += cast<uint32_t>(tested.x) + cast<uint32_t>(tested.y) +
+                        cast<uint32_t>(tested.z) + cast<uint32_t>(tested.w);
+                });
+                pending = cast<uint32_t>(valid.x) | (cast<uint32_t>(valid.y) << 1u) |
+                    (cast<uint32_t>(valid.z) << 2u) | (cast<uint32_t>(valid.w) << 3u);
+                if_(pending != 0u, [&] {
+                    UInt slot = 0u;
+                    if_(depth < 24u, [&] {
+                        auto t = select(make_float4(1e30f), near_t, valid);
+                        Float nearest = min(min(t.x, t.y), min(t.z, t.w));
+                        slot = select(3u, 2u, t.z == nearest);
+                        slot = select(slot, 1u, t.y == nearest);
+                        slot = select(slot, 0u, t.x == nearest);
+                    }).else_([&] {
+                        slot = select(3u, 2u, valid.z);
+                        slot = select(slot, 1u, valid.y);
+                        slot = select(slot, 0u, valid.x);
+                    });
+                    UInt ref = refs[slot];
+                    pending &= ~(1u << slot);
+                    if_((ref & SoftwareScene::leaf_bit) != 0u, [&] {
+                        test_leaf(ref);
+                    }).else_([&] {
+                        if_(depth < 24u, [&] {
+                            trail2 = (trail2 << 4u) | (trail1 >> 28u);
+                            trail1 = (trail1 << 4u) | (trail0 >> 28u);
+                            trail0 = (trail0 << 4u) | pending;
+                        });
+                        depth += 1u;
+                        group = ref;
+                        pending = 15u;
                     });
                 });
-                if (any_hit)
-                    if_(hit != SoftwareScene::invalid, [&] { break_(); });
             });
         });
         return std::pair{best, hit};
