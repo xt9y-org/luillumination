@@ -29,6 +29,7 @@ namespace research
         uint32_t direct_proposals = 4u;
         bool normal_lights = false;
         bool fused_wavefront = false, dense_wavefront = false;
+        bool deferred_adaptive = false;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -189,7 +190,7 @@ namespace research
                     deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache, frame.compact_bvh, frame.voxel_dda,
                         frame.radiance_cache, frame.raster_primary);
                 }
-                spp = std::clamp(frame.deferred_indirect, 1u, 16u);
+                spp = std::clamp(std::min(frame.deferred_indirect, spp), 1u, 16u);
                 if (frame.primary_beams && cache_revision != frame.revision)
                 {
                     if (frame.profile_time) stream.synchronize();
@@ -206,9 +207,9 @@ namespace research
                 }
                 deferred->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
                     frame.tan_half_fov, seed, frame.environment, frame.hierarchical_lights, tile_size,
-                    frame.primary_beams, std::clamp(frame.deferred_direct, 1u, 16u), spp,
+                    frame.primary_beams, std::clamp(std::min(frame.deferred_direct, frame.samples_per_frame), 1u, 16u), spp,
                     frame.radiance_cache, frame.profile_time, frame.raster_primary, frame.revision, frame.profile_rays,
-                    std::clamp(frame.direct_proposals, 1u, 4u), frame.normal_lights);
+                    std::clamp(frame.direct_proposals, 1u, 4u), frame.normal_lights, frame.deferred_adaptive);
                 times = deferred->timings;
                 cache_counts = deferred->hit_miss;
                 counts = {};
