@@ -119,10 +119,13 @@ namespace research
         using Image = lcompute::Image<float>;
         using F3 = luisa::float3;
         Image position, normal, probe_position, probe_normal, indirect;
+        Image direct_full[2], indirect_full[2];
         lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, float, bool> primary;
         lcompute::Shader2D<uint32_t, uint32_t, uint32_t, float, bool> gather;
-        lcompute::Shader2D<Image, uint32_t> resolve;
-        lcompute::Shader2D<Image, uint32_t, float, bool, uint32_t> fallback;
+        lcompute::Shader2D<uint32_t, float> resolve;
+        lcompute::Shader2D<uint32_t, float, bool, uint32_t> fallback;
+        lcompute::Shader2D<Image, Image, Image, Image, uint32_t, float> filter;
+        lcompute::Shader2D<Image, Image, Image> compose;
         luisa::uint2 size, grid;
         uint32_t spacing;
 
@@ -135,6 +138,7 @@ namespace research
             auto image = [&](luisa::uint2 s) { return gpu.create_image<float>(PixelStorage::FLOAT4, s); };
             position = image(size); normal = image(size);
             probe_position = image(grid); probe_normal = image(grid); indirect = image(grid);
+            for (int i = 0; i < 2; ++i) { direct_full[i] = image(size); indirect_full[i] = image(size); }
 
             primary = gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward, Float3 right,
                 Float3 up, Float tan_fov, UInt spp, UInt seed, Float environment, Bool spatial) {
@@ -146,6 +150,7 @@ namespace research
                 auto [t, id] = probe_trace(scene, camera, ray, 1e30f, false);
                 Float4 P = make_float4(0.f), N = make_float4(0.f);
                 Float3 L = make_float3(environment);
+                Float4 D = make_float4(0.f);
                 if_(id != SoftwareScene::invalid, [&] {
                     auto p = camera + t * ray;
                     Float3 n = scene.normals->read(id).xyz();
@@ -154,16 +159,26 @@ namespace research
                     auto color = scene.materials->read(mat).xyz();
                     L = scene.materials->read(mat + 1u).xyz();
                     Float3 sum = make_float3(0.f);
+                    Float m1 = 0.f, m2 = 0.f;
                     UInt pixel_seed = sample_hash(xy.y * wh.x + xy.x) ^ seed;
                     if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
                         for (auto i : dynamic_range(spp))
-                            sum += probe_direct(scene, p, n, i, 0u, pixel_seed, spatial, false);
+                        {
+                            auto value = probe_direct(scene, p, n, i, 0u, pixel_seed, spatial, false);
+                            sum += value;
+                            Float lum = dot(value, make_float3(.2126f, .7152f, .0722f));
+                            Float delta = lum - m1;
+                            m1 += delta / cast<float>(i + 1u);
+                            m2 += delta * (lum - m1);
+                        }
                     });
-                    L += color * sum / cast<float>(spp);
+                    Float count = cast<float>(spp);
+                    D = make_float4(sum / count, max(m2 / (count * max(count - 1.f, 1.f)), 0.f));
                     // Material index + 1 is exactly representable for the scene limit.
                     P = make_float4(p, cast<float>(mat / 2u + 1u)); N = make_float4(n, t);
                 });
                 position->write(xy, P); normal->write(xy, N);
+                direct_full[0]->write(xy, D);
                 output.write(xy, make_float4(L, 1.f));
             });
 
@@ -173,29 +188,37 @@ namespace research
                 auto coord = min(xy * step + step / 2u, full - luisa::make_uint2(1u));
                 auto p = position->read(coord), n = normal->read(coord);
                 Float3 sum = make_float3(0.f);
+                Float m1 = 0.f, m2 = 0.f;
                 if_(p.w > .5f, [&] {
                     UInt local_seed = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x7f4a7c15u;
                     for (auto i : dynamic_range(spp))
-                        sum += probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
+                    {
+                        auto value = probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
+                        sum += value;
+                        Float lum = dot(value, make_float3(.2126f, .7152f, .0722f));
+                        Float delta = lum - m1;
+                        m1 += delta / cast<float>(i + 1u);
+                        m2 += delta * (lum - m1);
+                    }
                 });
+                Float count = cast<float>(spp);
                 probe_position->write(xy, p); probe_normal->write(xy, n);
-                indirect->write(xy, make_float4(sum / cast<float>(spp), 1.f));
+                indirect->write(xy, make_float4(sum / count, max(m2 / (count * max(count - 1.f, 1.f)), 0.f)));
             });
 
             const auto small = grid;
-            resolve = gpu.compile<2>([&, small](ImageFloat output, UInt step) {
+            resolve = gpu.compile<2>([&, small](UInt step, Float pixel_angle) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 auto p = position->read(xy), n = normal->read(xy);
-                Float3 L = output.read(xy).xyz();
-                Float complete = 1.f;
+                Float4 I = make_float4(0.f);
                 if_(p.w > .5f, [&] {
                     auto a = scene.materials->read((cast<uint32_t>(p.w) - 1u) * 2u).xyz();
                     Float2 g = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) -
                         cast<float>(step / 2u)) / cast<float>(step);
                     Int gx = cast<int>(floor(g.x)), gy = cast<int>(floor(g.y));
                     Float3 sum = make_float3(0.f);
-                    Float weight = 0.f;
-                    Float footprint = max(1e-5f, n.w / cast<float>(wh.y) * cast<float>(step));
+                    Float weight = 0.f, variance = 0.f;
+                    Float footprint = max(1e-5f, n.w * pixel_angle * cast<float>(step));
                     for (int j = -1; j <= 2; ++j)
                     for (int i = -1; i <= 2; ++i)
                     {
@@ -207,44 +230,121 @@ namespace research
                             Float nd = dot(n.xyz(), nn.xyz());
                             Float plane = max(abs(dot(delta, n.xyz())), abs(dot(delta, nn.xyz())));
                             Float d = length(delta);
-                            if_((pp.w > .5f) & (nd > .97f) & (plane < footprint * .25f) &
-                                (d < footprint * 4.f), [&] {
+                            if_((pp.w > .5f) & (nd > .95f) & (plane < footprint * .35f) &
+                                (d < footprint * 5.f), [&] {
                                 Float dx = cast<float>(x) - g.x, dy = cast<float>(y) - g.y;
-                                Float w = exp(-2.f * (dx * dx + dy * dy)) *
+                                Float w = exp(-.85f * (dx * dx + dy * dy)) *
+                                    exp(-plane / max(.2f * footprint, 1e-6f)) *
                                     max(nd, 0.f) / (1.f + d / footprint);
-                                sum += indirect->read(q).xyz() * w;
+                                auto value = indirect->read(q);
+                                sum += value.xyz() * w;
+                                variance += value.w * w * w;
                                 weight += w;
                             });
                         });
                     }
-                    if_(weight > .015f, [&] { L += a * sum / weight; })
-                        .else_([&] {
-                            if_(max(a.x, max(a.y, a.z)) > 0.f, [&] { complete = 0.f; });
-                        });
+                    if_(weight > .002f, [&] {
+                        I = make_float4(sum / weight, variance / (weight * weight));
+                    }).else_([&] {
+                        if_(max(a.x, max(a.y, a.z)) > 0.f, [&] { I.w = -1.f; });
+                    });
                 });
-                // Keep the large tracing kernel out of this lightweight resolve.
-                // Alpha is a private fallback marker, restored to 1 in the next pass.
-                output.write(xy, make_float4(L, complete));
+                indirect_full[0]->write(xy, I);
             });
 
-            fallback = gpu.compile<2>([&](ImageFloat output, UInt seed,
-                Float environment, Bool spatial, UInt spp) {
+            fallback = gpu.compile<2>([&](UInt seed, Float environment, Bool spatial, UInt spp) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
-                auto base = output.read(xy);
-                if_(base.w < .5f, [&] {
+                if_(indirect_full[0]->read(xy).w < 0.f, [&] {
                     auto p = position->read(xy), n = normal->read(xy);
-                    auto a = scene.materials->read((cast<uint32_t>(p.w) - 1u) * 2u).xyz();
                     UInt local_seed = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x9e3779b9u;
                     Float3 sum = make_float3(0.f);
+                    Float m1 = 0.f, m2 = 0.f;
                     for (auto i : dynamic_range(spp))
-                        sum += probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
-                    output.write(xy, make_float4(base.xyz() + a * sum / cast<float>(spp), 1.f));
+                    {
+                        auto value = probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
+                        sum += value;
+                        Float lum = dot(value, make_float3(.2126f, .7152f, .0722f));
+                        Float delta = lum - m1;
+                        m1 += delta / cast<float>(i + 1u);
+                        m2 += delta * (lum - m1);
+                    }
+                    Float count = cast<float>(spp);
+                    indirect_full[0]->write(xy, make_float4(sum / count, max(m2 / (count * max(count - 1.f, 1.f)), 0.f)));
+                });
+            });
+
+            // Reconstruct demodulated lighting, not the final image. In
+            // particular, a zero-valued stochastic sample is not a geometry edge.
+            filter = gpu.compile<2>([&](ImageFloat din, ImageFloat iin, ImageFloat dout,
+                ImageFloat iout, UInt step, Float pixel_angle) {
+                auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
+                auto p = position->read(xy), n = normal->read(xy);
+                auto dc = din.read(xy), ic = iin.read(xy);
+                Float4 D = dc, I = ic;
+                if_(p.w > .5f, [&] {
+                    Float3 sum_d = make_float3(0.f), sum_i = make_float3(0.f);
+                    Float wd = 0.f, wi = 0.f, vd = 0.f, vi = 0.f;
+                    const auto lum = make_float3(.2126f, .7152f, .0722f);
+                    Float ld = dot(dc.xyz(), lum), li = dot(ic.xyz(), lum);
+                    Float footprint = max(n.w * pixel_angle, 1e-6f);
+                    for (int y = -1; y <= 1; ++y)
+                    for (int x = -1; x <= 1; ++x)
+                    {
+                        Int qx = cast<int>(xy.x) + x * cast<int>(step);
+                        Int qy = cast<int>(xy.y) + y * cast<int>(step);
+                        if_((qx >= 0) & (qy >= 0) & (qx < cast<int>(wh.x)) & (qy < cast<int>(wh.y)), [&] {
+                            auto q = make_uint2(cast<uint32_t>(qx), cast<uint32_t>(qy));
+                            auto qp = position->read(q), qn = normal->read(q);
+                            auto delta = qp.xyz() - p.xyz();
+                            Float nd = dot(n.xyz(), qn.xyz());
+                            Float plane = max(abs(dot(delta, n.xyz())), abs(dot(delta, qn.xyz())));
+                            Float tolerance = footprint * (.5f + .2f * cast<float>(step));
+                            if_((qp.w == p.w) & (nd > .9f) & (plane < tolerance) &
+                                (length(delta) < footprint * (3.f + 3.f * cast<float>(step))), [&] {
+                                float kernel = float((x == 0 ? 2 : 1) * (y == 0 ? 2 : 1));
+                                Float geometric = kernel * pow(max(nd, 0.f), 16.f) *
+                                    exp(-plane / max(tolerance, 1e-6f));
+                                auto d = din.read(q), i = iin.read(q);
+                                Float lqd = dot(d.xyz(), lum), lqi = dot(i.xyz(), lum);
+                                // Use both samples' uncertainty and a relative floor.
+                                // A black estimate with zero measured variance can
+                                // still have missed every light in a small batch.
+                                Float sd = 2.5f * sqrt(max(dc.w + d.w, 0.f)) +
+                                    .2f * max(ld, lqd) + .002f;
+                                Float si = 3.f * sqrt(max(ic.w + i.w, 0.f)) +
+                                    .35f * max(li, lqi) + .002f;
+                                Float dw = geometric * exp(-abs(ld - lqd) / sd);
+                                Float iw = geometric * exp(-abs(li - lqi) / si);
+                                // The first pass is deliberately less selective:
+                                // zero-hit pixels must not form permanent black holes.
+                                if_(step == 1u, [&] {
+                                    dw = geometric * (.35f + .65f * dw / max(geometric, 1e-10f));
+                                    iw = geometric;
+                                });
+                                sum_d += d.xyz() * dw; wd += dw; vd += d.w * dw * dw;
+                                sum_i += i.xyz() * iw; wi += iw; vi += i.w * iw * iw;
+                            });
+                        });
+                    }
+                    if_((step < 4u) & (wd > 0.f), [&] { D = make_float4(sum_d / wd, vd / (wd * wd)); });
+                    if_(wi > 0.f, [&] { I = make_float4(sum_i / wi, vi / (wi * wi)); });
+                });
+                dout.write(xy, D); iout.write(xy, I);
+            });
+
+            compose = gpu.compile<2>([&](ImageFloat output, ImageFloat D, ImageFloat I) {
+                auto xy = dispatch_id().xy();
+                auto p = position->read(xy);
+                if_(p.w > .5f, [&] {
+                    auto a = scene.materials->read((cast<uint32_t>(p.w) - 1u) * 2u).xyz();
+                    auto base = output.read(xy).xyz();
+                    output.write(xy, make_float4(base + a * (D.read(xy).xyz() + I.read(xy).xyz()), 1.f));
                 });
             });
         }
 
         uint32_t step() const { return spacing; }
-        size_t bytes() const { return (size_t(size.x) * size.y * 2u +
+        size_t bytes() const { return (size_t(size.x) * size.y * 6u +
             size_t(grid.x) * grid.y * 3u) * sizeof(luisa::float4); }
 
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward,
@@ -254,8 +354,13 @@ namespace research
             stream << primary(output, camera, forward, right, up, tan_fov, direct_spp, seed,
                 environment, spatial).dispatch(size)
                 << gather(spacing, spp, seed, environment, spatial).dispatch(grid)
-                << resolve(output, spacing).dispatch(size)
-                << fallback(output, seed, environment, spatial, 2u).dispatch(size);
+                << resolve(spacing, 2.f * tan_fov / float(size.y)).dispatch(size)
+                << fallback(seed, environment, spatial, 4u).dispatch(size);
+            for (uint32_t i = 0u; i < 3u; ++i)
+                stream << filter(direct_full[i & 1u], indirect_full[i & 1u],
+                    direct_full[(i + 1u) & 1u], indirect_full[(i + 1u) & 1u],
+                    1u << i, 2.f * tan_fov / float(size.y)).dispatch(size);
+            stream << compose(output, direct_full[1], indirect_full[1]).dispatch(size);
         }
     };
 }
