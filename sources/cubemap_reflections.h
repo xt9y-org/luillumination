@@ -222,7 +222,7 @@ namespace research
         lcompute::Shader1D<U, F3, F3> _box;
         lcompute::Shader1D<U> _remove;
         CaptureShader _capture, _raster_capture;
-        MainShader _main, _raster;
+        MainShader _main, _raster, _area_main, _area_raster;
         lcompute::Image<uint32_t> _primary_visibility, _cube_visibility;
         lcompute::DepthBuffer _primary_depth, _cube_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
@@ -434,7 +434,7 @@ namespace research
                         (cast<float>(pixel % SIDE) + .5f) * 2.f / float(SIDE) - 1.f,
                         (cast<float>(pixel / SIDE) + .5f) * 2.f / float(SIDE) - 1.f);
                     auto p = center + d * g.w;
-                    rgb = direct_radiance(id, p, g.xyz(), environment, 16u);
+                    rgb = direct_radiance(id, p, g.xyz(), environment, 16u, center);
                 });
                 _radiance_scratch->write(i, make_float4(rgb, 1.f));
             });
@@ -478,7 +478,7 @@ namespace research
         // two-sided emitter cosine and visibility test are used. No MIS weight
         // is needed because no competing emitter-hit estimator is accumulated.
         lcompute::Float3 direct_radiance(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
-            lcompute::Float environment, U samples)
+            lcompute::Float environment, U samples, lcompute::Float3 center)
         {
             using namespace lcompute;
             using namespace probes;
@@ -518,23 +518,19 @@ namespace research
                         Float pdf = dist2 / (float(nl) * area * cos_l);
                         auto sd = lp - origin;
                         Float len = length(sd);
-                        auto hit = trace(_scene, origin, sd / max(len, 1e-12f), max(len - eps, 0.f));
-                        if_(hit.second == INVALID, [&] {
-                            incoming += le * (cos_s / (PI * max(pdf, 1e-30f)));
+                        // Reject clearly occluded connections using the
+                        // cube first; exact visibility remains bake-only.
+                        if_(cube_visibility(UInt(0u), center, p, lp, 0.f, true) > 0.f, [&] {
+                            auto hit = trace(_scene, origin, sd / max(len, 1e-12f), max(len - eps, 0.f));
+                            if_(hit.second == INVALID, [&] {
+                                incoming += le * (cos_s / (PI * max(pdf, 1e-30f)));
+                            });
                         });
                     });
                 }
-                // main's constant environment is visible on a miss. Sample
-                // only sky misses here, never another surface's reflected light.
-                if_(environment > 0.f, [&] {
-                    Float radius = sqrt(u), phi = 2.f * PI * v;
-                    auto d = normalize(tangent * (radius * cos(phi)) +
-                        bitangent * (radius * sin(phi)) + n * sqrt(max(1.f - u, 0.f)));
-                    auto hit = trace(_scene, origin, d, 1e30f);
-                    if_(hit.second == INVALID, [&] { incoming += make_float3(environment); });
-                });
             }
-            return safe_radiance(emission + color * incoming / float(samples), emission);
+            Float sky = sky_visibility(UInt(0u), center, p, n, true);
+            return safe_radiance(emission + color * (incoming / float(samples) + make_float3(environment * sky)), emission);
         }
 
         // Morton order makes each face a contiguous implicit quadtree.
@@ -999,6 +995,53 @@ namespace research
             return chosen;
         }
 
+        // Fixed-cost approximation for uncaptured receivers. Test five
+        // cosine-weighted directions against the radial first-hit depth.
+        // No BVH traversal, and no constant ambient added to closed rooms.
+        lcompute::Float sky_visibility(lcompute::UInt slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 n, bool scratch)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float3 axis = make_float3(0.f, 1.f, 0.f);
+            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+            auto x = normalize(cross(axis, n)), y = cross(n, x);
+            Float visible = 0.f;
+            for (U j = 0u; j < 5u; ++j)
+            {
+                Float3 d = n;
+                if (j != 0u)
+                {
+                    float a = float(j - 1u) * PI * .5f;
+                    d = normalize(n * .57735027f +
+                        (x * std::cos(a) + y * std::sin(a)) * .81649658f);
+                }
+                // Follow the receiver ray to the outer scene bounds.
+                Float far_t = 1e30f;
+                for (U a = 0u; a < 3u; ++a)
+                {
+                    if_(abs(d[a]) > 1e-6f, [&] {
+                        Float boundary = ite(d[a] > 0.f, _scene.scene_max[a], _scene.scene_min[a]);
+                        Float t = (boundary - p[a]) / d[a];
+                        if_(t >= 0.f, [&] { far_t = min(far_t, t); });
+                    });
+                }
+                auto q = p + d * (min(far_t, max(_scene.extent, 1.f) * 2.f) + .05f);
+                auto delta = q - center;
+                Float len = length(delta);
+                if_(len > 1e-5f, [&] {
+                    UInt index = raw_index(delta / len);
+                    auto g = scratch ? _geometry_scratch->read(index) :
+                        _geometry_atlas->read(slot * CAPTURE_TEXELS + index);
+                    if_(g.w <= 0.f, [&] {
+                        Float w = cube_visibility(slot, center, p, q, 0.f, scratch);
+                        visible += w * (j == 0u ? .33333333f : .16666667f);
+                    });
+                });
+            }
+            return clamp(visible, 0.f, 1.f);
+        }
+
         // Fast direct-light reuse is restricted to geometrically compatible
         // samples. The fallback evaluates the actual source, never fake ambient.
         lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
@@ -1022,7 +1065,14 @@ namespace research
                     });
                 });
             });
-            if_(!found, [&] { result = direct_radiance(id, p, n, environment, 4u); });
+            if_(!found, [&] {
+                auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
+                result = emission;
+                if_(_light_valid->read(slot) != 0u, [&] {
+                    auto center = _metadata->read(slot * 3u).xyz();
+                    result += base_color(_scene, id, p) * environment * sky_visibility(slot, center, p, n, false);
+                });
+            });
             return result;
         }
 
@@ -1064,7 +1114,8 @@ namespace research
 
         // Interpolate only compatible cubemap leaf receivers. Geometry not
         // visible from the capture uses the actual bounded area gather instead.
-        lcompute::Float3 cached_indirect(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 n)
+        lcompute::Float3 cached_indirect(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 n,
+            lcompute::Bool corrected)
         {
             using namespace lcompute;
             using namespace probes;
@@ -1097,14 +1148,15 @@ namespace research
             });
             Float3 result = make_float3(0.f);
             if_(weights > 1e-5f, [&] { result = sum / weights; }).else_([&] {
-                result = gather(slot, center, p, n, 48u, false);
+                result = cones(slot, p, n, corrected);
             });
             return result;
         }
 
         lcompute::Float3 gi_shade(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
             lcompute::Float3 d, lcompute::Float environment, lcompute::Float intensity,
-            lcompute::Float rough, lcompute::Float mirror, lcompute::UInt mode, lcompute::Bool corrected)
+            lcompute::Float rough, lcompute::Float mirror, lcompute::UInt mode, lcompute::Bool corrected,
+            bool diagnostic)
         {
             using namespace lcompute;
             using namespace probes;
@@ -1119,9 +1171,13 @@ namespace research
             });
             if_(_gi_valid->read(slot) != 0u, [&] {
                 if_(mode == 9u, [&] { indirect = cones(slot, p, n, corrected); }).else_([&] {
-                    if_(mode == 10u, [&] {
-                        indirect = gather(slot, _metadata->read(slot * 3u).xyz(), p, n, 192u, false);
-                    }).else_([&] { indirect = cached_indirect(slot, p, n); });
+                    if (diagnostic)
+                    {
+                        if_(mode == 10u, [&] {
+                            indirect = gather(slot, _metadata->read(slot * 3u).xyz(), p, n, 192u, false);
+                        }).else_([&] { indirect = cached_indirect(slot, p, n, corrected); });
+                    }
+                    else indirect = cached_indirect(slot, p, n, corrected);
                 });
             });
             // Specular reflection still obeys the explicit mesh assignment.
@@ -1310,7 +1366,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         // Validate attachment IDs and reconstruct distance from the actual
         // triangle plane. Depth from the attachment is only a consistency check.
         auto resolved_hit(lcompute::UInt id, lcompute::Float stored,
-            lcompute::Float3 origin, lcompute::Float3 dir)
+            lcompute::Float3 origin, lcompute::Float3 dir, bool recover = true)
         {
             using namespace lcompute;
             using namespace probes;
@@ -1337,10 +1393,22 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             });
             // A bad non-background record is not a sky pixel: recover the
             // exact surface without accessing any out-of-range triangle.
-            if_((result == INVALID) & (id != INVALID), [&] {
-                auto exact = trace(_scene, origin, dir, 1e30f);
-                distance = exact.first; result = exact.second;
-            });
+            if (recover)
+            {
+                if_((result == INVALID) & (id != INVALID), [&] {
+                    auto exact = trace(_scene, origin, dir, 1e30f);
+                    distance = exact.first; result = exact.second;
+                });
+            }
+            else
+            {
+                // The raster owns visibility. If plane reconstruction fails,
+                // the interpolated forward depth still supplies a bounded hit.
+                if_((result == INVALID) & (id < U(_scene.triangles.size() / 5u)) &
+                    finite_scalar(stored) & (stored > 0.f) & (stored < 1e29f), [&] {
+                    result = id; distance = stored;
+                });
+            }
             return std::pair{distance, result};
         }
 
@@ -1403,11 +1471,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             return true;
         }
 
-        MainShader make_main(const lcompute::Image<uint32_t> *visibility_buffer)
+        MainShader make_main(const lcompute::Image<uint32_t> *visibility_buffer, bool diagnostic = false)
         {
             using namespace lcompute;
             using namespace probes;
-            return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
+            return _gpu.compile<2>([&, visibility_buffer, diagnostic](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
                 Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, Float light_environment, Float gi_intensity) {
                 auto xy = dispatch_id().xy();
@@ -1465,7 +1533,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     if (visibility_buffer)
                     {
                         auto v = (*visibility_buffer)->read(xy);
-                        auto exact = resolved_hit(v.x, as<float>(v.y) / max(dot(d, forward), 1e-6f), eye, d);
+                        auto exact = resolved_hit(v.x, as<float>(v.y) / max(dot(d, forward), 1e-6f), eye, d, false);
                         id = exact.second; t = exact.first;
                     }
                     else
@@ -1482,7 +1550,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto mat = _scene.triangles->read(id * 5u + 4u);
                         if_(mode >= 8u, [&] {
                             Float rough = clamp(ite(override_roughness != 0u, roughness, mat.w), 0.f, 1.f);
-                            rgb = gi_shade(id, p, n, d, light_environment, gi_intensity, rough, mirror, mode, corrected != 0u);
+                            rgb = gi_shade(id, p, n, d, light_environment, gi_intensity, rough, mirror, mode, corrected != 0u, diagnostic);
                         }).else_([&] {
                         if_(mode == 7u, [&] {
                             rgb = direct_lookup(receiver_slot(assigned_slot(id), p, n, false), id, p, n, light_environment);
@@ -1852,11 +1920,26 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     frame.forward, frame.right, frame.up, frame.tan_half_fov, .0001f, size.x, size.y);
             }
             auto &shader = raster ? _raster : _main;
+            if (frame.reflection_mode == 10u)
+            {
+                auto &area = raster ? _area_raster : _area_main;
+                if (!area) area = make_main(raster ? &_primary_visibility : nullptr, true);
+                dispatch_view(stream, frame, output, area, 10u);
+                return true;
+            }
+            U mode = frame.reflection_mode;
+            if (mode == 8u && ready_gi() == 0u) mode = 2u;
+            dispatch_view(stream, frame, output, shader, mode);
+            return true;
+        }
+
+    private:
+        void dispatch_view(lcompute::Stream &stream, const Frame &frame, Image &output, MainShader &shader, U mode)
+        {
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
-                frame.tan_half_fov, frame.environment, frame.reflectivity, frame.reflection_mode,
+                frame.tan_half_fov, frame.environment, frame.reflectivity, mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
                 std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment, frame.gi_intensity).dispatch(output.size());
-            return true;
         }
     };
 }
