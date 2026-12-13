@@ -198,7 +198,7 @@ namespace renderer
     static bool DYNAMIC_BUDGET = false;
     static float TARGET_MS = 16.67f, SMOOTHED_MS = 0.f;
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
-    static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
+    static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false, FUSED_WAVEFRONT = true;
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
     static bool FAST_RAW = true, PRIMARY_BEAMS = true;
     static int SAMPLE_GROUP_LIMIT = 4;
@@ -296,8 +296,17 @@ namespace renderer
                 if (WAVEFRONT) { DENOISE = false; ADAPTIVE = false; }
                 COMPARISON.measured = false;
             }
-            if (WAVEFRONT && ImGui::Checkbox("Sort wavefront rays (origin + direction)", &REORDER))
-                COMPARISON.measured = false;
+            if (WAVEFRONT)
+            {
+                if (ImGui::Checkbox("Sort wavefront rays (origin + direction)", &REORDER))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Fuse wavefront shadow queries", &FUSED_WAVEFRONT))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Wavefront compressed BVH8", &COMPACT_BVH))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Wavefront voxel DDA", &VOXEL_DDA))
+                    COMPARISON.measured = false;
+            }
             if (ImGui::Checkbox("Spatial light cache", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Deferred path lighting", &DEFERRED_PATH))
@@ -452,7 +461,7 @@ namespace renderer
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
             SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
-            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT
         };
     }
 
@@ -888,7 +897,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; bool wave = false, sort = false, fused = false; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -919,7 +928,11 @@ namespace renderer
             {"deferred-voxel", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, true},
             {"deferred-voxel8", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, true, false, true},
             {"deferred-normal1", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, false, 1u, true},
-            {"deferred-normal2", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, false, 2u, true}
+            {"deferred-normal2", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, false, 2u, true},
+            {"wavefront-16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, false, false, false, 4u, false, true, false, false},
+            {"wavefront-fused16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, false, false, false, 4u, false, true, false, true},
+            {"wavefront-sorted16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, false, false, false, 4u, false, true, true, true},
+            {"wavefront-bvh8-16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, true, false, false, 4u, false, true, true, true}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -959,6 +972,9 @@ namespace renderer
             input.voxel_dda = test.voxel;
             input.direct_proposals = test.proposals;
             input.normal_lights = test.oriented;
+            input.wavefront = test.wave;
+            input.reorder = test.sort;
+            input.fused_wavefront = test.fused;
             input.deferred_direct = test.direct;
             input.deferred_indirect = test.spp;
             input.probe_spacing = test.spacing;
