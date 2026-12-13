@@ -245,7 +245,7 @@ namespace research
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         B4 _atlas,_scratch,_source,_metadata,_lut;
-        B4 _geometry_atlas,_geometry_scratch,_radiance_atlas,_bounce_atlas,_diffuse_atlas,_diffuse_low;
+        B4 _geometry_atlas,_geometry_scratch,_radiance_atlas,_bounce_atlas,_diffuse_atlas,_directional_atlas;
         lcompute::Buffer<U> _id_atlas,_id_scratch,_light_valid,_gi_valid,_lit_valid,_shadow_ready;
         lcompute::Buffer<float> _shadow_depth;
         B4 _source_params;
@@ -595,7 +595,7 @@ namespace research
                         .else_([&]{rgb=_radiance_atlas->read(raw).xyz();});
                     sum+=rgb*w;weights+=w;
                 }
-                _diffuse_low->write(i,make_float4(sum/max(weights,1e-8f),weights));
+                _directional_atlas->write(slot*DIFFUSE_TEXELS+i,make_float4(sum/max(weights,1e-8f),weights));
             });
             _convolve=_gpu.compile<1>([&](UInt slot,UInt unused){
                 UInt i=dispatch_id().x,face=i/(DIFFUSE_SIDE*DIFFUSE_SIDE),j=i%(DIFFUSE_SIDE*DIFFUSE_SIDE);
@@ -606,7 +606,7 @@ namespace research
                     UInt f=k/(DIFFUSE_SIDE*DIFFUSE_SIDE),q=k%(DIFFUSE_SIDE*DIFFUSE_SIDE);
                     auto d=direction(f,(cast<float>(q%DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f,
                         (cast<float>(q/DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f);
-                    auto v=_diffuse_low->read(k);
+                    auto v=_directional_atlas->read(slot*DIFFUSE_TEXELS+k);
                     Float w=max(dot(n,d),0.f)*v.w;
                     sum+=v.xyz()*w;weights+=w;
                 }
@@ -627,7 +627,7 @@ namespace research
                     auto g=_geometry_atlas->read(index);
                     auto p=center+raw_direction(i)*g.w;
                     auto gn=geometric_normal(id,g.xyz());
-                    auto [incident,known]=gather_cube(slot,p,g.xyz(),gn,4u,true,UInt(COUNT),true);
+                    auto [incident,known]=gather_cube(slot,p,g.xyz(),gn,4u,true,UInt(COUNT),true,true);
                     rgb=base+diffuse_color(id,p)*incident;
                 });
                 _bounce_atlas->write(index,make_float4(safe_radiance(rgb,make_float3(0.f)),1.f));
@@ -723,7 +723,7 @@ namespace research
         }
 
         // Independent source-space visibility. The sky is the original
-        // uniform environment integrated with six directional shadow maps.
+        // uniform environment integrated with twelve directional shadow maps.
         // No directional sun or artificial ambient source is introduced.
         lcompute::Float shadow_tap(lcompute::UInt map,lcompute::Float2 uv,lcompute::Float depth,lcompute::Float bias,lcompute::Float2 slopes)
         {
@@ -925,9 +925,34 @@ namespace research
             using namespace lcompute;using namespace probes;
             return sample(_diffuse_atlas,slot*DIFFUSE_TEXELS,UInt(DIFFUSE_SIDE),UInt(DIFFUSE_SIDE),n).xyz();
         }
+        // Low-frequency directional fallback. Box correction proposes a
+        // direction; actual depth and the captured surface orientation must
+        // be compatible with the receiver. This is not a visibility proof.
+        std::pair<lcompute::Float3,lcompute::Float> directional_fallback(lcompute::UInt slot,
+            lcompute::Float3 p,lcompute::Float3 n,lcompute::Float3 gn,lcompute::Float3 d,lcompute::Bool corrected)
+        {
+            using namespace lcompute;using namespace probes;
+            auto w=corrected_direction(slot,p,d,corrected);
+            UInt i=raw_index(w);
+            auto g=_geometry_atlas->read(slot*CAPTURE_TEXELS+i);
+            Float3 value=make_float3(0.f);Float valid=0.f;
+            // Do not infer visibility of the real sky from a probe miss.
+            if_(g.w>0.f,[&]{
+                auto q=_metadata->read(slot*3u).xyz()+raw_direction(i)*g.w;
+                auto delta=q-p;Float len=length(delta);
+                auto l=delta/max(len,1e-6f);
+                if_((len>ray_bias()*4.f)&(dot(n,l)>0.f)&(dot(gn,l)>0.f)&
+                    (dot(g.xyz(),-l)>0.f)&(dot(l,d)>.7f),[&]{
+                    value=sample(_directional_atlas,slot*DIFFUSE_TEXELS,UInt(DIFFUSE_SIDE),UInt(DIFFUSE_SIDE),w).xyz();
+                    valid=1.f;
+                });
+            });
+            return {value,valid};
+        }
+
         std::pair<lcompute::Float3,lcompute::Float> gather_cube(lcompute::UInt slot,lcompute::Float3 p,
             lcompute::Float3 n,lcompute::Float3 gn,U count,bool first,lcompute::UInt secondary,
-            lcompute::Bool use_fallback)
+            lcompute::Bool use_fallback,lcompute::Bool corrected)
         {
             using namespace lcompute;using namespace probes;
             Float3 sum=make_float3(0.f);
@@ -946,7 +971,11 @@ namespace research
                         });
                     }
                     sum+=rgb*known;
-                    known_count+=known;unknown+=1.f-known;
+                    known_count+=known;
+                    if_((known<.5f)&use_fallback,[&]{
+                        auto [value,valid]=directional_fallback(slot,p,n,gn,d,corrected);
+                        sum+=value*valid;unknown+=1.f-valid;
+                    });
                 });
             }
             if_(use_fallback&(unknown>0.f),[&]{
@@ -1005,7 +1034,7 @@ namespace research
             Float3 indirect=make_float3(0.f);Float coverage=0.f;
             if_(slot<COUNT,[&]{
                 if_(mode==9u,[&]{indirect=baseline(slot,n);}).else_([&]{
-                    auto [rgb,known]=gather_cube(slot,p,n,gn,diagnostic?12u:4u,false,secondary,mode!=12u);
+                    auto [rgb,known]=gather_cube(slot,p,n,gn,diagnostic?12u:4u,false,secondary,mode!=12u,corrected);
                     indirect=rgb;coverage=known;
                 });
             });
@@ -1673,7 +1702,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _source_params=gpu.create_buffer<F4>(_source_data.size());
             _bounce_atlas=gpu.create_buffer<F4>(COUNT*CAPTURE_TEXELS);
             _diffuse_atlas=gpu.create_buffer<F4>(COUNT*DIFFUSE_TEXELS);
-            _diffuse_low=gpu.create_buffer<F4>(DIFFUSE_TEXELS);
+            _directional_atlas=gpu.create_buffer<F4>(COUNT*DIFFUSE_TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
             _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
