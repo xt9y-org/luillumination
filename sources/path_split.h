@@ -33,7 +33,7 @@ namespace research
             auto *diagnostic = profile ? &stats : nullptr;
             UInt tile_width = (width + tile - 1u) / tile;
             UInt cache_offset = ((xy.y / tile) * tile_width + xy.x / tile) * primary_stride;
-            UInt hint = SoftwareScene::invalid;
+            UInt hint = SoftwareScene::invalid, shadow_hint = SoftwareScene::invalid;
 
             for (auto k : dynamic_range(count))
             {
@@ -58,7 +58,8 @@ namespace research
                     sum += scene.materials->read(material + 1u).xyz();
                     if_(max(albedo.x, max(albedo.y, albedo.z)) > 0.f, [&] {
                         if_(stage >= 1u, [&] {
-                            sum += albedo * probe_primary_direct(scene, point, normal, sample, direct_seed, spatial, diagnostic);
+                            sum += albedo * probe_primary_direct(scene, point, normal, sample, direct_seed, spatial, diagnostic,
+                                false, false, 4u, Bool(false), &shadow_hint);
                         });
                         if_(stage >= 2u, [&] {
                             sum += albedo * probe_indirect(scene, point, normal, sample, indirect_seed,
