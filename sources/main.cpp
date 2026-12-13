@@ -201,7 +201,9 @@ namespace renderer
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
     static bool FAST_RAW = true, PRIMARY_BEAMS = true;
     static int SAMPLE_GROUP_LIMIT = 4;
-    static bool SURFACE_PROBES = true, PROBE_RECONSTRUCT = true;
+    static bool SURFACE_PROBES = false, PROBE_RECONSTRUCT = true;
+    static bool SPLIT_PATH = true;
+    static int SPLIT_SPP = 8;
     static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
@@ -289,8 +291,18 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial light cache", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
-            if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
+            if (ImGui::Checkbox("Full-resolution split lighting", &SPLIT_PATH))
+            {
+                if (SPLIT_PATH) { SURFACE_PROBES = false; DENOISE = false; WAVEFRONT = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; PROFILE_RAYS = false; }
                 COMPARISON.measured = false;
+            }
+            if (SPLIT_PATH && ImGui::SliderInt("Split samples / pixel", &SPLIT_SPP, 1, 16))
+                COMPARISON.measured = false;
+            if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
+            {
+                if (SURFACE_PROBES) SPLIT_PATH = false;
+                COMPARISON.measured = false;
+            }
             if (SURFACE_PROBES)
             {
                 if (ImGui::SliderInt("Probe spacing (px)", &PROBE_SPACING, 2, 16))
@@ -404,7 +416,8 @@ namespace renderer
             static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
             HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW,
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
-            static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP)
+            static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
+            SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP)
         };
     }
 
@@ -551,8 +564,11 @@ namespace renderer
                     PROFILE_RAYS && i != 0 ? " (includes counters/readback)" : "");
                 if (i != 0)
                 {
+                    bool split_active = SPLIT_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
+                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE && !PROFILE_RAYS;
                     ImGui::Text("Software | %s | %.1f MiB scratch",
-                        SURFACE_PROBES && REFERENCE.depth == 3 ? "surface probes" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR")), experiment.algorithm->working_bytes() / 1048576.0);
+                        SURFACE_PROBES && REFERENCE.depth == 3 ? "surface probes" :
+                        (split_active ? "full-resolution split" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"))), experiment.algorithm->working_bytes() / 1048576.0);
                     if (SURFACE_PROBES && REFERENCE.depth == 3)
                         ImGui::Text("Probe spacing %d px | direct %d SPP", PROBE_SPACING, DIRECT_SPP);
                     else ImGui::Text("Sample groups: %u", experiment.algorithm->sample_groups());
@@ -560,7 +576,7 @@ namespace renderer
                     {
                         auto ms = experiment.algorithm->pass_times();
                         ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
-                        if (FAST_RAW && PRIMARY_BEAMS && !SURFACE_PROBES)
+                        if (FAST_RAW && PRIMARY_BEAMS && !SURFACE_PROBES && !split_active)
                             ImGui::Text("Primary beam rebuild %.2f ms | %u px tiles",
                                 experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
                         if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
@@ -826,7 +842,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -838,7 +854,10 @@ namespace renderer
             {"surface-8", false, 1u, false, 8u},
             {"surface-4-d4", false, 1u, false, 4u, 16u, 4u},
             {"surface-4-raw", false, 1u, false, 4u, 16u, 4u, false},
-            {"exact-2spp", false, 2u, false, 0u, 2u}
+            {"exact-2spp", false, 2u, false, 0u, 2u},
+            {"split-4", false, 4u, false, 0u, 4u, 2u, false, true},
+            {"split-8", false, 4u, false, 0u, 8u, 2u, false, true},
+            {"split-16", false, 4u, false, 0u, 16u, 2u, false, true}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -865,6 +884,8 @@ namespace renderer
             input.primary_beams = test.beams;
             input.group_limit = test.groups;
             input.surface_probes = test.spacing != 0u;
+            input.split_path = test.split;
+            input.split_spp = test.spp;
             input.probe_spacing = test.spacing;
             input.direct_spp = test.direct;
             input.probe_reconstruct = test.reconstruct;
