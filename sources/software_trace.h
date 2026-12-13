@@ -36,7 +36,8 @@ namespace research
     static auto trace_software(SoftwareScene &scene, lcompute::Float3 origin,
         lcompute::Float3 direction, lcompute::Float far_t, bool any_hit,
         lcompute::Bool profile, lcompute::UInt &path_rays, lcompute::UInt &shadow_rays,
-        lcompute::UInt &box_tests, lcompute::UInt &triangle_tests)
+        lcompute::UInt &box_tests, lcompute::UInt &triangle_tests,
+        lcompute::UInt candidate = 0xffffffffu)
     {
         using namespace lcompute;
         auto &tris = scene.vertices;
@@ -105,6 +106,12 @@ namespace research
                 });
             }
         };
+
+        // A previous sample may supply a triangle hint. A shadow hit is
+        // sufficient to terminate; closest-hit hints only tighten the interval.
+        if_(candidate != SoftwareScene::invalid, [&] {
+            test_leaf(SoftwareScene::leaf_bit | (1u << 24u) | candidate);
+        });
 
         // Four children are evaluated together, with no per-child loop or
         // dynamic local arrays. A packed mask trail stores pending siblings.
