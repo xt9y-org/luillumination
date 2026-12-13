@@ -225,7 +225,7 @@ namespace research
         lcompute::Shader1D<U, F3, F3> _box;
         lcompute::Shader1D<U> _remove;
         CaptureShader _capture, _raster_capture;
-        MainShader _main, _raster, _area_main, _area_raster;
+        MainShader _main, _raster, _area_main, _area_raster, _preview_main, _preview_raster;
         lcompute::Image<uint32_t> _primary_visibility, _cube_visibility;
         lcompute::DepthBuffer _primary_depth, _cube_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
@@ -545,6 +545,7 @@ namespace research
             compile_transport();
             _capture = make_capture(nullptr);
             _main = make_main(nullptr);
+            _preview_main = make_preview(nullptr);
         }
 
         // Direct-only version of main/reference.h's diffuse NEE estimator.
@@ -561,10 +562,6 @@ namespace research
             Float3 incoming = make_float3(0.f);
             Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
             auto origin = p + n * eps;
-            Float3 axis = make_float3(0.f, 1.f, 0.f);
-            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-            auto tangent = normalize(cross(axis, n));
-            auto bitangent = cross(n, tangent);
             const U nl = _scene.light_count;
             for (auto j : dynamic_range(samples))
             {
@@ -1100,7 +1097,7 @@ namespace research
                         if_(t >= 0.f, [&] { far_t = min(far_t, t); });
                     });
                 }
-                auto q = p + d * (min(far_t, max(_scene.extent, 1.f) * 2.f) + .05f);
+                auto q = p + d * (min(far_t, std::max(_scene.extent, 1.f) * 2.f) + .05f);
                 auto delta = q - center;
                 Float len = length(delta);
                 if_(len > 1e-5f, [&] {
@@ -1117,7 +1114,7 @@ namespace research
         }
 
         // Fast direct-light reuse is restricted to geometrically compatible
-        // samples. The fallback evaluates the actual source, never fake ambient.
+        // samples. The fallback only estimates sky and preserves emission.
         lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
             lcompute::Float3 p, lcompute::Float3 n, lcompute::Float environment)
         {
@@ -1400,6 +1397,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _primary_depth = _gpu.create_depth_buffer(DepthFormat::D32, resolution);
             _cube_depth = _gpu.create_depth_buffer(DepthFormat::D32, luisa::make_uint2(probes::SIDE));
             _raster = make_main(&_primary_visibility);
+            _preview_raster = make_preview(&_primary_visibility);
             _raster_capture = make_capture(&_cube_visibility);
         }
 
@@ -1501,7 +1499,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (visibility_buffer)
                 {
                     auto q = (*visibility_buffer)->read(xy);
-                    auto exact = resolved_hit(q.x, as<float>(q.y) * sqrt(1.f + u*u + v*v), center, d);
+                    auto exact = resolved_hit(q.x, as<float>(q.y) * sqrt(1.f + u*u + v*v), center, d, false);
                     t = exact.first; id = exact.second;
                 }
                 else
@@ -1543,6 +1541,52 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 1.f, .0001f, probes::SIDE, probes::SIDE);
             stream << _raster_capture(face, p, env, materials).dispatch(probes::SIDE * probes::SIDE);
             return true;
+        }
+
+        // Compile the original preview separately. The startup path does
+        // not inherit register pressure from any GI or debug shader branches.
+        MainShader make_preview(const lcompute::Image<uint32_t> *visibility_buffer)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
+                Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
+                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected,
+                UInt selected, UInt override_roughness, Float light_environment, Float gi_intensity) {
+                auto xy = dispatch_id().xy();
+                auto size = dispatch_size().xy();
+                Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
+                    make_float2(cast<float>(size.x), cast<float>(size.y));
+                Float sx = (2.f * uv.x - 1.f) * cast<float>(size.x) / cast<float>(size.y);
+                Float sy = 1.f - 2.f * uv.y;
+                auto d = normalize(forward + tan_fov * (sx * right + sy * up));
+                Float t = 1e30f;
+                UInt id = INVALID;
+                if (visibility_buffer)
+                {
+                    auto v = (*visibility_buffer)->read(xy);
+                    auto exact = resolved_hit(v.x, as<float>(v.y) / max(dot(d, forward), 1e-6f), eye, d, false);
+                    id = exact.second; t = exact.first;
+                }
+                else
+                {
+                    auto exact = trace(_scene, eye, d, 1e30f);
+                    t = exact.first; id = exact.second;
+                }
+                Float3 rgb = make_float3(environment);
+                if_(id != INVALID, [&] {
+                    auto p = eye + d * t;
+                    auto albedo = geometry_color(id, p, materials);
+                    rgb = albedo;
+                    if_(mode != 2u, [&] {
+                        auto n = normal(_scene, id, d);
+                        auto mat = _scene.triangles->read(id * 5u + 4u);
+                        Float rough = clamp(ite(override_roughness != 0u, roughness, mat.w), 0.f, 1.f);
+                        rgb = shade(id, p, n, d, albedo, environment, mirror, rough, mode, corrected != 0u);
+                    });
+                });
+                output.write(xy, make_float4(safe_radiance(rgb, make_float3(environment)), 1.f));
+            });
         }
 
         MainShader make_main(const lcompute::Image<uint32_t> *visibility_buffer, bool diagnostic = false)
@@ -2048,7 +2092,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             U mode = frame.reflection_mode;
             if (mode == 8u && ready_gi() == 0u) mode = 2u;
-            dispatch_view(stream, frame, output, shader, mode);
+            auto &view = mode <= 2u ? (raster ? _preview_raster : _preview_main) : shader;
+            dispatch_view(stream, frame, output, view, mode);
             return true;
         }
 
