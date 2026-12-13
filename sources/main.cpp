@@ -245,7 +245,7 @@ namespace renderer
         CAMERA->update();
 
         if (ImGui::IsKeyDown(ImGuiKey_Space) && !ImGui::GetIO().WantTextInput)
-            CAMERA->pos.y += CAMERA->radius * .35f * ImGui::GetIO().DeltaTime;
+            CAMERA->pos.y += CAMERA->radius * .35f * std::clamp(ImGui::GetIO().DeltaTime, 0.f, .1f);
 
         if (pos.x != CAMERA->pos.x || pos.y != CAMERA->pos.y ||
             pos.z != CAMERA->pos.z || yaw != CAMERA->yaw || pitch != CAMERA->pitch)
@@ -315,6 +315,8 @@ namespace renderer
             if (ImGui::Button("Full-resolution performance preset"))
             {
                 PERFORMANCE_ONLY = true; REFERENCE.paused = true; RUN_EXPERIMENTS = true;
+                RESPONSIVE_SPLIT = true;
+                if (INTERACTIVE) INTERACTIVE->cancel();
                 SELF_CHECK = SHOW_NANITE = PROFILE_RAYS = PROFILE = false;
                 WAVEFRONT = DENOISE = ADAPTIVE = SOLID_ANGLE = ENVIRONMENT_NEE = false;
                 DEFERRED_PATH = SURFACE_PROBES = false;
@@ -734,7 +736,8 @@ namespace renderer
                     {
                         ImGui::Text("Regions: %u / %u", INTERACTIVE->completed_regions(), INTERACTIVE->total_regions());
                         if (INTERACTIVE->frame_ms() > 0.)
-                            ImGui::Text("Last full-image build: %.1f ms (wall)", INTERACTIVE->frame_ms());
+                            ImGui::Text("Last full-image build: %.1f ms (%.2f images/s, approx.)",
+                                INTERACTIVE->frame_ms(), 1000. / INTERACTIVE->frame_ms());
                     }
                     if (experiment.valid)
                     {
@@ -1337,6 +1340,8 @@ int main(int argc, char **argv)
         renderer::INTERACTIVE = std::make_unique<research::InteractiveSplit>(init::GPU,
             *renderer::SOFTWARE_GEOMETRY, init::RESOLUTION);
 
+        renderer::GPU_PAUSED = init::env_uint("LUILLUMINATION_START_PAUSED", 0u, 0u, 1u) != 0u;
+
         while (!init::WINDOW->should_close())
         {
             init::WINDOW->prepare_frame();
@@ -1346,6 +1351,10 @@ int main(int argc, char **argv)
             renderer::imgui();
 
             init::WINDOW->render_frame();
+            // Bound queued work as well as dispatch size. At most one
+            // responsive region and its GUI presentation may be in flight.
+            // Never wait on an entire path-traced image in this mode.
+            if (renderer::RESPONSIVE_SPLIT || renderer::GPU_PAUSED) init::STREAM.synchronize();
             ++renderer::FRAME;
         }
 
