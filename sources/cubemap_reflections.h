@@ -248,6 +248,8 @@ namespace research
         B4 _geometry_atlas,_geometry_scratch,_radiance_atlas,_bounce_atlas,_diffuse_atlas,_diffuse_low;
         lcompute::Buffer<U> _id_atlas,_id_scratch,_light_valid,_gi_valid,_lit_valid,_shadow_ready;
         lcompute::Buffer<float> _shadow_depth;
+        B4 _source_params;
+        std::vector<F4> _source_data;
         lcompute::Shader1D<U,U> _copy_shadow;
         lcompute::Shader1D<U,F3,float> _relight;
         lcompute::Shader1D<U,F3,U,U> _feedback_pass;
@@ -740,7 +742,7 @@ namespace research
             }
             return value;
         }
-        lcompute::Float source_visibility(lcompute::Float3 source,lcompute::Float3 p,lcompute::Float3 gn,U index)
+        lcompute::Float source_visibility(lcompute::Float3 source,lcompute::Float3 p,lcompute::Float3 gn,lcompute::UInt index)
         {
             using namespace lcompute;using namespace probes;
             auto v=p+gn*ray_bias()-source;
@@ -776,8 +778,8 @@ namespace research
             auto gn=geometric_normal(id,n);
             if_(_shadow_ready->read(0u)!=0u,[&]{
                 Float sky=0.f,weight=0.f;
-                for(U k=0;k<SKY_MAPS;++k){
-                    auto f=constant(sky_axis(k,0)),r=constant(sky_axis(k,1)),u=constant(sky_axis(k,2));
+                for(auto k:dynamic_range(SKY_MAPS)){
+                    auto f=_source_params->read(k*3u).xyz(),r=_source_params->read(k*3u+1u).xyz(),u=_source_params->read(k*3u+2u).xyz();
                     auto l=-f;
                     Float w=max(dot(n,l),0.f);
                     weight+=w;
@@ -791,21 +793,25 @@ namespace research
                             if_(abs(den)>.05f,[&]{
                                 slopes=make_float2(-dot(gn,r),dot(gn,u))*(2.f*scene_radius()/float(SIDE))/den;
                             });
-                            vis=shadow_tap(UInt(k),uv,dot(v,f),max(ray_bias()*4.f,scene_radius()*.0005f),slopes);
+                            vis=shadow_tap(k,uv,dot(v,f),max(ray_bias()*4.f,scene_radius()*.0005f),slopes);
                         }else vis=ite(blocked(_scene,p+gn*ray_bias(),l,1e30f),0.f,1.f);
                         sky+=w*vis;
                     });
                 }
                 incoming+=make_float3(environment*sky/max(weight,1e-6f));
-                for(U k=0;k<_scene.direct_count;++k){
-                    auto source=constant(_scene.direct[k].position),sn=constant(_scene.direct[k].normal);
-                    auto flux=constant(_scene.direct[k].flux);
+                for(auto k:dynamic_range(_scene.direct_count)){
+                    UInt index=(SKY_MAPS+k)*3u;
+                    auto source=_source_params->read(index).xyz(),sn=_source_params->read(index+1u).xyz();
+                    auto sample=_source_params->read(index+2u);
+                    auto flux=sample.xyz();
                     auto d=source-p;
                     Float dist2=dot(d,d);
                     auto l=d/sqrt(max(dist2,1e-12f));
                     Float c=max(dot(n,l),0.f),e=abs(dot(sn,-l));
                     if_((dist2>ray_bias()*ray_bias())&(c>0.f)&(dot(gn,l)>0.f)&(e>0.f),[&]{
-                        incoming+=flux*(c*e*source_visibility(source,p,gn,k)/(PI*max(dist2,ray_bias()*ray_bias())));
+                        // The effective disk area regularizes the point quadrature in
+                        // the near field. It tends to the area integral at distance.
+                        incoming+=flux*(c*e*source_visibility(source,p,gn,k)/(PI*max(dist2+sample.w/PI,ray_bias()*ray_bias())));
                     });
                 }
             });
@@ -859,11 +865,11 @@ namespace research
                     UInt i=raw_index(q/len);
                     auto g=_geometry_atlas->read(slot*CAPTURE_TEXELS+i);
                     Float tolerance=max(ray_bias()*4.f,len*.003f);
-                    Bool free=(g.w<=0.f)|(len<g.w-tolerance);
+                    Bool free=(g.w<=0.f)|(len<g.w-tolerance)|((k==0u)&(abs(len-g.w)<=tolerance));
                     Bool behind=(g.w>0.f)&(len>g.w+tolerance);
                     if_(behind&was_free,[&]{
                         Float a=previous,b=t;
-                        for(U j=0;j<3u;++j){
+                        for(U j=0;j<5u;++j){
                             Float m=(a+b)*.5f;
                             auto v=p+d*m-center;Float l=length(v);
                             auto h=_geometry_atlas->read(slot*CAPTURE_TEXELS+raw_index(v/max(l,1e-6f)));
@@ -873,7 +879,23 @@ namespace research
                         UInt hit=raw_index(v/max(length(v),1e-6f));
                         UInt id=_id_atlas->read(slot*CAPTURE_TEXELS+hit);
                         Float exact=triangle_hit(id,p,d);
-                        if_((exact>=previous-ray_bias()*4.f)&(exact<=t+ray_bias()*4.f)&(exact>ray_bias()),[&]{
+                        Float lower=max(previous-ray_bias()*4.f,ray_bias()),upper=t+ray_bias()*4.f;
+                        // At a triangle boundary, the refined depth texel can
+                        // belong to an adjacent triangle. Try its immediate
+                        // angular neighbors before classifying it as unknown.
+                        if_((exact<lower)|(exact>upper),[&]{
+                            exact=-1.f;
+                            auto [face,uv]=coordinates(v/max(length(v),1e-6f));
+                            auto cell=floor((uv*.5f+.5f)*float(SIDE)-.5f);
+                            for(U j=0;j<4u;++j){
+                                Float x=cell.x+float(j&1u)+.5f,y=cell.y+float(j>>1u)+.5f;
+                                auto w=direction(face,x*2.f/float(SIDE)-1.f,y*2.f/float(SIDE)-1.f);
+                                UInt candidate=_id_atlas->read(slot*CAPTURE_TEXELS+raw_index(w));
+                                Float hit_t=triangle_hit(candidate,p,d);
+                                if_((hit_t>=lower)&(hit_t<=upper)&((exact<0.f)|(hit_t<exact)),[&]{exact=hit_t;});
+                            }
+                        });
+                        if_((exact>=lower)&(exact<=upper),[&]{
                             auto h=p+d*exact-center;
                             UInt raw=raw_index(h/max(length(h),1e-6f));
                             UInt idx=slot*CAPTURE_TEXELS+raw;
@@ -1254,11 +1276,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto exact = trace(_scene, center, d, 1e30f);
                     t = exact.first; id = exact.second;
                 }
-                Float3 rgb = make_float3(environment);
                 Float4 geometry = make_float4(0.f);
                 if_(id != INVALID, [&] {
                     auto p = center + t * d;
-                    rgb = geometry_color(id, p, materials);
                     geometry = make_float4(normal(_scene, id, d, p), t);
                 });
                 UInt index = face * SIDE * SIDE + i;
@@ -1346,10 +1366,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
                 Float3 rgb = make_float3(environment);
-                if_(((mode >= 3u) & (mode <= 6u)) | (mode == 11u), [&] {
+                if_(((mode>=3u)&(mode<=6u))|(mode==11u)|(mode==15u)|(mode==16u)|(mode==17u)|(mode==18u), [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
-                    if_(_metadata->read(selected * 3u).w > .5f, [&] {
+                    if_((_metadata->read(selected*3u).w>.5f)&(mode!=17u)&(mode!=18u), [&] {
                         Float2 cell = uv * make_float2(3.f, 2.f);
                         UInt face = min(cast<U>(cell.x), 2u) + 3u * min(cast<U>(cell.y), 1u);
                         Float2 q = (cell - floor(cell)) * 2.f - 1.f;
@@ -1375,6 +1395,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             if_(mode == 5u, [&] {
                                 rgb = ite(id == INVALID, make_float3(0.f), g.xyz() * .5f + .5f);
                             });
+                            if_((mode==15u)|(mode==16u),[&]{
+                                rgb=make_float3(0.f);
+                                if_(id!=INVALID,[&]{
+                                    auto p=_metadata->read(selected*3u).xyz()+raw_direction(index%CAPTURE_TEXELS)*g.w;
+                                    rgb=ite(mode==15u,base_color(_scene,id,p),geometry_color(id,p,0u));
+                                });
+                            });
                             if_(mode == 11u, [&] {
                                 rgb = make_float3(0.f);
                                 if_(_gi_valid->read(selected) != 0u, [&] {
@@ -1388,6 +1415,29 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                 });
                             });
                         });
+                    });
+                    if_((mode==17u)|(mode==18u),[&]{
+                        rgb=make_float3(0.f);
+                        if(_static_raster){
+                            if_(_shadow_ready->read(0u)!=0u,[&]{
+                                Float2 layout=ite(mode==18u,make_float2(4.f,3.f),make_float2(3.f,2.f));
+                                auto cell=uv*layout;
+                                UInt x=cast<U>(floor(cell.x)),y=cast<U>(floor(cell.y));
+                                UInt map=x+y*cast<U>(layout.x);
+                                Bool valid=mode==18u;
+                                if_(mode==17u,[&]{
+                                    if(_scene.direct_count>0u){
+                                        map+=SKY_MAPS+min(selected,_scene.direct_count-1u)*6u;
+                                        valid=true;
+                                    }
+                                });
+                                if_(valid,[&]{
+                                    auto pixel=clamp((cell-floor(cell))*float(SIDE),make_float2(0.f),make_float2(float(SIDE-1u)));
+                                    Float z=_shadow_depth->read(map*SIDE*SIDE+cast<U>(pixel.y)*SIDE+cast<U>(pixel.x));
+                                    rgb=make_float3(ite(z<1e29f,1.f/(1.f+z/max(scene_radius()*.1f,.1f)),0.f));
+                                });
+                            });
+                        }
                     });
                 }).else_([&] {
                     Float sx = (2.f * uv.x - 1.f) * cast<float>(size.x) / cast<float>(size.y);
@@ -1454,7 +1504,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if(!_initialized){
                 mark(Setup);
-                stream<<_clear().dispatch(COUNT)<<_build_lut().dispatch(64u*64u)
+                stream<<_source_params.copy_from(_source_data.data())<<_clear().dispatch(COUNT)<<_build_lut().dispatch(64u*64u)
                     <<_assign(0u,0u,1u).dispatch(std::max(_scene.mesh_count,1u));
                 _initialized=true;
                 begin(0u,frame.initial_probe,lo,hi,frame);
@@ -1610,6 +1660,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _light_valid=gpu.create_buffer<U>(COUNT);_gi_valid=gpu.create_buffer<U>(COUNT);
             _lit_valid=gpu.create_buffer<U>(COUNT);_shadow_ready=gpu.create_buffer<U>(1u);
             _shadow_depth=gpu.create_buffer<float>(SHADOW_MAPS*SIDE*SIDE);
+            _source_data.resize((SKY_MAPS+GpuScene::direct_samples)*3u);
+            for(U k=0;k<SKY_MAPS;++k)for(U a=0;a<3u;++a){
+                auto v=sky_axis(k,a);_source_data[k*3u+a]=luisa::make_float4(v.x,v.y,v.z,0.f);
+            }
+            for(U k=0;k<_scene.direct_count;++k){
+                const auto &v=_scene.direct[k];U i=(SKY_MAPS+k)*3u;
+                _source_data[i]=luisa::make_float4(v.position.x,v.position.y,v.position.z,0.f);
+                _source_data[i+1u]=luisa::make_float4(v.normal.x,v.normal.y,v.normal.z,0.f);
+                _source_data[i+2u]=luisa::make_float4(v.flux.x,v.flux.y,v.flux.z,v.area);
+            }
+            _source_params=gpu.create_buffer<F4>(_source_data.size());
             _bounce_atlas=gpu.create_buffer<F4>(COUNT*CAPTURE_TEXELS);
             _diffuse_atlas=gpu.create_buffer<F4>(COUNT*DIFFUSE_TEXELS);
             _diffuse_low=gpu.create_buffer<F4>(DIFFUSE_TEXELS);
@@ -1641,7 +1702,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(!_shadows_built)return float(_shadow_face)/float(SKY_MAPS+6u*_scene.direct_count);
             if(!_baking)return 1.f;
             if(_face<6u)return float(_face)/6.f;
-            if(_stage==3u)return float(_offset)/float(CAPTURE_TEXELS);
+            if(_stage==3u)return _gi_bounces==1u?1.f:float(_offset)/float(CAPTURE_TEXELS);
             if(_stage>=6u&&_level<LEVELS){
                 U w=SIDE>>_level;
                 return (float(_level-1u)+float(_offset)/float(6u*w*w))/float(LEVELS-1u);
@@ -1692,7 +1753,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             pace_update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
-            if (raster && (frame.reflection_mode < 3u || frame.reflection_mode > 6u) && frame.reflection_mode != 11u)
+            if (raster && (frame.reflection_mode < 3u || frame.reflection_mode > 6u) && frame.reflection_mode != 11u && frame.reflection_mode<15u)
             {
                 if (frame.profile_stages) stream.synchronize();
                 auto start = Clock::now();
