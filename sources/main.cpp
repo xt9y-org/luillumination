@@ -205,7 +205,8 @@ namespace renderer
     static bool SPLIT_PATH = true;
     static int SPLIT_SPP = 8;
     static bool DEFERRED_PATH = false, RADIANCE_CACHE = false, COMPACT_BVH = false, RASTER_PRIMARY = false, VOXEL_DDA = false;
-    static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2;
+    static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4;
+    static bool NORMAL_LIGHTS = false;
     static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
@@ -303,6 +304,10 @@ namespace renderer
                 if (ImGui::SliderInt("Deferred direct SPP", &DEFERRED_DIRECT, 1, 16))
                     COMPARISON.measured = false;
                 if (ImGui::SliderInt("Deferred indirect SPP", &DEFERRED_INDIRECT, 1, 16))
+                    COMPARISON.measured = false;
+                if (ImGui::SliderInt("Direct light proposals / sample", &DIRECT_PROPOSALS, 1, 4))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Normal-aware primary emitters", &NORMAL_LIGHTS))
                     COMPARISON.measured = false;
                 if (ImGui::Checkbox("Tile raster primary visibility", &RASTER_PRIMARY))
                     COMPARISON.measured = false;
@@ -441,7 +446,7 @@ namespace renderer
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
             SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
-            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS
         };
     }
 
@@ -877,7 +882,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -906,7 +911,9 @@ namespace renderer
             {"deferred-raster", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, true},
             {"deferred-raster-move", true, 1u, true, 0u, 2u, 2u, false, false, 3u, true, false, false, true},
             {"deferred-voxel", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, true},
-            {"deferred-voxel8", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, true, false, true}
+            {"deferred-voxel8", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, true, false, true},
+            {"deferred-normal1", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, false, 1u, true},
+            {"deferred-normal2", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false, false, false, false, 2u, true}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -944,6 +951,8 @@ namespace renderer
             input.compact_bvh = test.compact;
             input.raster_primary = test.raster;
             input.voxel_dda = test.voxel;
+            input.direct_proposals = test.proposals;
+            input.normal_lights = test.oriented;
             input.deferred_direct = test.direct;
             input.deferred_indirect = test.spp;
             input.probe_spacing = test.spacing;
