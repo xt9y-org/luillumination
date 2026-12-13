@@ -15,6 +15,7 @@ namespace research
         lcompute::Buffer<uint32_t> lights;
         uint32_t node_count{}, light_count{}, material_count{};
         float extent{};
+        luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
@@ -53,6 +54,8 @@ namespace research
             material_count = static_cast<uint32_t>(geometry.materials.size());
             if (m.empty()) m.resize(2);
             materials = gpu.create_buffer<luisa::float4>(m.size());
+            scene_min = luisa::make_float3(geometry.lo[0], geometry.lo[1], geometry.lo[2]);
+            scene_max = luisa::make_float3(geometry.hi[0], geometry.hi[1], geometry.hi[2]);
             extent = std::max({geometry.hi[0] - geometry.lo[0],
                 geometry.hi[1] - geometry.lo[1], geometry.hi[2] - geometry.lo[2]});
 
