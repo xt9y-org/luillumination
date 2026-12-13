@@ -204,7 +204,8 @@ namespace renderer
     static int SAMPLE_GROUP_LIMIT = 4;
     static bool SURFACE_PROBES = false, PROBE_RECONSTRUCT = true;
     static bool SPLIT_PATH = true;
-    static int SPLIT_SPP = 8;
+    static int SPLIT_SPP = 16;
+    static bool PERFORMANCE_ONLY = false;
     static bool DEFERRED_PATH = false, RADIANCE_CACHE = false, COMPACT_BVH = false, RASTER_PRIMARY = false, VOXEL_DDA = false;
     static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4;
     static bool NORMAL_LIGHTS = false;
@@ -277,6 +278,15 @@ namespace renderer
             if (UNSUPPORTED)
                 ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
 
+            if (ImGui::Checkbox("Candidate-only performance mode", &PERFORMANCE_ONLY))
+            {
+                if (PERFORMANCE_ONLY)
+                {
+                    REFERENCE.paused = true; SELF_CHECK = false; SHOW_NANITE = false;
+                    PROFILE_RAYS = false; PROFILE = false; RUN_EXPERIMENTS = true;
+                }
+                SMOOTHED_MS = 0.f;
+            }
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
             ImGui::Checkbox("Run realtime path tracer", &RUN_EXPERIMENTS);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
@@ -292,12 +302,12 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial denoising (no history)", &DENOISE))
             {
-                if (DENOISE) WAVEFRONT = false;
+                if (DENOISE) { WAVEFRONT = false; SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
                 COMPARISON.measured = false;
             }
             if (ImGui::Checkbox("Compact wavefront (raw only)", &WAVEFRONT))
             {
-                if (WAVEFRONT) { DENOISE = false; ADAPTIVE = false; }
+                if (WAVEFRONT) { DENOISE = false; ADAPTIVE = false; SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
                 COMPARISON.measured = false;
             }
             if (WAVEFRONT)
@@ -349,7 +359,7 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
             {
-                if (SURFACE_PROBES) { SPLIT_PATH = false; DEFERRED_PATH = false; }
+                if (SURFACE_PROBES) { SPLIT_PATH = false; DEFERRED_PATH = false; WAVEFRONT = false; DENOISE = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; }
                 COMPARISON.measured = false;
             }
             if (SURFACE_PROBES)
@@ -378,12 +388,18 @@ namespace renderer
                 }
             }
             if (ImGui::Checkbox("Solid-angle emitter sampling", &SOLID_ANGLE))
+            {
+                if (SOLID_ANGLE) { SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
                 COMPARISON.measured = false;
+            }
             if (ImGui::Checkbox("Environment NEE", &ENVIRONMENT_NEE))
+            {
+                if (ENVIRONMENT_NEE) { SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
                 COMPARISON.measured = false;
+            }
             if (ImGui::Checkbox("Adaptive SPP budget (independent pilot)", &ADAPTIVE))
             {
-                if (ADAPTIVE) WAVEFRONT = false;
+                if (ADAPTIVE) { WAVEFRONT = false; SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
                 COMPARISON.measured = false;
             }
             if (ImGui::Checkbox("Dynamic frame-time budget", &DYNAMIC_BUDGET))
@@ -404,7 +420,11 @@ namespace renderer
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
             changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
             changed |= ImGui::Button("Reset reference and experiment");
-            if (changed) reset();
+            if (changed)
+            {
+                if (REFERENCE.depth != 3) { SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
+                reset();
+            }
 
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
@@ -427,6 +447,11 @@ namespace renderer
     {
         update_camera();
         controls();
+        if (PERFORMANCE_ONLY)
+        {
+            REFERENCE.paused = true; SELF_CHECK = false; SHOW_NANITE = false;
+            PROFILE_RAYS = false; PROFILE = false;
+        }
         if (!DYNAMIC_BUDGET)
         {
             ACTIVE_SPP = CANDIDATE_SPP;
@@ -1075,10 +1100,9 @@ namespace renderer
     static void imgui()
     {
         CAMERA_HOVERED = false;
-        reference();
+        if (!PERFORMANCE_ONLY) reference();
         experiments();
-        error();
-        nanite();
+        if (!PERFORMANCE_ONLY) { error(); nanite(); }
     }
 }
 
