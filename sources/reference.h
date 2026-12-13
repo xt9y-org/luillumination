@@ -22,7 +22,7 @@ namespace research
         lcompute::Buffer<luisa::uint4> nodes, texture_info;
         lcompute::Buffer<luisa::float4> triangle_uv;
         lcompute::Buffer<uint32_t> texture_pixels;
-        uint32_t texture_count = 0u;
+        uint32_t texture_count = 0u, mesh_count = 0u;
         lcompute::Buffer<uint32_t> lights;
         uint32_t node_count{}, light_count{}, material_count{};
         float extent{};
@@ -114,13 +114,15 @@ namespace research
                 material_textures[i] = id;
                 loaded_textures.emplace(std::move(key), id);
             }
+            mesh_count = geometry.mesh_count;
             texture_count = uint32_t(texture_desc.size());
             if (texture_count) uv.reserve(geometry.triangles.size() * 2u);
             t.reserve(geometry.triangles.size() * 5);
 
             for (const auto &triangle : geometry.triangles)
             {
-                t.push_back(pack(triangle.a));
+                // Stable mesh identity survives the BVH triangle reorder.
+                t.push_back(pack(triangle.a, float(triangle.mesh_id)));
                 t.push_back(pack(sub(triangle.b, triangle.a)));
                 t.push_back(pack(sub(triangle.c, triangle.a)));
                 t.push_back(pack(triangle.color, triangle.metallic));
