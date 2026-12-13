@@ -1,0 +1,273 @@
+#pragma once
+
+#include "sources/path_split.h"
+
+namespace research
+{
+    // Reflected radiance leaving the exact secondary surface, excluding its
+    // own emission (already estimated by primary direct light sampling).
+    static lcompute::Float3 secondary_radiance(SoftwareScene &scene,
+        lcompute::Float3 p, lcompute::Float3 n, lcompute::UInt id,
+        lcompute::UInt sample, lcompute::UInt seed, lcompute::Float environment,
+        lcompute::Bool spatial, TraceStats *stats = nullptr)
+    {
+        using namespace lcompute;
+        auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
+        Float3 result = make_float3(0.f);
+        if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
+            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats);
+            auto d = sample_cosine(n, sample_dimension(scene.directions, sample, 6u, seed),
+                sample_dimension(scene.directions, sample, 7u, seed));
+            auto o = offset_ray(p, n);
+            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, stats);
+            Float3 incoming = make_float3(environment);
+            if_(hit != SoftwareScene::invalid, [&] {
+                auto p2 = o + d * t;
+                Float3 n2 = scene.normals->read(hit).xyz();
+                if_(dot(n2, d) > 0.f, [&] { n2 = -n2; });
+                UInt mat = scene.material_ids->read(hit) * 2u;
+                auto le = scene.materials->read(mat + 1u).xyz();
+                incoming = make_float3(0.f);
+                if_(dot(le, make_float3(1.f)) > 0.f, [&] {
+                    Float pdf = 0.f;
+                    if (scene.light_count)
+                        pdf = light_selection_pdf(scene, hit, p, spatial) *
+                            emitter_pdf(scene, hit, p, p2, Bool(false));
+                    incoming += le * probe_mis(max(dot(n, d), 0.f) * .31830988618f, pdf);
+                });
+                auto c = scene.materials->read(mat).xyz();
+                if_(max(c.x, max(c.y, c.z)) > 0.f, [&] {
+                    incoming += c * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats);
+                });
+            });
+            result = color * (direct + incoming);
+        });
+        return result;
+    }
+
+    // One fresh jittered primary sample per pixel, reused only within the
+    // frame. Lighting is evaluated at that exact hit, not screen-space probes.
+    // Optional cache approximates ONLY continuation after a secondary hit.
+    class DeferredPath
+    {
+        using F3 = luisa::float3;
+        using F4 = luisa::float4;
+        using U4 = luisa::uint4;
+        using Image = lcompute::Image<float>;
+        static constexpr uint32_t capacity = 65536u;
+        static constexpr uint32_t update_budget = 8192u;
+
+        Image position, normal;
+        lcompute::Buffer<U4> keys, request_keys;
+        lcompute::Buffer<F4> values, requests;
+        lcompute::Buffer<uint32_t> owners;
+        lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool> visibility;
+        lcompute::Shader2D<Image, uint32_t, uint32_t, bool> direct;
+        lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t> indirect;
+        lcompute::Shader1D<bool> clear;
+        lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
+        luisa::uint2 size;
+        float cell;
+        bool initialized = false, previous_spatial = false;
+        float previous_environment = 0.f;
+        uint32_t update_cursor = 0u;
+
+    public:
+        std::array<double, 4> timings{};
+        DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
+            lcompute::Buffer<uint32_t> &beam_cache)
+            : size(resolution)
+        {
+            using namespace lcompute;
+            position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
+            normal = gpu.create_image<float>(PixelStorage::FLOAT4, size);
+            size_t pixels = size_t(size.x) * size.y;
+            keys = gpu.create_buffer<U4>(capacity);
+            values = gpu.create_buffer<F4>(capacity);
+            owners = gpu.create_buffer<uint32_t>(capacity);
+            request_keys = gpu.create_buffer<U4>(pixels);
+            requests = gpu.create_buffer<F4>(pixels);
+            // Small, fixed world-space cells. Triangle and side form part of
+            // the key so adjacent unrelated surfaces cannot share entries.
+            auto lo = scene.light_grid_min;
+            auto ext = scene.light_grid_scale;
+            float diagonal2 = 0.f;
+            for (int i = 0; i < 3; ++i) {
+                float e = float(scene.light_grid_dim) / std::max(ext[i], 1e-12f);
+                diagonal2 += e * e;
+            }
+            cell = std::max(std::sqrt(diagonal2) / 2048.f, 1e-4f);
+            const float inv_cell = 1.f / cell;
+            auto key_for = [inv_cell, &scene](Float3 p, UInt id, Float3 n) {
+                UInt side = select(0u, 0x80000000u, dot(n, scene.normals->read(id).xyz()) < 0.f);
+                return make_uint4(as<uint32_t>(cast<int>(floor(p.x * inv_cell))),
+                    as<uint32_t>(cast<int>(floor(p.y * inv_cell))),
+                    as<uint32_t>(cast<int>(floor(p.z * inv_cell))), id | side);
+            };
+            auto slot_for = [](UInt4 k) {
+                return sample_hash(k.x ^ sample_hash(k.y) ^ sample_hash(k.z) ^ sample_hash(k.w)) & (capacity - 1u);
+            };
+            auto equal = [](UInt4 a, UInt4 b) {
+                return (a.x == b.x) & (a.y == b.y) & (a.z == b.z) & (a.w == b.w);
+            };
+            visibility = gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
+                Float3 right, Float3 up, Float tan_fov, UInt seed, UInt tile, Bool beams) {
+                auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
+                UInt pixel = xy.y * wh.x + xy.x;
+                UInt hash = sample_hash(pixel) ^ seed;
+                Float jx = sample_dimension(scene.directions, 0u, 0u, hash);
+                Float jy = sample_dimension(scene.directions, 0u, 1u, hash);
+                Float sx = (2.f * (cast<float>(xy.x) + jx) - cast<float>(wh.x)) / cast<float>(wh.y);
+                Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(wh.y);
+                auto ray = normalize(forward + tan_fov * (sx * right + sy * up));
+                UInt offset = ((xy.y / tile) * ((wh.x + tile - 1u) / tile) + xy.x / tile) * primary_stride;
+                TraceStats s;
+                auto [t, id] = trace_software(scene, camera, ray, 1e30f, false, Bool(false),
+                    s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams);
+                Float4 P = make_float4(0.f), N = make_float4(0.f);
+                Float3 L = make_float3(0.f);
+                if_(id != SoftwareScene::invalid, [&] {
+                    Float3 n = scene.normals->read(id).xyz();
+                    if_(dot(n, ray) > 0.f, [&] { n = -n; });
+                    P = make_float4(camera + ray * t, cast<float>(id + 1u));
+                    N = make_float4(n, t);
+                    L = scene.materials->read(scene.material_ids->read(id) * 2u + 1u).xyz();
+                });
+                position->write(xy, P); normal->write(xy, N);
+                output.write(xy, make_float4(L, 1.f));
+            });
+            direct = gpu.compile<2>([&](ImageFloat output, UInt spp, UInt seed, Bool spatial) {
+                auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
+                auto p = position->read(xy);
+                if_(p.w > 0.f, [&] {
+                    UInt id = cast<uint32_t>(p.w) - 1u;
+                    auto a = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
+                    if_(max(a.x, max(a.y, a.z)) > 0.f, [&] {
+                        auto n = normal->read(xy).xyz();
+                        UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
+                        Float3 sum = make_float3(0.f);
+                        for (auto i : dynamic_range(spp))
+                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial);
+                        output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
+                    });
+                });
+            });
+            indirect = gpu.compile<2>([&, key_for, slot_for, equal](ImageFloat output, UInt spp, UInt seed,
+                Float environment, Bool spatial, Bool cache, UInt cursor) {
+                auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
+                auto p = position->read(xy);
+                UInt pixel = xy.y * wh.x + xy.x;
+                if_(p.w == 0.f, [&] {
+                    output.write(xy, make_float4(make_float3(environment), 1.f));
+                }).else_([&] {
+                    UInt id = cast<uint32_t>(p.w) - 1u;
+                    auto a = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
+                    if_(max(a.x, max(a.y, a.z)) > 0.f, [&] {
+                        auto n = normal->read(xy).xyz();
+                        UInt h = sample_hash(pixel) ^ seed ^ 0x9e3779b9u;
+                        Float3 sum = make_float3(0.f);
+                        for (auto i : dynamic_range(spp))
+                        {
+                            auto d = sample_cosine(n, sample_dimension(scene.directions, i, 0u, h),
+                                sample_dimension(scene.directions, i, 1u, h));
+                            auto o = offset_ray(p.xyz(), n);
+                            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false);
+                            if_(hit == SoftwareScene::invalid, [&] { sum += make_float3(environment); })
+                                .else_([&] {
+                                    auto q = o + d * t;
+                                    Float3 qn = scene.normals->read(hit).xyz();
+                                    if_(dot(qn, d) > 0.f, [&] { qn = -qn; });
+                                    Bool found = false;
+                                    if_(cache, [&] {
+                                        auto key = key_for(q, hit, qn);
+                                        UInt slot = slot_for(key);
+                                        auto value = values->read(slot);
+                                        if_((value.w >= 16.f) & equal(keys->read(slot), key), [&] {
+                                            sum += value.xyz(); found = true;
+                                        });
+                                        // One request per pixel, unique owner per slot.
+                                        if_((i == 0u) & (((slot - cursor) & (capacity - 1u)) < update_budget), [&] {
+                                            request_keys->write(pixel, key);
+                                            requests->write(pixel, make_float4(q, 0.f));
+                                            owners->atomic(slot).fetch_min(pixel);
+                                        });
+                                    });
+                                    if_(!found, [&] {
+                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial);
+                                    });
+                                });
+                        }
+                        output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
+                    });
+                });
+            });
+            clear = gpu.compile<1>([&](Bool invalidate) {
+                UInt i = dispatch_id().x;
+                owners->write(i, SoftwareScene::invalid);
+                if_(invalidate, [&] {
+                    values->write(i, make_float4(0.f));
+                    keys->write(i, make_uint4(SoftwareScene::invalid));
+                });
+            });
+            update = gpu.compile<1>([&, equal](UInt cursor, UInt seed, Float environment, Bool spatial) {
+                UInt slot = (cursor + dispatch_id().x) & (capacity - 1u);
+                UInt pixel = owners->read(slot);
+                if_(pixel != SoftwareScene::invalid, [&] {
+                    auto key = request_keys->read(pixel);
+                    auto p = requests->read(pixel).xyz();
+                    UInt id = key.w & 0x7fffffffu;
+                    Float3 n = scene.normals->read(id).xyz();
+                    if_((key.w & 0x80000000u) != 0u, [&] { n = -n; });
+                    UInt h = sample_hash(slot ^ seed ^ 0x243f6a88u);
+                    Float3 sum = make_float3(0.f);
+                    for (auto i : dynamic_range(4u))
+                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial);
+                    auto old = values->read(slot);
+                    Float count = 0.f;
+                    if_(equal(key, keys->read(slot)), [&] { count = min(old.w, 60.f); });
+                    values->write(slot, make_float4((old.xyz() * count + sum) / (count + 4.f), count + 4.f));
+                    keys->write(slot, key);
+                });
+            });
+        }
+
+        size_t bytes() const
+        {
+            return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4)) +
+                size_t(capacity) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t));
+        }
+        void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
+            float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
+            uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile)
+        {
+            timings = {};
+            auto start = std::chrono::steady_clock::now();
+            auto finish = [&](size_t i) {
+                if (!profile) return;
+                stream.synchronize();
+                auto now = std::chrono::steady_clock::now();
+                timings[i] = std::chrono::duration<double, std::milli>(now - start).count();
+                start = now;
+            };
+            stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams).dispatch(size);
+            finish(0);
+            stream << direct(output, direct_spp, seed, spatial).dispatch(size);
+            finish(1);
+            if (cache)
+            {
+                bool reset = !initialized || previous_environment != environment || previous_spatial != spatial;
+                stream << clear(reset).dispatch(capacity);
+                initialized = true; previous_environment = environment; previous_spatial = spatial;
+            }
+            else initialized = false;
+            stream << indirect(output, indirect_spp, seed, environment, spatial, cache, update_cursor).dispatch(size);
+            finish(2);
+            if (cache)
+            {
+                stream << update(update_cursor, seed, environment, spatial).dispatch(update_budget);
+                update_cursor = (update_cursor + update_budget) & (capacity - 1u);
+            }
+            finish(3);
+        }
+    };
+}
