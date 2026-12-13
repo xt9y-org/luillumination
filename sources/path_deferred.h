@@ -67,7 +67,7 @@ namespace research
         lcompute::Buffer<float> variance;
         lcompute::Buffer<luisa::uint2> cache_stats;
         lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool, bool> visibility;
-        lcompute::Shader2D<Image, uint32_t, uint32_t, bool, uint32_t, bool> direct;
+        lcompute::Shader2D<Image, uint32_t, uint32_t, bool, uint32_t, bool, bool> direct;
         lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t, bool> indirect;
         lcompute::Shader1D<bool> clear;
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
@@ -217,7 +217,7 @@ namespace research
                 position->write(xy, P); normal->write(xy, N);
                 output.write(xy, make_float4(L, 1.f));
             });
-            direct = gpu.compile<2>([&](ImageFloat output, UInt spp, UInt seed, Bool spatial, UInt proposals, Bool oriented) {
+            direct = gpu.compile<2>([&](ImageFloat output, UInt spp, UInt seed, Bool spatial, UInt proposals, Bool oriented, Bool adaptive) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 auto p = position->read(xy);
                 if_(p.w > 0.f, [&] {
@@ -227,10 +227,28 @@ namespace research
                         auto n = normal->read(xy).xyz();
                         UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
                         Float3 sum = make_float3(0.f);
-                        UInt hint = SoftwareScene::invalid;
-                        for (auto i : dynamic_range(spp))
+                        UInt hint = SoftwareScene::invalid, count = spp;
+                        // Independent pilot samples determine the production
+                        // budget; they are never included in the estimate.
+                        if_(adaptive & (spp >= 8u), [&] {
+                            UInt pilot_seed = sample_hash(h ^ 0x7f4a7c15u);
+                            auto x = probe_primary_direct(scene, p.xyz(), n, 0u, pilot_seed, spatial,
+                                nullptr, compact, voxel, proposals, oriented, &hint);
+                            auto y = probe_primary_direct(scene, p.xyz(), n, 1u, pilot_seed, spatial,
+                                nullptr, compact, voxel, proposals, oriented, &hint);
+                            auto luma = make_float3(.2126f, .7152f, .0722f);
+                            Float l0 = dot(x, luma), l1 = dot(y, luma);
+                            Float variation = abs(l0 - l1) / max(l0 + l1, 1e-8f);
+                            // All-zero pilots can mean missed emitters: retain
+                            // the maximum budget rather than assume darkness.
+                            if_(l0 + l1 > 1e-6f, [&] {
+                                count = max(4u, min(spp, cast<uint32_t>(ceil(cast<float>(spp) *
+                                    clamp(.25f + variation * 1.5f, .25f, 1.f)))));
+                            });
+                        });
+                        for (auto i : dynamic_range(count))
                             sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel, proposals, oriented, &hint);
-                        output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
+                        output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(count), 1.f));
                     });
                 });
             });
@@ -352,7 +370,7 @@ namespace research
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
             uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile,
-            bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented)
+            bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented, bool adaptive)
         {
             timings = {}; hit_miss = {};
             report = report && cache;
@@ -372,7 +390,7 @@ namespace research
             }
             stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams, raster).dispatch(size);
             finish(0);
-            stream << direct(output, direct_spp, seed, spatial, proposals, oriented).dispatch(size);
+            stream << direct(output, direct_spp, seed, spatial, proposals, oriented, adaptive).dispatch(size);
             finish(1);
             if (cache)
             {
