@@ -38,10 +38,20 @@ struct Camera {
         const float scene_radius = std::sqrt(dot3(hi-lo, hi-lo)) * .5f;
         radius = std::max(std::min(scene_radius, 32.f), .01f);
 
-        pos = center + luisa::make_float3(
-            0.f, radius * .1f, radius * 1.6f
-        );
+        reset_spawn();
+    }
 
+    void reset_spawn()
+    {
+        pos = luisa::make_float3(-.590f, 11.323f, -.993f);
+        yaw = -1.768f;
+        pitch = -.746f;
+    }
+
+    void frame_scene()
+    {
+        pos = center + luisa::make_float3(0.f, radius * .1f, radius * 1.6f);
+        yaw = 0.f;
         pitch = -std::atan2(.1f, 1.6f);
     }
 
