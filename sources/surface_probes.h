@@ -118,10 +118,11 @@ namespace research
     {
         using Image = lcompute::Image<float>;
         using F3 = luisa::float3;
-        Image position, normal, albedo, direct, probe_position, probe_normal, indirect;
-        lcompute::Shader2D<F3, F3, F3, F3, float, uint32_t, uint32_t, float, bool> primary;
+        Image position, normal, probe_position, probe_normal, indirect;
+        lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, float, bool> primary;
         lcompute::Shader2D<uint32_t, uint32_t, uint32_t, float, bool> gather;
-        lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, uint32_t> resolve;
+        lcompute::Shader2D<Image, uint32_t> resolve;
+        lcompute::Shader2D<Image, uint32_t, float, bool, uint32_t> fallback;
         luisa::uint2 size, grid;
         uint32_t spacing;
 
@@ -132,10 +133,10 @@ namespace research
         {
             using namespace lcompute;
             auto image = [&](luisa::uint2 s) { return gpu.create_image<float>(PixelStorage::FLOAT4, s); };
-            position = image(size); normal = image(size); albedo = image(size); direct = image(size);
+            position = image(size); normal = image(size);
             probe_position = image(grid); probe_normal = image(grid); indirect = image(grid);
 
-            primary = gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right,
+            primary = gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward, Float3 right,
                 Float3 up, Float tan_fov, UInt spp, UInt seed, Float environment, Bool spatial) {
                 set_block_size(8u, 8u, 1u);
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
@@ -143,7 +144,7 @@ namespace research
                 Float sy = 1.f - 2.f * (cast<float>(xy.y) + .5f) / cast<float>(wh.y);
                 auto ray = normalize(forward + tan_fov * (sx * right + sy * up));
                 auto [t, id] = probe_trace(scene, camera, ray, 1e30f, false);
-                Float4 P = make_float4(0.f), N = make_float4(0.f), A = make_float4(0.f);
+                Float4 P = make_float4(0.f), N = make_float4(0.f);
                 Float3 L = make_float3(environment);
                 if_(id != SoftwareScene::invalid, [&] {
                     auto p = camera + t * ray;
@@ -159,11 +160,11 @@ namespace research
                             sum += probe_direct(scene, p, n, i, 0u, pixel_seed, spatial, false);
                     });
                     L += color * sum / cast<float>(spp);
-                    P = make_float4(p, 1.f); N = make_float4(n, t);
-                    A = make_float4(color, 1.f);
+                    // Material index + 1 is exactly representable for the scene limit.
+                    P = make_float4(p, cast<float>(mat / 2u + 1u)); N = make_float4(n, t);
                 });
-                position->write(xy, P); normal->write(xy, N); albedo->write(xy, A);
-                direct->write(xy, make_float4(L, 1.f));
+                position->write(xy, P); normal->write(xy, N);
+                output.write(xy, make_float4(L, 1.f));
             });
 
             const auto full = size;
@@ -182,13 +183,13 @@ namespace research
             });
 
             const auto small = grid;
-            resolve = gpu.compile<2>([&, small](ImageFloat output, UInt step, UInt seed,
-                Float environment, Bool spatial, UInt fallback_spp) {
+            resolve = gpu.compile<2>([&, small](ImageFloat output, UInt step) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 auto p = position->read(xy), n = normal->read(xy);
-                auto a = albedo->read(xy).xyz();
-                Float3 L = direct->read(xy).xyz();
-                if_((p.w > .5f) & (max(a.x, max(a.y, a.z)) > 0.f), [&] {
+                Float3 L = output.read(xy).xyz();
+                Float complete = 1.f;
+                if_(p.w > .5f, [&] {
+                    auto a = scene.materials->read((cast<uint32_t>(p.w) - 1u) * 2u).xyz();
                     Float2 g = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) -
                         cast<float>(step / 2u)) / cast<float>(step);
                     Int gx = cast<int>(floor(g.x)), gy = cast<int>(floor(g.y));
@@ -218,31 +219,43 @@ namespace research
                     }
                     if_(weight > .015f, [&] { L += a * sum / weight; })
                         .else_([&] {
-                            // Never borrow irradiance from a different surface.
-                            // Thin/disoccluded geometry gets independent paths.
-                            UInt local_seed = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x9e3779b9u;
-                            Float3 fallback = make_float3(0.f);
-                            for (auto i : dynamic_range(fallback_spp))
-                                fallback += probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
-                            L += a * fallback / cast<float>(fallback_spp);
+                            if_(max(a.x, max(a.y, a.z)) > 0.f, [&] { complete = 0.f; });
                         });
                 });
-                output.write(xy, make_float4(L, 1.f));
+                // Keep the large tracing kernel out of this lightweight resolve.
+                // Alpha is a private fallback marker, restored to 1 in the next pass.
+                output.write(xy, make_float4(L, complete));
+            });
+
+            fallback = gpu.compile<2>([&](ImageFloat output, UInt seed,
+                Float environment, Bool spatial, UInt spp) {
+                auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
+                auto base = output.read(xy);
+                if_(base.w < .5f, [&] {
+                    auto p = position->read(xy), n = normal->read(xy);
+                    auto a = scene.materials->read((cast<uint32_t>(p.w) - 1u) * 2u).xyz();
+                    UInt local_seed = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x9e3779b9u;
+                    Float3 sum = make_float3(0.f);
+                    for (auto i : dynamic_range(spp))
+                        sum += probe_indirect(scene, p.xyz(), n.xyz(), i, local_seed, environment, spatial);
+                    output.write(xy, make_float4(base.xyz() + a * sum / cast<float>(spp), 1.f));
+                });
             });
         }
 
         uint32_t step() const { return spacing; }
-        size_t bytes() const { return (size_t(size.x) * size.y * 4u +
+        size_t bytes() const { return (size_t(size.x) * size.y * 2u +
             size_t(grid.x) * grid.y * 3u) * sizeof(luisa::float4); }
 
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward,
             F3 right, F3 up, float tan_fov, uint32_t spp, uint32_t seed,
             float environment, bool spatial, uint32_t direct_spp)
         {
-            stream << primary(camera, forward, right, up, tan_fov, direct_spp, seed,
+            stream << primary(output, camera, forward, right, up, tan_fov, direct_spp, seed,
                 environment, spatial).dispatch(size)
                 << gather(spacing, spp, seed, environment, spatial).dispatch(grid)
-                << resolve(output, spacing, seed, environment, spatial, 2u).dispatch(size);
+                << resolve(output, spacing).dispatch(size)
+                << fallback(output, seed, environment, spatial, 2u).dispatch(size);
         }
     };
 }
