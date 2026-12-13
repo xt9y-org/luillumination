@@ -79,6 +79,7 @@ namespace research
             std::declval<lcompute::Buffer<uint32_t> &>(), false));
         Split split, split_profile;
         bool split_ready = false, split_profile_ready = false;
+        bool split_compact = false, split_voxel = false;
         ResolveFast resolve_fast;
         Cache build_cache;
         lcompute::Buffer<uint32_t> primary_cache;
@@ -268,21 +269,29 @@ namespace research
                 }
                 if (use_split)
                 {
+                    if (split_compact != frame.compact_bvh || split_voxel != frame.voxel_dda)
+                    {
+                        stream.synchronize();
+                        split_ready = split_profile_ready = false;
+                        split_compact = frame.compact_bvh;
+                        split_voxel = frame.voxel_dda;
+                    }
                     if (!split_ready && !frame.profile_rays)
                     {
-                        split = split_path_shader(gpu, scene, primary_cache, false);
+                        split = split_path_shader(gpu, scene, primary_cache, false, split_compact, split_voxel);
                         split_ready = true;
                     }
                     if (!split_profile_ready && frame.profile_rays)
                     {
-                        split_profile = split_path_shader(gpu, scene, primary_cache, true);
+                        split_profile = split_path_shader(gpu, scene, primary_cache, true, split_compact, split_voxel);
                         split_profile_ready = true;
                     }
                     auto &kernel = frame.profile_rays ? split_profile : split;
                     stream << kernel(output, partial, frame.position, frame.forward, frame.right,
                         frame.up, frame.tan_half_fov, spp, active_groups, seed,
                         frame.environment, frame.hierarchical_lights, frame.split_stage, tile_size,
-                        frame.primary_beams, buffers.counters).dispatch(size.x * active_groups, size.y);
+                        frame.primary_beams, buffers.counters, std::clamp(frame.direct_proposals, 1u, 4u),
+                        frame.normal_lights).dispatch(size.x * active_groups, size.y);
                 }
                 else
                 {
