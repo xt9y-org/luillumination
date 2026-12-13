@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sources/software_trace.h"
+#include "sources/primary_cache.h"
 #include "sources/light_sampling.h"
 #include "sources/emitter_sampling.h"
 
@@ -8,7 +8,8 @@ namespace research
 {
     // Common three-interaction raw estimator. No reconstruction, adaptive
     // sampling, environment NEE or solid-angle branches in the hot kernel.
-    static auto fast_path_shader(lcompute::Device &gpu, SoftwareScene &scene)
+    static auto fast_path_shader(lcompute::Device &gpu, SoftwareScene &scene,
+        lcompute::Buffer<uint32_t> &primary_cache, bool profile)
     {
         using namespace lcompute;
         auto &normals = scene.normals;
@@ -20,7 +21,8 @@ namespace research
 
         return gpu.compile<2>([&](ImageFloat output, BufferFloat4 partial,
             Float3 camera, Float3 forward, Float3 right, Float3 up, Float tan_fov,
-            UInt spp, UInt groups, UInt seed, Float environment, Bool spatial_lights) {
+            UInt spp, UInt groups, UInt seed, Float environment, Bool spatial_lights,
+            UInt tile, Bool cache_enabled, BufferUInt4 counters) {
             set_block_size(8u, 8u, 1u);
             auto launch = dispatch_id().xy();
             UInt width = dispatch_size().x / groups;
@@ -28,6 +30,8 @@ namespace research
             UInt group = launch.x / width;
             auto xy = make_uint2(launch.x % width, launch.y);
             UInt pixel = xy.y * width + xy.x;
+            UInt tile_width = (width + tile - 1u) / tile;
+            UInt cache_offset = ((xy.y / tile) * tile_width + xy.x / tile) * primary_stride;
             UInt local_count = spp / groups;
             UInt start = group * local_count;
             UInt pixel_seed = sample_hash(pixel) ^ seed;
@@ -39,9 +43,10 @@ namespace research
             UInt shadow0 = SoftwareScene::invalid, shadow1 = SoftwareScene::invalid, shadow2 = SoftwareScene::invalid;
 
             UInt path_rays = 0u, shadow_rays = 0u, box_tests = 0u, triangle_tests = 0u;
-            auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit, UInt candidate) {
-                return trace_software(scene, origin, direction, far_t, any_hit, Bool(false),
-                    path_rays, shadow_rays, box_tests, triangle_tests, candidate);
+            auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit, UInt candidate, Bool primary) {
+                return trace_software(scene, origin, direction, far_t, any_hit, Bool(profile),
+                    path_rays, shadow_rays, box_tests, triangle_tests, candidate,
+                    &primary_cache, cache_offset, primary & cache_enabled);
             };
             auto power = [](Float a, Float b) {
                 Float m = max(max(a, b), 1e-20f);
@@ -67,7 +72,7 @@ namespace research
                 {
                     UInt dim = 2u + bounce * 9u;
                     UInt candidate = select(SoftwareScene::invalid, primary_hint, bounce == 0u);
-                    auto [t, id] = trace(origin, dir, 1e30f, false, candidate);
+                    auto [t, id] = trace(origin, dir, 1e30f, false, candidate, bounce == 0u);
                     if_(bounce == 0u, [&] { primary_hint = id; });
                     if_(id == SoftwareScene::invalid, [&] {
                         L += beta * environment;
@@ -125,8 +130,8 @@ namespace research
                                 Float distance = length(sd);
                                 UInt hint = select(shadow2, shadow1, bounce == 1u);
                                 hint = select(hint, shadow0, bounce == 0u);
-                                auto [st, blocker] = trace(next_origin, sd / max(distance, 1e-12f),
-                                    max(distance - eps, 0.f), true, hint);
+                                auto [st, blocker] = trace(next_origin, sd,
+                                    max(1.f - eps / max(distance, 1e-12f), 0.f), true, hint, Bool(false));
                                 if_(blocker != SoftwareScene::invalid, [&] {
                                     if_(bounce == 0u, [&] { shadow0 = blocker; })
                                         .else_([&] {
@@ -153,6 +158,8 @@ namespace research
 
                 sum += L;
             }
+            if (profile) counters.write(group * width * height + pixel,
+                make_uint4(path_rays, shadow_rays, box_tests, triangle_tests));
             auto result = make_float4(sum / cast<float>(local_count), 1.f);
             if_(groups == 1u, [&] { output.write(xy, result); })
                 .else_([&] { partial.write(group * width * height + pixel, result); });
