@@ -572,8 +572,9 @@ namespace init
         config.memory_mib = env_uint("LUILLUMINATION_PHOTON_MEMORY_MIB", 0u, 0u, 512u);
         config.primary_samples = env_uint("LUILLUMINATION_PHOTON_PRIMARY_SAMPLES", 1u, 1u, 4u);
         config.reconstruct = env_uint("LUILLUMINATION_PHOTON_RECONSTRUCTION", 1u, 0u, 1u) != 0u;
-        config.direct_samples = env_uint("LUILLUMINATION_PHOTON_DIRECT_SAMPLES", 16u, 1u, 64u);
-        config.direct_stride = env_uint("LUILLUMINATION_PHOTON_DIRECT_STRIDE", 2u, 1u, 4u);
+        config.gather_samples = env_uint("LUILLUMINATION_PHOTON_GATHER_SAMPLES", 3u, 1u, 16u);
+        config.light_samples = env_uint("LUILLUMINATION_PHOTON_LIGHT_SAMPLES", 1u, 1u, 8u);
+        config.sky_sites = env_uint("LUILLUMINATION_PHOTON_SKY_SITES", 4u, 1u, 16u);
         config.live = env_uint("LUILLUMINATION_PHOTON_LIVE", 0u, 0u, 1u) != 0u;
         config.spatial_filter = env_uint("LUILLUMINATION_PHOTON_SPATIAL_FILTER", 1u, 0u, 1u) != 0u;
 
