@@ -16,7 +16,7 @@ namespace research
         uint32_t frame, seed, max_depth, samples_per_frame;
         bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time, fast_raw, primary_beams;
         uint32_t group_limit;
-        bool surface_probes;
+        bool surface_probes, probe_reconstruct;
         uint32_t probe_spacing, direct_spp;
     };
 
@@ -163,7 +163,7 @@ namespace research
                 }
                 probes->render(stream, output, frame.position, frame.forward, frame.right,
                     frame.up, frame.tan_half_fov, spp, seed, frame.environment,
-                    frame.hierarchical_lights, std::clamp(frame.direct_spp, 1u, 16u));
+                    frame.hierarchical_lights, std::clamp(frame.direct_spp, 1u, 16u), frame.probe_reconstruct);
             }
             else if (use_fast)
             {
