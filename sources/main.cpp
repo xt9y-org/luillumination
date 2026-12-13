@@ -205,14 +205,14 @@ namespace renderer
     static int REFLECTION_MESH = 0;
     static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
     static int REFLECTION_MODE = 8, REFLECTION_SLOT = 0;
-    static int GI_BOUNCES = 1;
+    static int GI_BOUNCES = 3;
     static float GI_INTENSITY = 1.f;
     static float REFLECTION_ROUGHNESS = .35f;
     static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
     static float BOX_MIN[4][3]{}, BOX_MAX[4][3]{};
     static bool BOX_INITIALIZED = false;
     static bool RASTER_FRAME = false;
-    static float REFLECTIVITY = .08f;
+    static float REFLECTIVITY = 0.f;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
     static float EXPOSURE = 0.0f;
@@ -269,16 +269,16 @@ namespace renderer
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Depth-reprojected cubemap GI");
-            ImGui::TextUnformatted("Static captures | no screen accumulation");
+            ImGui::TextUnformatted("Path-traced cubemap surface lighting");
+            ImGui::TextUnformatted("64 x 64 x 6 | 16 SPP per lighting cube");
+            ImGui::TextUnformatted("Exact BVH paths | no screen accumulation");
             ImGui::SliderFloat("Diffuse GI intensity", &GI_INTENSITY, 0.f, 2.f);
-            ImGui::SliderInt("Diffuse bounces", &GI_BOUNCES, 1, 2);
+            if(ImGui::SliderInt("Path depth (includes primary hit)", &GI_BOUNCES, 2, 8)) reset();
             ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
             ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
             ImGui::Checkbox("Automatic stationary coverage", &AUTO_COVERAGE);
             ImGui::Text("Coverage-selected probes: %u", COVERAGE_COUNT);
-            ImGui::Text("Emissive triangles: %u | source samples: %u", GEOMETRY->light_count,GEOMETRY->direct_count);
-            ImGui::TextUnformatted("12 directional sky visibility maps");
+            ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
             ImGui::Checkbox("Use imported material colors", &MATERIAL_COLORS);
@@ -291,7 +291,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + filtered reflections\0Reflections only\0Unlit geometry\0Filtered radiance cube\0Cubemap radial depth\0Cubemap world normals\0Direct reflected radiance cube\0Independent direct lighting\0Depth GI + lit reflections\0Cosine IBL only\0Depth GI only (12 samples)\0Final reflected radiance cube\0Validated GI only (no fallback)\0Depth query coverage\0Probe selection\0Cubemap material albedo\0Cubemap mesh IDs\0Emissive source shadow cube\0Sky shadow maps\0");
+                "Unlit + filtered reflections\0Reflections only\0Unlit geometry\0Filtered radiance cube\0Cubemap radial depth\0Cubemap geometric normals\0Direct radiance cube\0Direct lighting only\0Path-traced cubemap GI + reflections\0Indirect lighting only\0Indirect lighting (cache + fallback)\0Total radiance cube\0Cubemap lighting only (no fallback)\0Receiver coverage\0Cubemap coverage only\0Cubemap material albedo\0Cubemap mesh IDs\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -323,12 +323,11 @@ namespace renderer
                     ENERGY_VALID=reflection.measure_energy(init::STREAM,uint32_t(REFLECTION_SLOT),ENERGY_STATS);
                 if(ENERGY_VALID){
                     ImGui::Text("Samples %u | invalid %u",ENERGY_STATS.samples,ENERGY_STATS.invalid);
-                    ImGui::Text("Direct mean / peak %.4g / %.4g",ENERGY_STATS.direct_mean,ENERGY_STATS.direct_peak);
-                    ImGui::Text("Baked feedback mean / peak %.4g / %.4g",ENERGY_STATS.indirect_mean,ENERGY_STATS.indirect_peak);
-                    ImGui::Text("Transport peak / bound %.4g / %.4g",ENERGY_STATS.transport_peak,ENERGY_STATS.transport_bound);
-                    ImGui::Text("Bound violations: %u",ENERGY_STATS.bound_violations);
+                    ImGui::Text("Direct irradiance / pi mean / peak %.4g / %.4g",ENERGY_STATS.direct_mean,ENERGY_STATS.direct_peak);
+                    ImGui::Text("Indirect irradiance / pi mean / peak %.4g / %.4g",ENERGY_STATS.indirect_mean,ENERGY_STATS.indirect_peak);
+                    ImGui::Text("Total irradiance / pi peak %.4g",ENERGY_STATS.transport_peak);
                 }
-                ImGui::TextUnformatted(reflection.baking() ? "Baking (direct lighting first)" : "Static captures ready");
+                ImGui::TextUnformatted(reflection.baking() ? "Baking fixed path samples" : "Static captures ready");
                 if (ImGui::CollapsingHeader("Stage timings"))
                 {
                     ImGui::TextUnformatted(PROFILE ? "Isolated CPU + GPU (synchronized)" : "Bake completion latency (incl. queue)");
@@ -346,7 +345,7 @@ namespace renderer
             {
                 if(ImGui::Button("Configure diffuse reference comparison")){
                     SHOW_REFERENCE=true; REFERENCE.paused=false; REFLECTION_MODE=8; REFLECTIVITY=0.f;
-                    GI_INTENSITY=1.f; REFERENCE.depth=GI_BOUNCES+2; AUTO_COMPARE=true;
+                    GI_INTENSITY=1.f; REFERENCE.depth=GI_BOUNCES; AUTO_COMPARE=true;
                     COMPARISON.selected=EXPERIMENTS.size()>1?1:0; reset();
                 }
                 ImGui::Checkbox("Automatic energy comparison at target SPP", &AUTO_COMPARE);
@@ -581,8 +580,6 @@ namespace renderer
                 if (experiment.valid)
                 {
                     uint32_t display_mode=uint32_t(REFLECTION_MODE);
-                    if(i==1 && display_mode==8u && experiment.algorithm->ready_gi()==0u)
-                        display_mode=experiment.algorithm->ready_direct()?7u:2u;
                     init::STREAM << shader.dispatch(experiment.image, EXPOSURE, display_mode);
                     image(shader);
                 }
