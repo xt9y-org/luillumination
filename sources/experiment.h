@@ -49,7 +49,7 @@ namespace research
 namespace research
 {
     static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution
+        lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
     {
         std::vector<std::unique_ptr<Experiment>> experiments;
         experiments.push_back(std::make_unique<ProbeGI>(gpu, scene, resolution));
