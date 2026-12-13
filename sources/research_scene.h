@@ -70,6 +70,8 @@ namespace research
         V a, b, c;
         V color, emission;
         float metallic{}, roughness{1.f};
+        std::array<float, 6> uv{};
+        uint32_t material_id = UINT32_MAX;
 
         V center() const
         {
@@ -192,6 +194,28 @@ namespace research
                         std::clamp(mat.roughness, .04f, 1.f)
                     };
 
+                    if (mesh.uvs.size() == mesh.positions.size() / 3u * 2u)
+                    {
+                        t.material_id = mesh.material_id;
+                        for (size_t corner = 0; corner < 3u; ++corner)
+                        {
+                            size_t index = size_t(mesh.indices[j + corner]) * 2u;
+                            t.uv[corner * 2u] = mesh.uvs[index];
+                            t.uv[corner * 2u + 1u] = mesh.uvs[index + 1u];
+                        }
+                        for (float v : t.uv) if (!std::isfinite(v)) t.material_id = UINT32_MAX;
+                    }
+                    if (!mat.authored_color && mat.albedo_path.empty() &&
+                        mesh.colors.size() == mesh.positions.size() / 3u * 4u)
+                    {
+                        V rgb{};
+                        for (size_t corner = 0; corner < 3u; ++corner)
+                            for (size_t channel = 0; channel < 3u; ++channel)
+                                rgb[channel] += mesh.colors[size_t(mesh.indices[j + corner]) * 4u + channel] / 3.f;
+                        if (finite(rgb))
+                            for (size_t channel = 0; channel < 3u; ++channel)
+                                t.color[channel] = std::clamp(rgb[channel], 0.f, 1.f);
+                    }
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
                     if (dot(normal, normal) <= 1e-20f) continue;
 
