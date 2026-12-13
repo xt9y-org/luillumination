@@ -56,7 +56,7 @@ typedef struct Reference {
     int target = 2048;
     int per_frame = 1;
     int depth = 8;
-    bool paused = false;
+    bool paused = true;
     double milliseconds = 0.0;
 
 } Reference;
@@ -102,6 +102,7 @@ namespace init
 
     static PathShader PATH_SHADER;
     static Nanite *NANITE = nullptr;
+    static void nanite();
 
     static uint32_t env_uint(
         const char *name, uint32_t fallback, uint32_t lo, uint32_t hi)
@@ -192,6 +193,9 @@ namespace renderer
 
     static bool SELF_CHECK = false;
     static bool SHOW_NANITE = false;
+    static bool RASTER = true;
+    static bool RASTER_FRAME = false;
+    static float REFLECTIVITY = 0.f;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
     static float EXPOSURE = 0.0f;
@@ -263,6 +267,11 @@ namespace renderer
             changed |= ImGui::Button("Reset reference and experiment");
             if (changed) reset();
 
+            if (ImGui::SliderFloat("Scene reflectivity", &REFLECTIVITY, 0.f, 1.f))
+                COMPARISON.measured = false;
+            ImGui::Checkbox("Rasterized primary visibility", &RASTER);
+            if (!NANITE_ERROR.empty())
+                ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
             ImGui::Checkbox("Nanite geometry preview", &SHOW_NANITE);
@@ -294,7 +303,8 @@ namespace renderer
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
+            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
+            REFLECTIVITY, RASTER_FRAME
         };
     }
 
@@ -342,6 +352,38 @@ namespace renderer
         auto &target = init::WINDOW->framebuffer();
         init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
 
+        RASTER_FRAME = false;
+        if ((RASTER || SHOW_NANITE) && NANITE_ERROR.empty())
+        {
+            try
+            {
+                if (!init::NANITE)
+                {
+                    init::nanite();
+                    auto v = nanite_get_buffers(init::NANITE->renderer);
+                    research::Visibility visibility{
+                        static_cast<lcompute::Buffer<uint32_t> *>(v.depth),
+                        static_cast<lcompute::Buffer<uint32_t> *>(v.id),
+                        static_cast<lcompute::Buffer<uint32_t> *>(v.page_table),
+                        static_cast<lcompute::Buffer<luisa::uint4> *>(v.clusters),
+                        static_cast<lcompute::Buffer<luisa::uint4> *>(v.cluster_info),
+                        static_cast<lcompute::Buffer<luisa::uint4> *>(v.page_pool),
+                        static_cast<lcompute::Buffer<luisa::float4> *>(v.transforms),
+                        static_cast<lcompute::Buffer<luisa::float4> *>(v.colors)
+                    };
+                    for (size_t i = 1; i < EXPERIMENTS.size(); ++i)
+                        EXPERIMENTS[i]->algorithm->set_visibility(visibility);
+                }
+                auto view = CAMERA->view();
+                model::check(nanite_render(init::NANITE->renderer, &view));
+                RASTER_FRAME = true;
+            }
+            catch (const std::exception &error)
+            {
+                NANITE_ERROR = error.what();
+            }
+        }
+
         path_trace(REFERENCE.image, REFERENCE.spp, REFERENCE_SEED, REFERENCE.milliseconds);
 
         if (SELF_CHECK)
@@ -356,8 +398,10 @@ namespace renderer
             auto &experiment = *EXPERIMENTS[i];
 
             timed(experiment.milliseconds, [&] {
+                auto input = frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u);
+                input.raster = RASTER && RASTER_FRAME;
                 experiment.valid = experiment.algorithm->render(
-                    init::STREAM, frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u),
+                    init::STREAM, input,
                     experiment.image
                 );
             });
@@ -658,15 +702,13 @@ namespace renderer
 
             if (NANITE_ERROR.empty() && init::NANITE && init::NANITE->renderer)
             {
-                auto view = CAMERA->view();
                 auto &shader = init::SHADERS[1];
 
-                model::check(nanite_render(init::NANITE->renderer, &view));
-                init::STREAM << shader.dispatch();
-                image(shader);
-
-                if (FRAME % 4u == 0u)
-                    model::check(nanite_service(init::NANITE->renderer));
+                if (RASTER_FRAME)
+                {
+                    init::STREAM << shader.dispatch();
+                    image(shader);
+                }
             }
             else ImGui::TextWrapped("%s", NANITE_ERROR.c_str());
         }
@@ -680,6 +722,8 @@ namespace renderer
         experiments();
         error();
         nanite();
+        if (RASTER_FRAME && FRAME % 4u == 0u)
+            model::check(nanite_service(init::NANITE->renderer));
     }
 }
 
