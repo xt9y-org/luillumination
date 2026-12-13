@@ -54,6 +54,10 @@ void register_plugins(const char *executable);
 #include <pxr/base/vt/array.h>
 #include <pxr/base/vt/value.h>
 #include <pxr/usd/sdf/path.h>
+#include <pxr/usd/sdf/assetPath.h>
+#include <pxr/usd/sdf/propertySpec.h>
+#include <pxr/usd/sdf/layer.h>
+#include <pxr/usd/usdShade/connectableAPI.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/metrics.h>
@@ -366,7 +370,7 @@ namespace openusd
 
             scene::Material imported;
             imported.name = material.GetPrim().GetName().GetString();
-            for (const UsdPrim &child : material.GetPrim().GetChildren())
+            for (const UsdPrim &child : UsdPrimRange(material.GetPrim()))
             {
                 UsdShadeShader shader(child);
                 if (!shader) continue;
@@ -381,6 +385,41 @@ namespace openusd
                     imported.base_color[0] = color[0];
                     imported.base_color[1] = color[1];
                     imported.base_color[2] = color[2];
+                    imported.authored_color = true;
+                }
+                UsdShadeConnectableAPI source;
+                TfToken output;
+                UsdShadeAttributeType sourceType;
+                if (diffuse && diffuse.GetConnectedSource(&source, &output, &sourceType))
+                {
+                    UsdShadeShader texture(source.GetPrim());
+                    SdfAssetPath file;
+                    auto fileInput = texture.GetInput(TfToken("file"));
+                    if (fileInput && fileInput.Get(&file))
+                    {
+                        imported.albedo_path = file.GetResolvedPath();
+                        if (imported.albedo_path.empty())
+                        {
+                            auto relative = std::filesystem::path(file.GetAssetPath());
+                            for (const auto &spec : fileInput.GetAttr().GetPropertyStack(UsdTimeCode::Default()))
+                            {
+                                if (!spec || !spec->GetLayer()) continue;
+                                auto parent = std::filesystem::path(spec->GetLayer()->GetRealPath()).parent_path();
+                                auto candidate = (parent / relative).lexically_normal();
+                                std::error_code ec;
+                                if (std::filesystem::is_regular_file(candidate, ec))
+                                {
+                                    imported.albedo_path = candidate.string();
+                                    break;
+                                }
+                            }
+                            if (imported.albedo_path.empty()) imported.albedo_path = relative.string();
+                        }
+                        TfToken space;
+                        auto colorSpace = texture.GetInput(TfToken("sourceColorSpace"));
+                        if (colorSpace && colorSpace.Get(&space) && space == TfToken("raw"))
+                            imported.albedo_srgb = false;
+                    }
                 }
                 float opacity = 1.0f;
                 auto opacityInput = shader.GetInput(TfToken("opacity"));
