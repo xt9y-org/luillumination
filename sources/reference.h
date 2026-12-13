@@ -31,12 +31,6 @@ namespace research
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
-        // Fixed power-stratified quadrature of the original emissive triangles.
-        // RGB flux includes the inverse triangle probability and sample count.
-        static constexpr uint32_t direct_samples = 4u;
-        struct DirectSample { luisa::float3 position{}, normal{}, flux{}; float area{}; };
-        std::array<DirectSample,direct_samples> direct{};
-        uint32_t direct_count=0u;
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
@@ -184,25 +178,6 @@ namespace research
                 cdf.push_back(float(sum));
             }
             if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
-            if(sum>0.0 && !light_ids.empty()){
-                direct_count=direct_samples;
-                for(uint32_t k=0;k<direct_count;++k){
-                    float u=(float(k)+.5f)/float(direct_count);
-                    size_t j=std::min(size_t(std::upper_bound(cdf.begin(),cdf.end(),u)-cdf.begin()),light_ids.size()-1u);
-                    const auto &t=geometry.triangles[light_ids[j]];
-                    auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),gn=cross(e1,e2);
-                    float twice_area=std::sqrt(dot(gn,gn));
-                    float probability=cdf[j]-(j?cdf[j-1u]:0.f);
-                    if(twice_area<=1e-12f||probability<=0.f)continue;
-                    float a=std::sqrt((float(k)+.5f)/float(direct_count));
-                    float b=float((k*3u+1u)%direct_count+.5f)/float(direct_count);
-                    auto p=add(t.a,add(scale(e1,a*(1.f-b)),scale(e2,a*b)));
-                    auto n=scale(gn,1.f/twice_area);
-                    auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_count)));
-                    direct[k]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
-                        luisa::make_float3(flux[0],flux[1],flux[2]),.5f*twice_area/(probability*float(direct_count))};
-                }
-            }
             if(cdf.empty())cdf.push_back(1.f);
             if (light_ids.empty()) light_ids.push_back(0);
 
@@ -303,36 +278,12 @@ namespace research
         return color;
     }
 
-    // Stackless exact-triangle traversal. Node escape indices are pre-order subtree ends.
-    static auto reference_shader(lcompute::Device &gpu, GpuScene &scene)
+    static auto reference_trace(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 direction,lcompute::Float far_t)
     {
         using namespace lcompute;
-
-        auto &tris = scene.triangles;
-        auto &boxes = scene.bounds;
-        auto &nodes = scene.nodes;
-        auto &lights = scene.lights;
-        const uint32_t nn = scene.node_count, nl = scene.light_count;
-
-        return gpu.compile<2>([&](ImageFloat mean, Float3 camera, Float3 forward,
-            Float3 right, Float3 up, Float tan_fov, UInt spp, UInt seed,
-            UInt max_depth, Float environment) {
-
-            const auto xy = dispatch_id().xy();
-            const auto size = dispatch_size().xy();
-
-            UInt state = xy.x + xy.y * size.x + 1u;
-            state ^= (spp + 1u) * 0x9e3779b9u ^ seed;
-
-            auto rng = [&]() {
-                state = state * 747796405u + 2891336453u;
-                UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-                word = (word >> 22u) ^ word;
-
-                return cast<float>(word >> 8u) * (1.f / 16777216.f);
-            };
-
-            auto trace = [&](Float3 origin, Float3 direction, Float far_t) {
+        const auto &tris=scene.triangles,&boxes=scene.bounds;
+        const auto &nodes=scene.nodes;
+        const uint32_t nn=scene.node_count;
                 Float best = far_t;
                 UInt hit = 0xffffffffu;
                 UInt node = 0u;
@@ -397,31 +348,48 @@ namespace research
                 });
 
                 return std::pair{best, hit};
+    }
+
+    // One shared estimator for both the screen reference and surface-cache bake.
+    // The first hit can come from exact traversal or a validated raster capture.
+    struct PathLighting { lcompute::Float3 direct,indirect; };
+    static PathLighting reference_path(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 dir,
+        lcompute::Float first_t,lcompute::UInt first_id,lcompute::UInt max_depth,lcompute::Float environment,
+        lcompute::UInt state)
+    {
+        using namespace lcompute;
+        const auto &tris=scene.triangles;
+        const auto &lights=scene.lights;
+        const uint32_t nl=scene.light_count;
+            auto rng = [&]() {
+                state = state * 747796405u + 2891336453u;
+                UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+                word = (word >> 22u) ^ word;
+
+                return cast<float>(word >> 8u) * (1.f / 16777216.f);
             };
 
             auto power = [](Float a, Float b) {
                 return a * a / max(a * a + b * b, 1e-30f);
             };
 
-            Float jitter_x = rng(), jitter_y = rng();
-            Float sx = (2.f * (cast<float>(xy.x) + jitter_x) / cast<float>(size.x) - 1.f) *
-                cast<float>(size.x) / cast<float>(size.y);
-            Float sy = 1.f - 2.f * (cast<float>(xy.y) + jitter_y) / cast<float>(size.y);
-
-            Float3 origin = camera;
-            Float3 dir = normalize(forward + tan_fov * (sx * right + sy * up));
             Float3 throughput = make_float3(1.f);
-            Float3 radiance = make_float3(0.f);
+            Float3 direct = make_float3(0.f), indirect = make_float3(0.f);
 
-            Float3 previous_point = camera;
+            Float3 previous_point = origin;
             Float previous_pdf = 0.f;
 
             for (auto bounce : dynamic_range(max_depth))
             {
-                auto [t, id] = trace(origin, dir, 1e30f);
+                Float t=first_t;UInt id=first_id;
+                if_(bounce!=0u,[&]{
+                    auto hit=reference_trace(scene,origin,dir,1e30f);
+                    t=hit.first;id=hit.second;
+                });
 
                 if_(id == 0xffffffffu, [&] {
-                    radiance += throughput * environment;
+                    if_(bounce<=1u,[&]{direct+=throughput*environment;})
+                        .else_([&]{indirect+=throughput*environment;});
                     break_();
                 });
 
@@ -451,7 +419,8 @@ namespace research
                     });
                 }
 
-                radiance += throughput * emission * weight;
+                if_(bounce<=1u,[&]{direct+=throughput*emission*weight;})
+                    .else_([&]{indirect+=throughput*emission*weight;});
                 if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
 
                 // Next-event estimation and power-heuristic MIS.
@@ -481,7 +450,7 @@ namespace research
                         auto shadow_o = point + n * eps;
                         auto shadow_delta = lp - shadow_o;
                         Float shadow_dist = length(shadow_delta);
-                        auto [st, blocker] = trace(
+                        auto [st, blocker] = reference_trace(scene,
                             shadow_o, shadow_delta / max(shadow_dist, 1e-12f),
                             max(shadow_dist - eps, 0.f)
                         );
@@ -494,7 +463,8 @@ namespace research
                                 mis = power(pdf, bsdf);
                             });
 
-                            radiance += throughput * color * le * (bsdf * mis / max(pdf, 1e-30f));
+                            auto value=throughput*color*le*(bsdf*mis/max(pdf,1e-30f));
+                             if_(bounce==0u,[&]{direct+=value;}).else_([&]{indirect+=value;});
                         });
                     });
                 }
@@ -529,6 +499,35 @@ namespace research
                 origin = point + n * eps;
             }
 
+        return {direct,indirect};
+    }
+
+    static auto reference_shader(lcompute::Device &gpu,GpuScene &scene)
+    {
+        using namespace lcompute;
+        return gpu.compile<2>([&](ImageFloat mean,Float3 camera,Float3 forward,
+            Float3 right,Float3 up,Float tan_fov,UInt spp,UInt seed,UInt max_depth,Float environment){
+            const auto xy=dispatch_id().xy(),size=dispatch_size().xy();
+            UInt state=xy.x+xy.y*size.x+1u;
+            state^=(spp+1u)*0x9e3779b9u^seed;
+            auto rng = [&]() {
+                state = state * 747796405u + 2891336453u;
+                UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+                word = (word >> 22u) ^ word;
+
+                return cast<float>(word >> 8u) * (1.f / 16777216.f);
+            };
+
+            Float jitter_x = rng(), jitter_y = rng();
+            Float sx = (2.f * (cast<float>(xy.x) + jitter_x) / cast<float>(size.x) - 1.f) *
+                cast<float>(size.x) / cast<float>(size.y);
+            Float sy = 1.f - 2.f * (cast<float>(xy.y) + jitter_y) / cast<float>(size.y);
+
+            Float3 origin = camera;
+            Float3 dir = normalize(forward + tan_fov * (sx * right + sy * up));
+            auto hit=reference_trace(scene,origin,dir,1e30f);
+            auto lighting=reference_path(scene,origin,dir,hit.first,hit.second,max_depth,environment,state);
+            auto radiance=lighting.direct+lighting.indirect;
             if_(spp == 0u, [&] {
                 mean.write(xy, make_float4(radiance, 1.f));
             }).else_([&] {
