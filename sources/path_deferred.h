@@ -9,17 +9,17 @@ namespace research
     static lcompute::Float3 secondary_radiance(SoftwareScene &scene,
         lcompute::Float3 p, lcompute::Float3 n, lcompute::UInt id,
         lcompute::UInt sample, lcompute::UInt seed, lcompute::Float environment,
-        lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false)
+        lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false, bool voxel = false)
     {
         using namespace lcompute;
         auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
         Float3 result = make_float3(0.f);
         if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
-            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats, compact);
+            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats, compact, voxel);
             auto d = sample_cosine(n, sample_dimension(scene.directions, sample, 6u, seed),
                 sample_dimension(scene.directions, sample, 7u, seed));
             auto o = offset_ray(p, n);
-            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, stats, compact);
+            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, stats, compact, voxel);
             Float3 incoming = make_float3(environment);
             if_(hit != SoftwareScene::invalid, [&] {
                 auto p2 = o + d * t;
@@ -37,7 +37,7 @@ namespace research
                 });
                 auto c = scene.materials->read(mat).xyz();
                 if_(max(c.x, max(c.y, c.z)) > 0.f, [&] {
-                    incoming += c * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats, compact);
+                    incoming += c * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats, compact, voxel);
                 });
             });
             result = color * (direct + incoming);
@@ -71,7 +71,7 @@ namespace research
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
         luisa::uint2 size;
         float cell;
-        bool compact_mode;
+        bool compact_mode, voxel_mode;
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
@@ -79,8 +79,8 @@ namespace research
     public:
         std::array<double, 4> timings{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
-            lcompute::Buffer<uint32_t> &beam_cache, bool compact)
-            : size(resolution), compact_mode(compact)
+            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel)
+            : size(resolution), compact_mode(compact), voxel_mode(voxel)
         {
             using namespace lcompute;
             position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
@@ -198,7 +198,7 @@ namespace research
                 if_(fallback, [&] {
                     TraceStats s;
                     auto [distance, hit] = trace_software(scene, camera, ray, 1e30f, false, Bool(false),
-                        s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams, compact);
+                        s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams, compact, voxel);
                     t = distance; id = hit;
                 });
                 Float4 P = make_float4(0.f), N = make_float4(0.f);
@@ -224,7 +224,7 @@ namespace research
                         UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
                         Float3 sum = make_float3(0.f);
                         for (auto i : dynamic_range(spp))
-                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact);
+                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel);
                         output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
                     });
                 });
@@ -248,7 +248,7 @@ namespace research
                             auto d = sample_cosine(n, sample_dimension(scene.directions, i, 0u, h),
                                 sample_dimension(scene.directions, i, 1u, h));
                             auto o = offset_ray(p.xyz(), n);
-                            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, nullptr, compact);
+                            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, nullptr, compact, voxel);
                             if_(hit == SoftwareScene::invalid, [&] { sum += make_float3(environment); })
                                 .else_([&] {
                                     auto q = o + d * t;
@@ -270,7 +270,7 @@ namespace research
                                         });
                                     });
                                     if_(!found, [&] {
-                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial, nullptr, compact);
+                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial, nullptr, compact, voxel);
                                     });
                                 });
                         }
@@ -298,7 +298,7 @@ namespace research
                     UInt h = sample_hash(slot ^ seed ^ 0x243f6a88u);
                     Float3 sum = make_float3(0.f);
                     for (auto i : dynamic_range(4u))
-                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial, nullptr, compact);
+                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial, nullptr, compact, voxel);
                     auto old = values->read(slot);
                     Float count = 0.f;
                     if_(equal(key, keys->read(slot)), [&] { count = min(old.w, 60.f); });
@@ -309,6 +309,7 @@ namespace research
         }
 
         bool compact() const { return compact_mode; }
+        bool voxel() const { return voxel_mode; }
         size_t bytes() const
         {
             return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4)) +
