@@ -611,7 +611,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     rgb = geometry_color(id, p, materials);
                     if_(lit!=0u,[&]{
                         auto gn=probes::normal(_scene,id,d,p);
-                        auto geometric=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),_scene.triangles->read(id*5u+2u).xyz()));
+                        Float3 geometric=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),_scene.triangles->read(id*5u+2u).xyz()));
                         if_(dot(geometric,d)>0.f,[&]{geometric=-geometric;});
                         rgb*= _lighting.irradiance(p,gn,geometric,environment);
                     });
@@ -786,12 +786,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (frame.rebake_serial != _rebake_serial)
             {
                 _rebake_serial = frame.rebake_serial;
-                if (_probes[selected].ready) begin(selected, _probes[selected].origin, lo, hi, frame);
+                if (_probes[selected].ready){begin(selected, _probes[selected].origin, lo, hi, frame);_refresh[selected]=false;}
             }
             if (frame.capture_serial != _capture_serial)
             {
                 _capture_serial = frame.capture_serial;
-                begin(selected, frame.position, lo, hi, frame);
+                begin(selected, frame.position, lo, hi, frame);_refresh[selected]=false;
             }
             auto &probe = _probes[selected];
             if (probe.ready)
