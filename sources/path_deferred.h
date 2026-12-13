@@ -59,9 +59,12 @@ namespace research
 
         Image position, normal;
         lcompute::Buffer<U4> keys, request_keys;
-        lcompute::Buffer<F4> values, requests;
+        lcompute::Buffer<F4> values, requests, projected;
+        lcompute::Shader1D<F3, F3, F3, F3> project;
+        size_t projection_slots = 0u;
+        uint64_t projection_revision = std::numeric_limits<uint64_t>::max();
         lcompute::Buffer<uint32_t> owners;
-        lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool> visibility;
+        lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool, bool> visibility;
         lcompute::Shader2D<Image, uint32_t, uint32_t, bool> direct;
         lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t> indirect;
         lcompute::Shader1D<bool> clear;
@@ -88,6 +91,9 @@ namespace research
             owners = gpu.create_buffer<uint32_t>(capacity);
             request_keys = gpu.create_buffer<U4>(pixels);
             requests = gpu.create_buffer<F4>(pixels);
+            size_t slots = beam_cache.size() / primary_stride * primary_capacity;
+            if (slots * 3u * sizeof(F4) <= 64u * 1024u * 1024u) projection_slots = slots;
+            projected = gpu.create_buffer<F4>(std::max(size_t(1), projection_slots * 3u));
             // Small, fixed world-space cells. Triangle and side form part of
             // the key so adjacent unrelated surfaces cannot share entries.
             auto lo = scene.light_grid_min;
@@ -111,8 +117,36 @@ namespace research
             auto equal = [](UInt4 a, UInt4 b) {
                 return (a.x == b.x) & (a.y == b.y) & (a.z == b.z) & (a.w == b.w);
             };
+            project = gpu.compile<1>([&](Float3 camera, Float3 forward, Float3 right, Float3 up) {
+                UInt i = dispatch_id().x;
+                UInt base = (i / primary_capacity) * primary_stride;
+                UInt slot = i % primary_capacity, count = beam_cache->read(base);
+                if_((count != SoftwareScene::invalid) & (slot < count), [&] {
+                    UInt id = beam_cache->read(base + 1u + slot);
+                    auto a = scene.vertices->read(id * 3u).xyz() - camera;
+                    auto b = scene.vertices->read(id * 3u + 1u).xyz() - camera;
+                    auto c = scene.vertices->read(id * 3u + 2u).xyz() - camera;
+                    Float za = dot(a, forward), zb = dot(b, forward), zc = dot(c, forward);
+                    Float4 pa = make_float4(0.f), pb = make_float4(0.f), pc = make_float4(0.f);
+                    if_((za > 1e-5f) & (zb > 1e-5f) & (zc > 1e-5f), [&] {
+                        Float2 p = make_float2(dot(a, right), dot(a, up)) / za;
+                        Float2 u = make_float2(dot(b, right), dot(b, up)) / zb - p;
+                        Float2 v = make_float2(dot(c, right), dot(c, up)) / zc - p;
+                        Float det = edge_difference(u.x, v.y, u.y, v.x);
+                        Float scale = max(dot(u, u), dot(v, v));
+                        if_(abs(det) > max(1e-14f, scale * 1e-5f), [&] {
+                            pa = make_float4(p.x, p.y, 1.f / za, 1.f / det);
+                            pb = make_float4(u.x, u.y, 1.f / zb, 0.f);
+                            pc = make_float4(v.x, v.y, 1.f / zc, 0.f);
+                        });
+                    });
+                    projected->write(i * 3u, pa);
+                    projected->write(i * 3u + 1u, pb);
+                    projected->write(i * 3u + 2u, pc);
+                });
+            });
             visibility = gpu.compile<2>([&](ImageFloat output, Float3 camera, Float3 forward,
-                Float3 right, Float3 up, Float tan_fov, UInt seed, UInt tile, Bool beams) {
+                Float3 right, Float3 up, Float tan_fov, UInt seed, UInt tile, Bool beams, Bool raster) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 UInt pixel = xy.y * wh.x + xy.x;
                 UInt hash = sample_hash(pixel) ^ seed;
@@ -122,9 +156,51 @@ namespace research
                 Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) / cast<float>(wh.y);
                 auto ray = normalize(forward + tan_fov * (sx * right + sy * up));
                 UInt offset = ((xy.y / tile) * ((wh.x + tile - 1u) / tile) + xy.x / tile) * primary_stride;
-                TraceStats s;
-                auto [t, id] = trace_software(scene, camera, ray, 1e30f, false, Bool(false),
-                    s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams, compact);
+                Float t = 1e30f;
+                UInt id = SoftwareScene::invalid;
+                Bool fallback = true;
+                if_(raster & beams, [&] {
+                    UInt count = beam_cache->read(offset);
+                    if_(count != SoftwareScene::invalid, [&] {
+                        fallback = false;
+                        UInt base = offset / primary_stride * primary_capacity;
+                        Float2 sample = make_float2(sx, sy) * tan_fov;
+                        Float forward_component = dot(ray, forward);
+                        for (auto k : dynamic_range(count))
+                        {
+                            UInt i = (base + k) * 3u;
+                            auto a = projected->read(i);
+                            auto b = projected->read(i + 1u);
+                            auto c = projected->read(i + 2u);
+                            if_(a.w == 0.f, [&] { fallback = true; break_(); });
+                            Float2 d = sample - a.xy();
+                            Float w1 = edge_difference(d.x, c.y, d.y, c.x) * a.w;
+                            Float w2 = edge_difference(b.x, d.y, b.y, d.x) * a.w;
+                            Float w0 = 1.f - w1 - w2;
+                            Float min_w = min(w0, min(w1, w2));
+                            // Near-edge ambiguity, clipped triangles, and close
+                            // depth ties all use robust exact triangle tracing.
+                            if_(min_w >= -1e-4f, [&] {
+                                if_(min_w <= 1e-4f, [&] { fallback = true; break_(); });
+                                Float inv_z = w0 * a.z + w1 * b.z + w2 * c.z;
+                                Float distance = 1.f / max(inv_z * forward_component, 1e-30f);
+                                if_(abs(distance - t) < max(1e-5f, distance * 1e-5f), [&] {
+                                    fallback = true; break_();
+                                });
+                                if_(distance < t, [&] {
+                                    t = distance;
+                                    id = beam_cache->read(offset + 1u + k);
+                                });
+                            });
+                        }
+                    });
+                });
+                if_(fallback, [&] {
+                    TraceStats s;
+                    auto [distance, hit] = trace_software(scene, camera, ray, 1e30f, false, Bool(false),
+                        s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams, compact);
+                    t = distance; id = hit;
+                });
                 Float4 P = make_float4(0.f), N = make_float4(0.f);
                 Float3 L = make_float3(0.f);
                 if_(id != SoftwareScene::invalid, [&] {
@@ -236,11 +312,13 @@ namespace research
         size_t bytes() const
         {
             return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4)) +
-                size_t(capacity) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t));
+                size_t(capacity) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t)) +
+                std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
         }
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
-            uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile)
+            uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile,
+            bool raster, uint64_t revision)
         {
             timings = {};
             auto start = std::chrono::steady_clock::now();
@@ -251,7 +329,13 @@ namespace research
                 timings[i] = std::chrono::duration<double, std::milli>(now - start).count();
                 start = now;
             };
-            stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams).dispatch(size);
+            raster = raster && beams && projection_slots != 0u;
+            if (raster && projection_revision != revision)
+            {
+                stream << project(camera, forward, right, up).dispatch(uint32_t(projection_slots));
+                projection_revision = revision;
+            }
+            stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams, raster).dispatch(size);
             finish(0);
             stream << direct(output, direct_spp, seed, spatial).dispatch(size);
             finish(1);
