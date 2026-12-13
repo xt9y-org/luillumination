@@ -15,6 +15,7 @@ namespace research
         float reflectivity = 0.f;
         bool raster = false;
         bool raster_capture = true;
+        bool geometry_only = false;
     };
 
     struct Visibility {
