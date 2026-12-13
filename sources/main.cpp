@@ -797,6 +797,62 @@ namespace renderer
         ImGui::End();
     }
 
+    // Isolate candidate execution from reference, presentation, and debug
+    // windows. Emit one line per configuration, never log inside a frame.
+    static void benchmark(uint32_t samples)
+    {
+        auto &experiment = *EXPERIMENTS[1];
+        auto input = frame(CANDIDATE_SEED + 0x9e3779b9u);
+        input.max_depth = 3u;
+        input.samples_per_frame = 16u;
+        input.denoise = input.profile_rays = input.wavefront = input.adaptive = false;
+        input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
+        input.fast_raw = input.hierarchical_lights = true;
+
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; };
+        const Case cases[] = {
+            {"full-bvh", false, 4u, false},
+            {"beam-1", true, 1u, false},
+            {"beam-4", true, 4u, false},
+            {"beam-8", true, 8u, false},
+            {"beam-rebuild", true, 4u, true}
+        };
+        auto size = experiment.image.size();
+        std::printf("[path-bench] %ux%u, 16 SPP, depth 3, software, %u measured frames/case\n",
+            size.x, size.y, samples);
+        for (uint32_t k = 0u; k < sizeof(cases) / sizeof(cases[0]); ++k)
+        {
+            const auto &test = cases[k];
+            input.primary_beams = test.beams;
+            input.group_limit = test.groups;
+            std::vector<double> times;
+            times.reserve(samples);
+            for (uint32_t i = 0u; i < samples + 3u; ++i)
+            {
+                input.frame = i;
+                input.revision = 1000000ull + uint64_t(k) * 10000ull + (test.rebuild ? i : 0u);
+                init::STREAM.synchronize();
+                auto start = std::chrono::steady_clock::now();
+                experiment.algorithm->render(init::STREAM, input, experiment.image);
+                init::STREAM.synchronize();
+                auto end = std::chrono::steady_clock::now();
+                if (i >= 3u)
+                    times.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+            }
+            double sum = 0.;
+            for (double ms : times) sum += ms;
+            std::sort(times.begin(), times.end());
+            size_t p95 = (times.size() * 95u + 99u) / 100u - 1u;
+            double median = times[times.size() / 2u];
+            if (times.size() % 2u == 0u)
+                median = .5 * (median + times[times.size() / 2u - 1u]);
+            std::printf("[path-bench] %-14s groups=%u mean=%.3f ms median=%.3f ms p95=%.3f ms equivalent=%.2f FPS\n",
+                test.name, experiment.algorithm->sample_groups(), sum / times.size(),
+                median, times[p95], 1000. * times.size() / sum);
+        }
+        std::fflush(stdout);
+    }
+
     static void imgui()
     {
         CAMERA_HOVERED = false;
@@ -874,6 +930,13 @@ int main(int argc, char **argv)
         init::renderer();
         init::shaders();
         init::experiments();
+
+        if (uint32_t count = init::env_uint("LUILLUMINATION_BENCHMARK", 0u, 0u, 256u))
+        {
+            renderer::benchmark(count);
+            init::shutdown();
+            return 0;
+        }
 
         while (!init::WINDOW->should_close())
         {
