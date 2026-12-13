@@ -195,6 +195,7 @@ namespace renderer
     static bool SHOW_NANITE = false;
     static bool RASTER = true;
     static bool RASTER_CAPTURE = true;
+    static bool GEOMETRY_ONLY = false;
     static bool RASTER_FRAME = false;
     static float REFLECTIVITY = 0.f;
     static bool CAMERA_HOVERED = false;
@@ -272,6 +273,7 @@ namespace renderer
                 COMPARISON.measured = false;
             ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
             ImGui::Checkbox("Rasterized probe captures", &RASTER_CAPTURE);
+            ImGui::Checkbox("Unlit geometry (pause GI)", &GEOMETRY_ONLY);
             if (EXPERIMENTS.size() > 1)
             {
                 auto &gi = *EXPERIMENTS[1]->algorithm;
@@ -313,7 +315,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER, RASTER_CAPTURE
+            REFLECTIVITY, RASTER, RASTER_CAPTURE, GEOMETRY_ONLY
         };
     }
 
@@ -527,8 +529,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (REFLECTIVITY > 0.f && COMPARISON.selected != 0)
-                ImGui::TextWrapped("Disable scene reflectivity override for reference comparisons.");
+            if ((REFLECTIVITY > 0.f || GEOMETRY_ONLY) && COMPARISON.selected != 0)
+                ImGui::TextWrapped("Disable reflectivity override and unlit geometry for reference comparisons.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
