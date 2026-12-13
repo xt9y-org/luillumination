@@ -3,6 +3,7 @@
 #include "sources/path_sampling.h"
 #include <chrono>
 #include <numeric>
+#include <map>
 
 namespace research
 {
@@ -33,6 +34,7 @@ namespace research
 
         lcompute::Buffer<luisa::float4> vertices, materials, normals, boxes;
         lcompute::Buffer<luisa::uint4> children;
+        lcompute::Buffer<uint32_t> material_ids;
         lcompute::Buffer<luisa::uint2> parents;
         lcompute::Buffer<luisa::uint2> light_alias;
         lcompute::Buffer<float> light_probability;
@@ -141,7 +143,10 @@ namespace research
             std::vector<uint32_t> emitters;
             std::vector<double> weights;
             std::vector<float> probability(primitives.size(), 0.f);
-            v.reserve(primitives.size() * 3); m.reserve(primitives.size() * 2);
+            v.reserve(primitives.size() * 3);
+            std::vector<uint32_t> material_index;
+            material_index.reserve(primitives.size());
+            std::map<std::array<float, 6>, uint32_t> material_map;
             normals_cpu.reserve(primitives.size());
             for (uint32_t i = 0; i < primitives.size(); ++i)
             {
@@ -150,23 +155,28 @@ namespace research
                 float len = std::sqrt(dot(n, n)), area = .5f * len;
                 // Keep original vertices for shared-edge intersection consistency.
                 v.push_back(pack(t.a)); v.push_back(pack(t.b)); v.push_back(pack(t.c));
-                m.push_back(pack(t.color)); m.push_back(pack(t.emission));
+                std::array<float, 6> key{t.color[0], t.color[1], t.color[2],
+                    t.emission[0], t.emission[1], t.emission[2]};
+                auto [it, inserted] = material_map.emplace(key, uint32_t(m.size() / 2));
+                if (inserted) { m.push_back(pack(t.color)); m.push_back(pack(t.emission)); }
+                material_index.push_back(it->second);
                 normals_cpu.push_back(pack(scale(n, 1.f / len), area));
                 double power = double(area) * (.2126 * t.emission[0] + .7152 * t.emission[1] + .0722 * t.emission[2]);
                 if (power > 0.0) { emitters.push_back(i); weights.push_back(power); }
             }
 
-            // Collapse the binary hierarchy into eight-way nodes. Expand the
-            // largest frontier first; every child stores three packed 16-bit slabs.
+            // Four-way nodes in structure-of-arrays order: all four quantized
+            // X/Y/Z slabs and the four references are contiguous vector loads.
             auto wide = [&](auto &&self, uint32_t source, uint32_t parent, uint32_t slot) -> uint32_t {
                 uint32_t id = uint32_t(p.size());
                 p.push_back(luisa::make_uint2(parent, slot));
                 auto bounds = tree[source].bounds;
                 V extent = sub(bounds.hi, bounds.lo);
                 b.push_back(pack(bounds.lo)); b.push_back(pack(extent));
-                c.resize(c.size() + 8, luisa::make_uint4(0u, 0u, 0u, invalid));
+                c.resize(c.size() + 4, luisa::make_uint4(0u));
+                uint32_t qx[4]{}, qy[4]{}, qz[4]{}, refs[4]{invalid, invalid, invalid, invalid};
                 std::vector<uint32_t> frontier{source};
-                while (frontier.size() < 8)
+                while (frontier.size() < 4)
                 {
                     size_t largest = frontier.size(); float area = -1.f;
                     for (size_t j = 0; j < frontier.size(); ++j)
@@ -193,8 +203,12 @@ namespace research
                         uint32_t hi = uint32_t(std::clamp(std::ceil((double(n.bounds.hi[a]) - bounds.lo[a]) * f) + 1.0, 0.0, 65535.0));
                         q[a] = lo | (hi << 16u);
                     }
-                    c[id * 8 + j] = luisa::make_uint4(q[0], q[1], q[2], ref);
+                    qx[j] = q[0]; qy[j] = q[1]; qz[j] = q[2]; refs[j] = ref;
                 }
+                c[id * 4] = luisa::make_uint4(qx[0], qx[1], qx[2], qx[3]);
+                c[id * 4 + 1] = luisa::make_uint4(qy[0], qy[1], qy[2], qy[3]);
+                c[id * 4 + 2] = luisa::make_uint4(qz[0], qz[1], qz[2], qz[3]);
+                c[id * 4 + 3] = luisa::make_uint4(refs[0], refs[1], refs[2], refs[3]);
                 return id;
             };
             wide(wide, 0u, invalid, 0u);
@@ -294,6 +308,7 @@ namespace research
 
             vertices = gpu.create_buffer<luisa::float4>(v.size());
             materials = gpu.create_buffer<luisa::float4>(m.size());
+            material_ids = gpu.create_buffer<uint32_t>(material_index.size());
             normals = gpu.create_buffer<luisa::float4>(normals_cpu.size());
             boxes = gpu.create_buffer<luisa::float4>(b.size());
             children = gpu.create_buffer<luisa::uint4>(c.size());
@@ -306,10 +321,10 @@ namespace research
             light_leaves = gpu.create_buffer<uint32_t>(leaf_of.size());
             bytes = sizeof(sobol_directions) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
-                probability.size() * sizeof(float) + light_b.size() * sizeof(luisa::float4) +
+                material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + light_b.size() * sizeof(luisa::float4) +
                 light_n.size() * sizeof(luisa::uint4) + leaf_of.size() * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
-                << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
+                << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
                 << directions.copy_from(sobol_directions) << light_bounds.copy_from(light_b.data())
