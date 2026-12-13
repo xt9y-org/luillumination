@@ -15,7 +15,7 @@ namespace research
         float reflectivity = 0.f;
         bool raster = false;
         bool raster_capture = false;
-        float sun = 2.f;
+        bool material_colors = false;
         float reflection_roughness = .15f;
         bool parallax = true;
         uint32_t reflection_mode = 0u, reflection_slot = 0u;
@@ -24,6 +24,7 @@ namespace research
         bool roughness_override = false;
         uint32_t mesh_id = 0u, assignment_serial = 0u, rebake_serial = 0u;
         bool assign_all = false;
+        luisa::float3 initial_probe{};
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
