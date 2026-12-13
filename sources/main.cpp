@@ -208,7 +208,7 @@ namespace renderer
     static bool PERFORMANCE_ONLY = false;
     static bool DEFERRED_PATH = false, RADIANCE_CACHE = false, COMPACT_BVH = false, RASTER_PRIMARY = false, VOXEL_DDA = false;
     static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4;
-    static bool NORMAL_LIGHTS = false, DEFERRED_ADAPTIVE = false, PACKET_SHADOWS = false;
+    static bool NORMAL_LIGHTS = false, DEFERRED_ADAPTIVE = false, PACKET_SHADOWS = false, PERSISTENT_WAVEFRONT = false;
     static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
@@ -314,6 +314,8 @@ namespace renderer
             if (WAVEFRONT)
             {
                 if (ImGui::Checkbox("Fixed-slot wavefront (no queue atomics)", &DENSE_WAVEFRONT))
+                    COMPARISON.measured = false;
+                if (!DENSE_WAVEFRONT && ImGui::Checkbox("Persistent GPU queue workers", &PERSISTENT_WAVEFRONT))
                     COMPARISON.measured = false;
                 if (!DENSE_WAVEFRONT && ImGui::Checkbox("Sort wavefront rays (origin + direction)", &REORDER))
                     COMPARISON.measured = false;
@@ -509,7 +511,7 @@ namespace renderer
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
             SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
-            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS, PERSISTENT_WAVEFRONT
         };
     }
 
@@ -945,7 +947,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; bool wave = false, sort = false, fused = false, dense = false, deferred_adaptive = false, packet = false; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; bool wave = false, sort = false, fused = false, dense = false, deferred_adaptive = false, packet = false, persistent = false; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -987,6 +989,7 @@ namespace renderer
             {"wavefront-dense8-bvh", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, true, false, false, 4u, false, true, false, true, true},
             {"wavefront-shadow-sort16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, true, false, false, 4u, false, true, true, false},
             {"wavefront-packet16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, false, false, false, 4u, false, true, true, false, false, false, true},
+            {"wavefront-persistent16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, true, false, false, 4u, false, true, false, true, false, false, false, true},
             {"deferred-direct16", true, 1u, false, 0u, 16u, 16u, false, false, 3u, true, false, true, false, false, 2u, true},
             {"deferred-adaptive16", true, 1u, false, 0u, 16u, 16u, false, false, 3u, true, false, true, false, false, 2u, true, false, false, false, false, true}
         };
@@ -1034,6 +1037,7 @@ namespace renderer
             input.dense_wavefront = test.dense;
             input.deferred_adaptive = test.deferred_adaptive;
             input.packet_shadows = test.packet;
+            input.persistent_wavefront = test.persistent;
             input.deferred_direct = test.direct;
             input.deferred_indirect = test.spp;
             input.probe_spacing = test.spacing;
