@@ -9,17 +9,17 @@ namespace research
     static lcompute::Float3 secondary_radiance(SoftwareScene &scene,
         lcompute::Float3 p, lcompute::Float3 n, lcompute::UInt id,
         lcompute::UInt sample, lcompute::UInt seed, lcompute::Float environment,
-        lcompute::Bool spatial, TraceStats *stats = nullptr)
+        lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false)
     {
         using namespace lcompute;
         auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
         Float3 result = make_float3(0.f);
         if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
-            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats);
+            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats, compact);
             auto d = sample_cosine(n, sample_dimension(scene.directions, sample, 6u, seed),
                 sample_dimension(scene.directions, sample, 7u, seed));
             auto o = offset_ray(p, n);
-            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, stats);
+            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, stats, compact);
             Float3 incoming = make_float3(environment);
             if_(hit != SoftwareScene::invalid, [&] {
                 auto p2 = o + d * t;
@@ -37,7 +37,7 @@ namespace research
                 });
                 auto c = scene.materials->read(mat).xyz();
                 if_(max(c.x, max(c.y, c.z)) > 0.f, [&] {
-                    incoming += c * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats);
+                    incoming += c * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats, compact);
                 });
             });
             result = color * (direct + incoming);
@@ -68,6 +68,7 @@ namespace research
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
         luisa::uint2 size;
         float cell;
+        bool compact_mode;
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
@@ -75,8 +76,8 @@ namespace research
     public:
         std::array<double, 4> timings{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
-            lcompute::Buffer<uint32_t> &beam_cache)
-            : size(resolution)
+            lcompute::Buffer<uint32_t> &beam_cache, bool compact)
+            : size(resolution), compact_mode(compact)
         {
             using namespace lcompute;
             position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
@@ -98,11 +99,11 @@ namespace research
             }
             cell = std::max(std::sqrt(diagonal2) / 2048.f, 1e-4f);
             const float inv_cell = 1.f / cell;
-            auto key_for = [inv_cell, &scene](Float3 p, UInt id, Float3 n) {
+            auto key_for = [inv_cell, lo, &scene](Float3 p, UInt id, Float3 n) {
                 UInt side = select(0u, 0x80000000u, dot(n, scene.normals->read(id).xyz()) < 0.f);
-                return make_uint4(as<uint32_t>(cast<int>(floor(p.x * inv_cell))),
-                    as<uint32_t>(cast<int>(floor(p.y * inv_cell))),
-                    as<uint32_t>(cast<int>(floor(p.z * inv_cell))), id | side);
+                return make_uint4(as<uint32_t>(cast<int>(floor((p.x - lo[0]) * inv_cell))),
+                    as<uint32_t>(cast<int>(floor((p.y - lo[1]) * inv_cell))),
+                    as<uint32_t>(cast<int>(floor((p.z - lo[2]) * inv_cell))), id | side);
             };
             auto slot_for = [](UInt4 k) {
                 return sample_hash(k.x ^ sample_hash(k.y) ^ sample_hash(k.z) ^ sample_hash(k.w)) & (capacity - 1u);
@@ -123,7 +124,7 @@ namespace research
                 UInt offset = ((xy.y / tile) * ((wh.x + tile - 1u) / tile) + xy.x / tile) * primary_stride;
                 TraceStats s;
                 auto [t, id] = trace_software(scene, camera, ray, 1e30f, false, Bool(false),
-                    s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams);
+                    s.paths, s.shadows, s.boxes, s.triangles, SoftwareScene::invalid, &beam_cache, offset, beams, compact);
                 Float4 P = make_float4(0.f), N = make_float4(0.f);
                 Float3 L = make_float3(0.f);
                 if_(id != SoftwareScene::invalid, [&] {
@@ -147,7 +148,7 @@ namespace research
                         UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
                         Float3 sum = make_float3(0.f);
                         for (auto i : dynamic_range(spp))
-                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial);
+                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact);
                         output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
                     });
                 });
@@ -171,7 +172,7 @@ namespace research
                             auto d = sample_cosine(n, sample_dimension(scene.directions, i, 0u, h),
                                 sample_dimension(scene.directions, i, 1u, h));
                             auto o = offset_ray(p.xyz(), n);
-                            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false);
+                            auto [t, hit] = probe_trace(scene, o, d, 1e30f, false, nullptr, compact);
                             if_(hit == SoftwareScene::invalid, [&] { sum += make_float3(environment); })
                                 .else_([&] {
                                     auto q = o + d * t;
@@ -193,7 +194,7 @@ namespace research
                                         });
                                     });
                                     if_(!found, [&] {
-                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial);
+                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial, nullptr, compact);
                                     });
                                 });
                         }
@@ -221,7 +222,7 @@ namespace research
                     UInt h = sample_hash(slot ^ seed ^ 0x243f6a88u);
                     Float3 sum = make_float3(0.f);
                     for (auto i : dynamic_range(4u))
-                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial);
+                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial, nullptr, compact);
                     auto old = values->read(slot);
                     Float count = 0.f;
                     if_(equal(key, keys->read(slot)), [&] { count = min(old.w, 60.f); });
@@ -231,6 +232,7 @@ namespace research
             });
         }
 
+        bool compact() const { return compact_mode; }
         size_t bytes() const
         {
             return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4)) +
