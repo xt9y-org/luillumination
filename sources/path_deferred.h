@@ -72,7 +72,7 @@ namespace research
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
         luisa::uint2 size;
         float cell;
-        bool compact_mode, voxel_mode;
+        bool compact_mode, voxel_mode, cache_mode, raster_mode;
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
@@ -81,21 +81,21 @@ namespace research
         std::array<double, 4> timings{};
         std::array<uint64_t, 2> hit_miss{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
-            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel)
-            : size(resolution), compact_mode(compact), voxel_mode(voxel)
+            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel, bool cache, bool raster)
+            : size(resolution), compact_mode(compact), voxel_mode(voxel), cache_mode(cache), raster_mode(raster)
         {
             using namespace lcompute;
             position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
             normal = gpu.create_image<float>(PixelStorage::FLOAT4, size);
             size_t pixels = size_t(size.x) * size.y;
-            keys = gpu.create_buffer<U4>(capacity);
-            values = gpu.create_buffer<F4>(capacity);
-            owners = gpu.create_buffer<uint32_t>(capacity);
-            request_keys = gpu.create_buffer<U4>(pixels);
-            requests = gpu.create_buffer<F4>(pixels);
-            cache_stats = gpu.create_buffer<luisa::uint2>(pixels);
+            keys = gpu.create_buffer<U4>(cache ? capacity : 1u);
+            values = gpu.create_buffer<F4>(cache ? capacity : 1u);
+            owners = gpu.create_buffer<uint32_t>(cache ? capacity : 1u);
+            request_keys = gpu.create_buffer<U4>(cache ? pixels : 1u);
+            requests = gpu.create_buffer<F4>(cache ? pixels : 1u);
+            cache_stats = gpu.create_buffer<luisa::uint2>(cache ? pixels : 1u);
             size_t slots = beam_cache.size() / primary_stride * primary_capacity;
-            if (slots * 3u * sizeof(F4) <= 64u * 1024u * 1024u) projection_slots = slots;
+            if (raster && slots * 3u * sizeof(F4) <= 64u * 1024u * 1024u) projection_slots = slots;
             projected = gpu.create_buffer<F4>(std::max(size_t(1), projection_slots * 3u));
             // Small, fixed world-space cells. Triangle and side form part of
             // the key so adjacent unrelated surfaces cannot share entries.
@@ -317,10 +317,14 @@ namespace research
 
         bool compact() const { return compact_mode; }
         bool voxel() const { return voxel_mode; }
+        bool cache_enabled() const { return cache_mode; }
+        bool raster_enabled() const { return raster_mode; }
         size_t bytes() const
         {
-            return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
-                size_t(capacity) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t)) +
+            size_t pixels = size_t(size.x) * size.y;
+            return pixels * 2 * sizeof(F4) +
+                (cache_mode ? pixels : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
+                (cache_mode ? capacity : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t)) +
                 std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
         }
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
@@ -329,6 +333,7 @@ namespace research
             bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented)
         {
             timings = {}; hit_miss = {};
+            report = report && cache;
             auto start = std::chrono::steady_clock::now();
             auto finish = [&](size_t i) {
                 if (!profile) return;
