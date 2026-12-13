@@ -33,7 +33,9 @@ namespace research
             Float limit = 1e30f;
             Bool valid = true;
             if_(kind != 0u, [&] {
-                auto [t, id] = probe_trace(scene, o, d, limit, false);
+                UInt p = 0u, s = 0u, b = 0u, q = 0u;
+                auto [t, id] = trace_software(scene, o, d, limit, false, Bool(false),
+                    p, s, b, q, SoftwareScene::invalid, nullptr, 0u, Bool(false), false, false, true);
                 valid = id != SoftwareScene::invalid;
                 if_(valid, [&] {
                     Float3 p = o + d * t, n = scene.normals->read(id).xyz();
