@@ -266,7 +266,7 @@ namespace research
             // Each source mesh is explicitly associated with one cubemap.
             // Neither camera distance nor a proxy overlap changes the association.
             UInt mesh = min(cast<U>(_scene.triangles->read(triangle * 5u).w),
-                max(_scene.mesh_count, 1u) - 1u);
+                std::max(_scene.mesh_count, 1u) - 1u);
             UInt slot = min(_mesh_probes->read(mesh), COUNT - 1u);
             Float3 result = make_float3(environment);
             if_(_metadata->read(slot * 3u).w > .5f, [&] {
@@ -511,9 +511,20 @@ namespace research
             Float3 f0 = make_float3(.04f) * (1.f - metal) + color * metal;
             f0 += (make_float3(.98f) - f0) * mirror;
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
-            UInt x = min(cast<U>(nv * 64.f), 63u);
-            UInt y = min(cast<U>(rough * 64.f), 63u);
-            auto lut = _lut->read(y * 64u + x);
+            // The split-sum lookup is a continuous 2D function of NdotV
+            // and perceptual roughness. Bilinear filtering avoids banding.
+            Float2 texel = clamp(make_float2(nv, rough) * 64.f - .5f,
+                make_float2(0.f), make_float2(63.f));
+            Float2 cell = floor(texel), frac = texel - cell;
+            UInt x = cast<U>(cell.x), y = cast<U>(cell.y);
+            UInt x1 = min(x + 1u, 63u), y1 = min(y + 1u, 63u);
+            auto a = _lut->read(y * 64u + x);
+            auto b = _lut->read(y * 64u + x1);
+            auto c = _lut->read(y1 * 64u + x);
+            auto e = _lut->read(y1 * 64u + x1);
+            auto low = a + (b - a) * frac.x;
+            auto high = c + (e - c) * frac.x;
+            auto lut = low + (high - low) * frac.y;
             auto f = f0 + (make_float3(1.f) - f0) * pow(1.f - nv, 5.f);
             auto [direct, spec] = direct_sun(p, n, -d, f0, max(rough, .04f), sun);
             auto kd = color * (1.f - metal) * (make_float3(1.f) - f);
