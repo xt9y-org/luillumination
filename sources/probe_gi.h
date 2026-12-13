@@ -222,13 +222,13 @@ namespace research
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         float _spacing;
-        B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut;
+        B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut, _sh_partial;
         S1 _clear, _build_lut;
         lcompute::Shader1D<F3, float> _relocate;
         CaptureShader _capture, _raster_capture;
         nanite_renderer *_capture_renderer = nullptr;
         lcompute::Shader1D<U, U> _filter, _publish;
-        lcompute::Shader1D<U> _project;
+        lcompute::Shader1D<U> _project, _reduce_sh;
         MainShader _main, _raster;
         std::array<Slot, probes::COUNT> _slots{};
         int _active = -1;
@@ -316,7 +316,7 @@ namespace research
                 auto cell = make_int3(cast<int>(f.x), cast<int>(f.y), cast<int>(f.z));
                 auto frac = grid - f;
                 Float3 sum = make_float3(0.f);
-                Float weight = 0.f, spatial = 0.f;
+                Float weight = 0.f, spatial = 0.f, visible_spatial = 0.f;
                 Float w0 = 0.f, w1 = 0.f;
                 UInt s0 = 0u, s1 = 0u;
                 for (auto k : dynamic_range(8u))
@@ -338,7 +338,9 @@ namespace research
                         auto q = _metadata->read(slot * 4u + 1u).xyz() - p;
                         Float facing = clamp(dot(n, q / max(length(q), 1e-6f)) * .5f + .5f,
                             .05f, 1.f);
-                        w *= facing * facing * visibility(slot, p, n);
+                        Float visible = visibility(slot, p, n);
+                        visible_spatial += w * visible;
+                        w *= facing * facing * visible;
                         Float3 e = make_float3(0.f);
                         for (auto j : dynamic_range(9u))
                             e += _coefficients->read(slot * 9u + j).xyz() * sh(j, n);
@@ -355,13 +357,14 @@ namespace research
                     // Fade at the cascade boundary, but do not replace occluded light with sky.
                     Float coverage = clamp(spatial, 0.f, 1.f);
                     Float blend = remaining * coverage;
-                    diffuse += sum / weight * blend;
+                    Float attenuation = clamp(visible_spatial / max(spatial, 1e-6f) * 2.f, 0.f, 1.f);
+                    diffuse += sum / weight * blend * attenuation;
                     if (specular)
                     {
                         Float3 s = make_float3(0.f);
                         if_(w0 > 0.f, [&] { s += reflection(s0, p, r, roughness) * w0; });
                         if_(w1 > 0.f, [&] { s += reflection(s1, p, r, roughness) * w1; });
-                        reflected += s / max(w0 + w1, 1e-6f) * blend;
+                        reflected += s / max(w0 + w1, 1e-6f) * blend * attenuation;
                     }
                     remaining -= blend;
                 }).else_([&] {
@@ -466,21 +469,37 @@ namespace research
             });
 
             _project = _gpu.compile<1>([&](UInt side) {
-                UInt j = dispatch_id().x;
+                // One invocation per coefficient and 32 angular samples.
+                // This keeps long serial integrations out of individual GPU lanes.
+                UInt i = dispatch_id().x;
+                UInt chunks = (6u * side * side + 31u) / 32u;
+                UInt j = i / chunks, begin = (i % chunks) * 32u;
                 Float3 value = make_float3(0.f);
                 Float weight = 0.f;
-                for (auto i : dynamic_range(6u * side * side))
+                for (auto k : dynamic_range(32u))
                 {
-                    UInt face = i / (side * side), pixel = i % (side * side);
-                    Float u = (cast<float>(pixel % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
-                    Float v = (cast<float>(pixel / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
-                    Float q = 1.f + u * u + v * v;
-                    Float solid = 1.f / (q * sqrt(q));
-                    value += _scratch->read(i).xyz() * (sh(j, direction(face, u, v)) * solid);
-                    weight += solid;
+                    UInt t = begin + k;
+                    if_(t < 6u * side * side, [&] {
+                        UInt face = t / (side * side), pixel = t % (side * side);
+                        Float u = (cast<float>(pixel % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                        Float v = (cast<float>(pixel / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                        Float q = 1.f + u * u + v * v;
+                        Float solid = 1.f / (q * sqrt(q));
+                        value += _scratch->read(t).xyz() * (sh(j, direction(face, u, v)) * solid);
+                        weight += solid;
+                    });
                 }
+                _sh_partial->write(i, make_float4(value, weight));
+            });
+
+            _reduce_sh = _gpu.compile<1>([&](UInt side) {
+                UInt j = dispatch_id().x;
+                UInt chunks = (6u * side * side + 31u) / 32u;
+                Float4 sum = make_float4(0.f);
+                for (auto i : dynamic_range(chunks))
+                    sum += _sh_partial->read(j * chunks + i);
                 Float band = ite(j == 0u, PI, ite(j < 4u, 2.f * PI / 3.f, PI / 4.f));
-                _scratch_sh->write(j, make_float4(value * (4.f * PI * band / weight), 0.f));
+                _scratch_sh->write(j, make_float4(sum.xyz() * (4.f * PI * band / max(sum.w, 1e-8f)), 0.f));
             });
 
             _publish = _gpu.compile<1>([&](UInt slot, UInt side) {
@@ -808,7 +827,8 @@ namespace research
                 stream << _filter(level, side).dispatch(6u * w * w);
             }
             else if (_stage == 6u + levels)
-                stream << _project(side).dispatch(9u);
+                stream << _project(side).dispatch(9u * ((6u * side * side + 31u) / 32u))
+                    << _reduce_sh(side).dispatch(9u);
             else
             {
                 stream << _publish(i, side).dispatch(8u * side * side - 2u);
@@ -831,6 +851,7 @@ namespace research
             _coefficients = gpu.create_buffer<F4>(COUNT * 9u);
             _scratch = gpu.create_buffer<F4>(TEXELS);
             _scratch_sh = gpu.create_buffer<F4>(9u);
+            _sh_partial = gpu.create_buffer<F4>(9u * ((6u * SIDE * SIDE + 31u) / 32u));
             _scratch_meta = gpu.create_buffer<F4>(2u);
             _lut = gpu.create_buffer<F4>(64u * 64u);
             compile();
