@@ -172,8 +172,20 @@ namespace research
                 uint32_t id = uint32_t(p.size());
                 p.push_back(luisa::make_uint2(parent, slot));
                 auto bounds = tree[source].bounds;
-                V extent = sub(bounds.hi, bounds.lo);
-                b.push_back(pack(bounds.lo)); b.push_back(pack(extent));
+                V extent = sub(bounds.hi, bounds.lo), base{}, step{};
+                for (int a = 0; a < 3; ++a)
+                {
+                    // Expand once on CPU, instead of computing a guard and
+                    // quantization scale on every GPU node visit.
+                    double pad = std::max(1e-8, (std::abs(double(bounds.lo[a])) +
+                        std::abs(double(extent[a]))) * 1.9073486328125e-6);
+                    base[a] = std::nextafter(float(double(bounds.lo[a]) - pad),
+                        -std::numeric_limits<float>::infinity());
+                    double upper = double(bounds.hi[a]) + pad;
+                    step[a] = std::nextafter(float((upper - double(base[a])) / 65535.0),
+                        std::numeric_limits<float>::infinity());
+                }
+                b.push_back(pack(base)); b.push_back(pack(step));
                 c.resize(c.size() + 4, luisa::make_uint4(0u));
                 uint32_t qx[4]{}, qy[4]{}, qz[4]{}, refs[4]{invalid, invalid, invalid, invalid};
                 std::vector<uint32_t> frontier{source};
@@ -198,10 +210,9 @@ namespace research
                     uint32_t q[3]{};
                     for (int a = 0; a < 3; ++a)
                     {
-                        if (!(extent[a] > 0.f)) { q[a] = 0xffff0000u; continue; }
-                        double f = 65535.0 / double(extent[a]);
-                        uint32_t lo = uint32_t(std::clamp(std::floor((double(n.bounds.lo[a]) - bounds.lo[a]) * f) - 1.0, 0.0, 65535.0));
-                        uint32_t hi = uint32_t(std::clamp(std::ceil((double(n.bounds.hi[a]) - bounds.lo[a]) * f) + 1.0, 0.0, 65535.0));
+                        double f = 1.0 / double(step[a]);
+                        uint32_t lo = uint32_t(std::clamp(std::floor((double(n.bounds.lo[a]) - base[a]) * f) - 1.0, 0.0, 65535.0));
+                        uint32_t hi = uint32_t(std::clamp(std::ceil((double(n.bounds.hi[a]) - base[a]) * f) + 1.0, 0.0, 65535.0));
                         q[a] = lo | (hi << 16u);
                     }
                     qx[j] = q[0]; qy[j] = q[1]; qz[j] = q[2]; refs[j] = ref;
