@@ -15,7 +15,6 @@ namespace research
         auto &normals = scene.normals;
         auto &materials = scene.materials;
         auto &material_ids = scene.material_ids;
-        auto &vertices = scene.vertices;
         auto &directions = scene.directions;
         const uint32_t nl = scene.light_count;
 
@@ -111,9 +110,8 @@ namespace research
                     {
                         auto [light, selection_pdf] = select_light(scene, point,
                             rng(dim), rng(dim + 1u), spatial_lights);
-                        auto a = vertices->read(light * 3u).xyz();
-                        auto b = vertices->read(light * 3u + 1u).xyz();
-                        auto c = vertices->read(light * 3u + 2u).xyz();
+                        auto tri = scene.triangle(light);
+                        auto a = tri.a, b = tri.b, c = tri.c;
                         Float r = sqrt(rng(dim + 2u)), v = rng(dim + 3u);
                         Float3 lp = a + (b - a) * (r * (1.f - v)) + (c - a) * (r * v);
                         auto delta = lp - point;
