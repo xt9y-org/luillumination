@@ -355,7 +355,7 @@ namespace research
     struct PathLighting { lcompute::Float3 direct,indirect; };
     static PathLighting reference_path(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 dir,
         lcompute::Float first_t,lcompute::UInt first_id,lcompute::UInt max_depth,lcompute::Float environment,
-        lcompute::UInt state)
+        lcompute::UInt state,bool unit_primary=false)
     {
         using namespace lcompute;
         const auto &tris=scene.triangles;
@@ -395,7 +395,8 @@ namespace research
 
                 auto e1 = tris->read(id * 5u + 1u).xyz();
                 auto e2 = tris->read(id * 5u + 2u).xyz();
-                auto color = base_color(scene, id, origin + dir * t);
+                Float3 color = base_color(scene, id, origin + dir * t);
+                if(unit_primary)if_(bounce==0u,[&]{color=make_float3(1.f);});
                 auto emission = tris->read(id * 5u + 4u).xyz();
 
                 Float3 point = origin + dir * t;
@@ -419,8 +420,10 @@ namespace research
                     });
                 }
 
-                if_(bounce<=1u,[&]{direct+=throughput*emission*weight;})
-                    .else_([&]{indirect+=throughput*emission*weight;});
+                if_((bounce!=0u)|Bool(!unit_primary),[&]{
+                    if_(bounce<=1u,[&]{direct+=throughput*emission*weight;})
+                        .else_([&]{indirect+=throughput*emission*weight;});
+                });
                 if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
 
                 // Next-event estimation and power-heuristic MIS.
