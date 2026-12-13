@@ -13,6 +13,7 @@ namespace research
         using namespace lcompute;
 
         auto &materials = scene.materials;
+        auto &material_ids = scene.material_ids;
         auto &normals = scene.normals;
         auto &directions = scene.directions;
         const uint32_t nl = scene.light_count;
@@ -61,7 +62,7 @@ namespace research
                     center_normal = normals->read(id).xyz();
                     if_(dot(center_normal, dir) > 0.f, [&] { center_normal = -center_normal; });
                     center_depth = t;
-                    center_albedo = materials->read(id * 2u).xyz();
+                    center_albedo = materials->read(material_ids->read(id) * 2u).xyz();
                     footprint = max(1e-5f, t * 2.f * tan_fov / cast<float>(size.y));
                 });
             }
@@ -129,8 +130,9 @@ namespace research
                     });
 
                     auto normal_area = normals->read(id);
-                    auto color = materials->read(id * 2u).xyz();
-                    auto emission = materials->read(id * 2u + 1u).xyz();
+                    UInt material = material_ids->read(id) * 2u;
+                    auto color = materials->read(material).xyz();
+                    auto emission = materials->read(material + 1u).xyz();
 
                     Float3 point = origin + dir * t;
                     Float3 n = normal_area.xyz();
@@ -169,7 +171,7 @@ namespace research
                     {
                         auto [light_id, selection_pdf] = select_light(scene, point,
                             rng(dimension), rng(dimension + 1u), hierarchical);
-                        auto le = materials->read(light_id * 2u + 1u).xyz();
+                        auto le = materials->read(material_ids->read(light_id) * 2u + 1u).xyz();
                         auto light_normal_area = normals->read(light_id);
                         auto [lp, directional_pdf] = sample_emitter(scene, light_id, point,
                             rng(dimension + 2u), rng(dimension + 3u), solid);
