@@ -69,6 +69,7 @@ namespace research
     struct Triangle {
         V a, b, c;
         V color, emission;
+        float metallic{}, roughness{1.f};
 
         V center() const
         {
@@ -133,10 +134,12 @@ namespace research
         std::vector<Node> nodes;
         std::vector<uint32_t> lights;
         V lo{}, hi{};
+        std::vector<scene::Material> materials;
         size_t unsupported_material_triangles = 0;
 
         explicit Geometry(const scene::Data &data, size_t limit = 4000000)
         {
+            materials = data.materials;
             if (!limit || limit > 10000000)
                 throw std::runtime_error("Invalid reference triangle limit");
 
@@ -185,7 +188,8 @@ namespace research
                         vertex(mesh.indices[j]),
                         vertex(mesh.indices[j + 1]),
                         vertex(mesh.indices[j + 2]),
-                        color, emission
+                        color, emission, std::clamp(mat.metallic, 0.f, 1.f),
+                        std::clamp(mat.roughness, .04f, 1.f)
                     };
 
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
