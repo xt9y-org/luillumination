@@ -3,6 +3,7 @@
 #include "sources/cam.h"
 #include "sources/experiment.h"
 #include "sources/research_metrics.h"
+#include "sources/ray_benchmark.h"
 #include <luisa/gui/imgui_window.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -261,6 +262,11 @@ namespace renderer
             ImGui::Text("Software BVH4: %u nodes | %.1f MiB",
                 SOFTWARE_GEOMETRY->wide_count, SOFTWARE_GEOMETRY->bytes / 1048576.0);
             ImGui::Text("SAH build + upload: %.1f ms", SOFTWARE_GEOMETRY->build_ms);
+            ImGui::Text("Triangle storage: %s | compact BVH8: %u nodes",
+                SOFTWARE_GEOMETRY->packed_vertices ? "lossless indexed" : "flat", SOFTWARE_GEOMETRY->compact_count);
+            ImGui::Text("Voxel grid: %s | empty-space skip: %s",
+                SOFTWARE_GEOMETRY->voxel_ready ? "ready" : "BVH fallback",
+                SOFTWARE_GEOMETRY->distance_skip ? "on" : "off");
             ImGui::Text("Reference: %u SPP | revision %llu",
                 REFERENCE.spp, (unsigned long long)REVISION);
 
@@ -1116,6 +1122,17 @@ int main(int argc, char **argv)
         init::imgui();
         model::register_usd_plugins(argv[0]);
         init::renderer();
+        if (uint32_t count = init::env_uint("LUILLUMINATION_RAY_BENCHMARK", 0u, 0u, 256u))
+        {
+            auto input = renderer::frame(0u);
+            research::benchmark_queries(init::GPU, init::STREAM, *renderer::SOFTWARE_GEOMETRY,
+                init::RESOLUTION, input.position, input.forward, input.right, input.up,
+                input.tan_half_fov, count,
+                init::env_uint("LUILLUMINATION_RAY_COUNT", 262144u, 1024u, 1048576u),
+                init::env_uint("LUILLUMINATION_RAY_KIND", 3u, 0u, 3u));
+            init::shutdown();
+            return 0;
+        }
         init::shaders();
         init::experiments();
 
