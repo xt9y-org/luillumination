@@ -264,7 +264,8 @@ namespace renderer
                 SOFTWARE_GEOMETRY->wide_count, SOFTWARE_GEOMETRY->bytes / 1048576.0);
             ImGui::Text("SAH build + upload: %.1f ms", SOFTWARE_GEOMETRY->build_ms);
             ImGui::Text("Triangle storage: %s | compact BVH8: %u nodes",
-                SOFTWARE_GEOMETRY->packed_vertices ? "lossless indexed" : "flat", SOFTWARE_GEOMETRY->compact_count);
+                SOFTWARE_GEOMETRY->instanced_vertices ? "shared mesh vertices" :
+                (SOFTWARE_GEOMETRY->packed_vertices ? "lossless indexed" : "flat"), SOFTWARE_GEOMETRY->compact_count);
             if (SOFTWARE_GEOMETRY->instance_bvh.ready)
                 ImGui::Text("Instance BVH: %u BLAS / %u instances | %.1f MiB extra",
                     SOFTWARE_GEOMETRY->instance_bvh.mesh_count, SOFTWARE_GEOMETRY->instance_bvh.instance_count,
