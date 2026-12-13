@@ -38,11 +38,28 @@ namespace research
         lcompute::Buffer<luisa::float4> vertices, materials, normals, boxes;
         lcompute::Buffer<uint32_t> vertex_indices, vertex_blocks;
         static constexpr uint32_t vertex_block_size = 64u;
-        bool packed_vertices = false;
+        bool packed_vertices = false, instanced_vertices = false;
+        lcompute::Buffer<luisa::uint2> triangle_sources;
+        lcompute::Buffer<luisa::uint4> mesh_triangles;
+        lcompute::Buffer<luisa::float4> instance_rows;
         struct TriangleVertices { lcompute::Float3 a, b, c; };
         TriangleVertices triangle(lcompute::UInt id)
         {
             using namespace lcompute;
+            if (instanced_vertices)
+            {
+                auto source = triangle_sources->read(id);
+                auto tri = mesh_triangles->read(source.x);
+                auto r0 = instance_rows->read(source.y * 3u);
+                auto r1 = instance_rows->read(source.y * 3u + 1u);
+                auto r2 = instance_rows->read(source.y * 3u + 2u);
+                auto transform = [&](UInt index) {
+                    auto p = vertices->read(index).xyz();
+                    return make_float3(dot(r0.xyz(), p) + r0.w,
+                        dot(r1.xyz(), p) + r1.w, dot(r2.xyz(), p) + r2.w);
+                };
+                return {transform(tri.x), transform(tri.y), transform(tri.z)};
+            }
             if (packed_vertices)
             {
                 UInt base = vertex_blocks->read(id / vertex_block_size);
@@ -700,6 +717,68 @@ namespace research
                 }
             }
 
+            // Optional source-mesh storage replaces (rather than supplements)
+            // the candidate's world-space vertex buffer when it saves memory.
+            // Triangle IDs, world-space material/normal tables and BVHs stay
+            // stable. Transformed vertices may differ by FP32 roundoff.
+            std::vector<luisa::uint2> source_ids;
+            std::vector<luisa::uint4> source_triangles;
+            std::vector<luisa::float4> source_rows;
+            const char *instance_storage = std::getenv("LUILLUMINATION_INSTANCE_VERTICES");
+            if (source && instance_storage && instance_storage[0] == '1')
+            {
+                size_t old_bytes = v.size() * sizeof(luisa::float4) +
+                    (indices.size() + blocks.size()) * sizeof(uint32_t);
+                size_t estimate = primitives.size() * sizeof(luisa::uint2) +
+                    source->instances.size() * 3u * sizeof(luisa::float4);
+                std::vector<uint32_t> mesh_base(source->meshes.size(), invalid);
+                std::vector<bool> used(source->meshes.size(), false);
+                for (const auto &inst : source->instances) used[inst.mesh_id] = true;
+                for (size_t j = 0u; j < used.size(); ++j)
+                    if (used[j])
+                    {
+                        const auto &mesh = source->meshes[j];
+                        estimate += (mesh.positions.size() / 3u + mesh.indices.size() / 3u) * sizeof(luisa::float4);
+                    }
+                if (estimate < old_bytes)
+                {
+                    std::vector<luisa::float4> local_vertices;
+                    for (size_t j = 0u; j < used.size(); ++j)
+                        if (used[j])
+                        {
+                            const auto &mesh = source->meshes[j];
+                            uint32_t base = uint32_t(local_vertices.size());
+                            mesh_base[j] = uint32_t(source_triangles.size());
+                            for (size_t k = 0u; k < mesh.positions.size(); k += 3u)
+                                local_vertices.push_back(pack({mesh.positions[k], mesh.positions[k+1u], mesh.positions[k+2u]}));
+                            for (size_t k = 0u; k < mesh.indices.size(); k += 3u)
+                                source_triangles.push_back(luisa::make_uint4(base + mesh.indices[k],
+                                    base + mesh.indices[k+1u], base + mesh.indices[k+2u], 0u));
+                        }
+                    source_rows.reserve(source->instances.size() * 3u);
+                    for (const auto &inst : source->instances)
+                        for (uint32_t a = 0u; a < 3u; ++a)
+                            source_rows.push_back(luisa::make_float4(inst.transform[a*4u], inst.transform[a*4u+1u],
+                                inst.transform[a*4u+2u], inst.transform[a*4u+3u]));
+                    source_ids.reserve(primitives.size());
+                    for (const auto &p : primitives)
+                    {
+                        const auto &t = geometry.triangles[p.id];
+                        source_ids.push_back(luisa::make_uint2(mesh_base[source->instances[t.instance_id].mesh_id] +
+                            t.primitive_id, t.instance_id));
+                    }
+                    v.swap(local_vertices);
+                    packed_vertices = false; instanced_vertices = true;
+                    indices.assign(1u, 0u); blocks.assign(1u, 0u);
+                }
+            }
+            if (!instanced_vertices)
+            {
+                source_ids.resize(1u); source_triangles.resize(1u); source_rows.resize(1u);
+            }
+            triangle_sources = gpu.create_buffer<luisa::uint2>(source_ids.size());
+            mesh_triangles = gpu.create_buffer<luisa::uint4>(source_triangles.size());
+            instance_rows = gpu.create_buffer<luisa::float4>(source_rows.size());
             vertices = gpu.create_buffer<luisa::float4>(v.size());
             vertex_indices = gpu.create_buffer<uint32_t>(indices.size());
             vertex_blocks = gpu.create_buffer<uint32_t>(blocks.size());
@@ -724,7 +803,10 @@ namespace research
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + (spatial.size() + oriented.size()) * sizeof(luisa::uint4) +
                 emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
                 (leaf_refs.size() + voxels.size() + distances.size() + indices.size() + blocks.size()) * sizeof(uint32_t);
-            stream << vertices.copy_from(v.data()) << vertex_indices.copy_from(indices.data())
+            bytes += source_ids.size() * sizeof(luisa::uint2) + source_triangles.size() * sizeof(luisa::uint4) +
+                source_rows.size() * sizeof(luisa::float4);
+            stream << triangle_sources.copy_from(source_ids.data()) << mesh_triangles.copy_from(source_triangles.data())
+                << instance_rows.copy_from(source_rows.data()) << vertices.copy_from(v.data()) << vertex_indices.copy_from(indices.data())
                 << vertex_blocks.copy_from(blocks.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
