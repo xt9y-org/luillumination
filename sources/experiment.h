@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/realtime_path.h"
+#include "sources/path_fast.h"
 #include "sources/path_wavefront.h"
 #include <memory>
 #include <vector>
@@ -12,7 +13,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time;
+        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time, fast_raw;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -26,6 +27,7 @@ namespace research
         virtual std::array<uint64_t, 4> ray_counts() const { return {}; }
         virtual size_t working_bytes() const { return 0; }
         virtual std::array<double, 4> pass_times() const { return {}; }
+        virtual uint32_t sample_groups() const { return 1u; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -48,6 +50,14 @@ namespace research
         lcompute::Device &gpu;
         SoftwareScene &scene;
         PathBuffers buffers;
+        using Fast = decltype(fast_path_shader(std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>()));
+        using ResolveFast = decltype(resolve_fast_path_shader(std::declval<lcompute::Device &>()));
+        Fast fast;
+        ResolveFast resolve_fast;
+        lcompute::Buffer<luisa::float4> partial;
+        size_t partial_capacity = 0;
+        uint32_t active_groups = 1u;
+        bool fast_ready = false;
         Shader shader, guided_shader;
         Filter filter;
         Compose compose;
@@ -69,10 +79,12 @@ namespace research
         uint32_t samples() const override { return spp; }
         std::array<uint64_t, 4> ray_counts() const override { return counts; }
         std::array<double, 4> pass_times() const override { return times; }
+        uint32_t sample_groups() const override { return active_groups; }
         size_t working_bytes() const override
         {
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
-                buffers.counter_capacity * sizeof(luisa::uint4) + (queued ? queued->working_bytes() : 0u);
+                buffers.counter_capacity * sizeof(luisa::uint4) + partial_capacity * sizeof(luisa::float4) +
+                (queued ? queued->working_bytes() : 0u);
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
@@ -102,7 +114,36 @@ namespace research
                 times[pass] = std::chrono::duration<double, std::milli>(end - pass_start).count();
                 pass_start = end;
             };
-            if (frame.wavefront)
+            active_groups = 1u;
+            bool use_fast = frame.fast_raw && frame.max_depth == 3u && !frame.wavefront &&
+                !denoise && !frame.adaptive && !frame.profile_rays && !frame.solid_angle && !frame.environment_nee;
+            if (use_fast)
+            {
+                if (!fast_ready)
+                {
+                    fast = fast_path_shader(gpu, scene);
+                    resolve_fast = resolve_fast_path_shader(gpu);
+                    fast_ready = true;
+                }
+                constexpr size_t budget = 32u * 1024u * 1024u;
+                for (uint32_t group : {4u, 2u})
+                    if (spp >= group * 2u && spp % group == 0u &&
+                        pixels * group * sizeof(luisa::float4) <= budget)
+                    { active_groups = group; break; }
+                size_t needed = active_groups == 1u ? 1u : pixels * active_groups;
+                if (needed > partial_capacity)
+                {
+                    partial = gpu.create_buffer<luisa::float4>(needed);
+                    partial_capacity = needed;
+                }
+                auto size = output.size();
+                stream << fast(output, partial, frame.position, frame.forward, frame.right,
+                    frame.up, frame.tan_half_fov, spp, active_groups, seed,
+                    frame.environment, frame.hierarchical_lights).dispatch(size.x * active_groups, size.y);
+                if (active_groups > 1u)
+                    stream << resolve_fast(output, partial, active_groups).dispatch(size);
+            }
+            else if (frame.wavefront)
             {
                 if (!queued) queued = std::make_unique<PathWavefront>(gpu, scene);
                 queued->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
