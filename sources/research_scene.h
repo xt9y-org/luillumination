@@ -69,6 +69,7 @@ namespace research
     struct Triangle {
         V a, b, c;
         V color, emission;
+        uint32_t instance_id = 0u, primitive_id = 0u;
 
         V center() const
         {
@@ -140,8 +141,9 @@ namespace research
             if (!limit || limit > 10000000)
                 throw std::runtime_error("Invalid reference triangle limit");
 
-            for (const auto &instance : data.instances)
+            for (uint32_t instance_id = 0u; instance_id < data.instances.size(); ++instance_id)
             {
+                const auto &instance = data.instances[instance_id];
                 if (instance.mesh_id >= data.meshes.size())
                     throw std::runtime_error("Invalid mesh ID");
 
@@ -185,7 +187,7 @@ namespace research
                         vertex(mesh.indices[j]),
                         vertex(mesh.indices[j + 1]),
                         vertex(mesh.indices[j + 2]),
-                        color, emission
+                        color, emission, instance_id, uint32_t(j / 3u)
                     };
 
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
