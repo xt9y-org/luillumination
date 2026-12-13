@@ -44,9 +44,8 @@ namespace research
         {
             auto rng = [&](UInt d) { return sample_dimension(scene.directions, sample, dim + d, seed); };
             auto [id, p] = select_light(scene, point, rng(0u), rng(1u), spatial);
-            auto a = scene.vertices->read(id * 3u).xyz();
-            auto b = scene.vertices->read(id * 3u + 1u).xyz();
-            auto c = scene.vertices->read(id * 3u + 2u).xyz();
+            auto tri = scene.triangle(id);
+            auto a = tri.a, b = tri.b, c = tri.c;
             Float r = sqrt(rng(2u)), v = rng(3u);
             Float3 target = a + (b - a) * (r * (1.f - v)) + (c - a) * (r * v);
             auto delta = target - point;
@@ -98,9 +97,8 @@ namespace research
                     return sample_dimension(scene.directions, sample, dim, proposal_seed);
                 };
                 auto [id, pdf] = select_primary_light(scene, point, normal, rng(0u), rng(1u), spatial, oriented);
-                auto a = scene.vertices->read(id * 3u).xyz();
-                auto b = scene.vertices->read(id * 3u + 1u).xyz();
-                auto c = scene.vertices->read(id * 3u + 2u).xyz();
+                auto tri = scene.triangle(id);
+                auto a = tri.a, b = tri.b, c = tri.c;
                 Float r = sqrt(rng(2u)), v = rng(3u);
                 Float3 lp = a + (b - a) * (r * (1.f - v)) + (c - a) * (r * v);
                 auto delta = lp - point;
