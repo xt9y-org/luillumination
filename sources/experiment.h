@@ -295,7 +295,7 @@ namespace research
                         frame.up, frame.tan_half_fov, spp, active_groups, seed,
                         frame.environment, frame.hierarchical_lights, frame.split_stage, tile_size,
                         frame.primary_beams, buffers.counters, std::clamp(frame.direct_proposals, 1u, 4u),
-                        frame.normal_lights).dispatch(size.x * active_groups, size.y);
+                        frame.normal_lights, size, luisa::make_uint2(0u)).dispatch(size.x * active_groups, size.y);
                 }
                 else
                 {
