@@ -34,7 +34,9 @@ namespace research
         struct Bin { Bounds bounds; uint32_t count = 0; };
 
         lcompute::Buffer<luisa::float4> vertices, materials, normals, boxes;
-        lcompute::Buffer<luisa::uint4> children;
+        lcompute::Buffer<luisa::uint4> children, compact_nodes;
+        lcompute::Buffer<uint32_t> compact_leaves;
+        uint32_t compact_count = 0u;
         lcompute::Buffer<uint32_t> material_ids;
         lcompute::Buffer<luisa::uint2> parents;
         lcompute::Buffer<luisa::uint2> light_alias;
@@ -226,6 +228,76 @@ namespace research
             wide(wide, 0u, invalid, 0u);
             wide_count = uint32_t(p.size());
 
+            // Experimental 80-byte BVH8 node: FP32 origin + three packed
+            // power-of-two exponents, child/leaf bases + eight metadata bytes,
+            // then six arrays of eight quantized bounds. Leaf indirection
+            // preserves original reordered triangle IDs for MIS/materials.
+            std::vector<luisa::uint4> compact(5u);
+            std::vector<uint32_t> leaf_refs;
+            auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+            auto wide8 = [&](auto &&self, uint32_t source, uint32_t id) -> void {
+                const auto bounds = tree[source].bounds;
+                V base{}, step{};
+                uint32_t exponent = 0u;
+                for (uint32_t a = 0; a < 3u; ++a)
+                {
+                    double pad = std::max(1e-8, (std::abs(double(bounds.lo[a])) +
+                        std::abs(double(bounds.hi[a]))) * 1.9073486328125e-6);
+                    base[a] = std::nextafter(float(double(bounds.lo[a]) - pad), -INFINITY);
+                    double span = double(bounds.hi[a]) + pad - double(base[a]);
+                    int e = std::clamp(int(std::ceil(std::log2(span / 255.0))), -126, 127);
+                    step[a] = std::ldexp(1.f, e);
+                    exponent |= uint32_t(e + 127) << (8u * a);
+                }
+                std::vector<uint32_t> frontier{source};
+                while (frontier.size() < 8u)
+                {
+                    size_t largest = frontier.size(); float area = -1.f;
+                    for (size_t j = 0; j < frontier.size(); ++j)
+                    {
+                        const auto &n = tree[frontier[j]];
+                        if (!n.count && n.bounds.area() > area)
+                        { area = n.bounds.area(); largest = j; }
+                    }
+                    if (largest == frontier.size()) break;
+                    auto n = tree[frontier[largest]];
+                    frontier[largest] = n.left;
+                    frontier.insert(frontier.begin() + largest + 1, n.right);
+                }
+                uint32_t child_base = uint32_t(compact.size() / 5u);
+                uint32_t leaf_base = uint32_t(leaf_refs.size());
+                uint32_t internal = 0u, leaf = 0u, meta[2]{}, q[3][4]{};
+                for (uint32_t j = 0; j < frontier.size(); ++j)
+                {
+                    const auto n = tree[frontier[j]];
+                    uint32_t m;
+                    if (n.count)
+                    {
+                        m = ++leaf;
+                        leaf_refs.push_back(leaf_bit | (n.count << 24u) | n.first);
+                    }
+                    else m = 128u | (++internal);
+                    meta[j / 4u] |= m << ((j & 3u) * 8u);
+                    for (uint32_t a = 0; a < 3u; ++a)
+                    {
+                        uint32_t low = uint32_t(std::clamp(std::floor((double(n.bounds.lo[a]) - base[a]) / step[a]) - 1.0, 0.0, 255.0));
+                        uint32_t high = uint32_t(std::clamp(std::ceil((double(n.bounds.hi[a]) - base[a]) / step[a]) + 1.0, 0.0, 255.0));
+                        q[a][j / 4u] |= low << ((j & 3u) * 8u);
+                        q[a][2u + j / 4u] |= high << ((j & 3u) * 8u);
+                    }
+                }
+                compact[id * 5u] = luisa::make_uint4(bits(base[0]), bits(base[1]), bits(base[2]), exponent);
+                compact[id * 5u + 1u] = luisa::make_uint4(child_base, leaf_base, meta[0], meta[1]);
+                for (uint32_t a = 0; a < 3u; ++a)
+                    compact[id * 5u + 2u + a] = luisa::make_uint4(q[a][0], q[a][1], q[a][2], q[a][3]);
+                compact.resize(compact.size() + size_t(internal) * 5u);
+                uint32_t next = child_base;
+                for (auto child : frontier)
+                    if (!tree[child].count) self(self, child, next++);
+            };
+            wide8(wide8, 0u, 0u);
+            compact_count = uint32_t(compact.size() / 5u);
+
             // Vose alias table. Store actual per-triangle selection probability
             // independently so that both light sampling and emitter-hit MIS agree.
             light_count = uint32_t(emitters.size());
@@ -348,6 +420,8 @@ namespace research
             normals = gpu.create_buffer<luisa::float4>(normals_cpu.size());
             boxes = gpu.create_buffer<luisa::float4>(b.size());
             children = gpu.create_buffer<luisa::uint4>(c.size());
+            compact_nodes = gpu.create_buffer<luisa::uint4>(compact.size());
+            compact_leaves = gpu.create_buffer<uint32_t>(leaf_refs.size());
             parents = gpu.create_buffer<luisa::uint2>(p.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
@@ -357,10 +431,12 @@ namespace research
             bytes = sizeof(sobol_table) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + spatial.size() * sizeof(luisa::uint4) +
-                emitter_map.size() * sizeof(uint32_t);
+                emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
+                leaf_refs.size() * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
+                << compact_nodes.copy_from(compact.data()) << compact_leaves.copy_from(leaf_refs.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
                 << directions.copy_from(sobol_table.data()) << spatial_alias.copy_from(spatial.data())
                 << emitter_indices.copy_from(emitter_map.data())
