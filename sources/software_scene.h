@@ -315,11 +315,11 @@ namespace research
             parents = gpu.create_buffer<luisa::uint2>(p.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
-            directions = gpu.create_buffer<uint32_t>(sizeof(sobol_directions) / sizeof(uint32_t));
+            directions = gpu.create_buffer<uint32_t>(sobol_table.size());
             light_bounds = gpu.create_buffer<luisa::float4>(light_b.size());
             light_nodes = gpu.create_buffer<luisa::uint4>(light_n.size());
             light_leaves = gpu.create_buffer<uint32_t>(leaf_of.size());
-            bytes = sizeof(sobol_directions) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
+            bytes = sizeof(sobol_table) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + light_b.size() * sizeof(luisa::float4) +
                 light_n.size() * sizeof(luisa::uint4) + leaf_of.size() * sizeof(uint32_t);
@@ -327,7 +327,7 @@ namespace research
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
-                << directions.copy_from(sobol_directions) << light_bounds.copy_from(light_b.data())
+                << directions.copy_from(sobol_table.data()) << light_bounds.copy_from(light_b.data())
                 << light_nodes.copy_from(light_n.data()) << light_leaves.copy_from(leaf_of.data())
                 << lcompute::synchronize();
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
