@@ -36,9 +36,8 @@ namespace research
         lcompute::Float3 point, lcompute::Float u, lcompute::Float v, lcompute::Bool solid)
     {
         using namespace lcompute;
-        auto a = scene.vertices->read(id * 3u).xyz();
-        auto b = scene.vertices->read(id * 3u + 1u).xyz();
-        auto c = scene.vertices->read(id * 3u + 2u).xyz();
+        auto tri = scene.triangle(id);
+        auto a = tri.a, b = tri.b, c = tri.c;
         auto na = scene.normals->read(id);
         Float r = sqrt(u);
         Float3 target = a + (b - a) * (r * (1.f - v)) + (c - a) * (r * v);
@@ -94,8 +93,8 @@ namespace research
         Float cosine = abs(dot(na.xyz(), delta / max(sqrt(d2), 1e-12f)));
         Float pdf = d2 / max(na.w * cosine, 1e-30f);
         if_(solid, [&] {
-            auto s = emitter_sphere(point, scene.vertices->read(id * 3u).xyz(),
-                scene.vertices->read(id * 3u + 1u).xyz(), scene.vertices->read(id * 3u + 2u).xyz());
+            auto tri = scene.triangle(id);
+            auto s = emitter_sphere(point, tri.a, tri.b, tri.c);
             if_(s.usable, [&] { pdf = 1.f / s.omega; });
         });
         return pdf;
