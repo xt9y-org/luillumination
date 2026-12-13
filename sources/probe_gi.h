@@ -227,12 +227,13 @@ namespace research
         lcompute::Shader1D<F3, float> _relocate;
         CaptureShader _capture, _raster_capture;
         nanite_renderer *_capture_renderer = nullptr;
-        lcompute::Shader1D<U, U> _filter, _publish;
+        lcompute::Shader1D<U, U, U> _filter;
+        lcompute::Shader1D<U, U> _publish;
         lcompute::Shader1D<U> _project, _reduce_sh;
         MainShader _main, _raster;
         std::array<Slot, probes::COUNT> _slots{};
         int _active = -1;
-        U _stage = 0;
+        U _stage = 0, _filter_offset = 0;
         uint64_t _clock = 0;
         float _environment = -1.f;
         bool _initialized = false;
@@ -445,9 +446,9 @@ namespace research
 
             _capture = make_capture(nullptr);
 
-            _filter = _gpu.compile<1>([&](UInt level, UInt side) {
+            _filter = _gpu.compile<1>([&](UInt level, UInt side, UInt start) {
                 UInt width = side >> level;
-                UInt i = dispatch_id().x;
+                UInt i = start + dispatch_id().x;
                 UInt face = i / (width * width), pixel = i % (width * width);
                 auto n = direction(face,
                     (cast<float>(pixel % width) + .5f) * 2.f / cast<float>(width) - 1.f,
@@ -768,7 +769,7 @@ namespace research
                             if (slot.wanted != key)
                             {
                                 slot.wanted = key;
-                                if (_active == int(i)) { _active = -1; _stage = 0; }
+                                if (_active == int(i)) { _active = -1; _stage = 0; _filter_offset = 0; }
                             }
                         }
             }
@@ -788,7 +789,7 @@ namespace research
                 if (!fresh) score -= float(i / CASCADE) * .4f;
                 if (score < best) { best = score; _active = int(i); }
             }
-            _stage = 0;
+            _stage = 0; _filter_offset = 0;
         }
 
         void update(lcompute::Stream &stream, const Frame &frame)
@@ -824,7 +825,11 @@ namespace research
             else if (_stage < 6u + levels)
             {
                 U level = _stage - 6u, w = side >> level;
-                stream << _filter(level, side).dispatch(6u * w * w);
+                U count = std::min(1024u, 6u * w * w - _filter_offset);
+                stream << _filter(level, side, _filter_offset).dispatch(count);
+                _filter_offset += count;
+                if (_filter_offset < 6u * w * w) return;
+                _filter_offset = 0;
             }
             else if (_stage == 6u + levels)
                 stream << _project(side).dispatch(9u * ((6u * side * side + 31u) / 32u))
@@ -858,6 +863,17 @@ namespace research
         }
 
         const char *name() const override { return "Parallax cubemap GI"; }
+
+        U ready_probes() const override
+        {
+            U count = 0u;
+            for (const auto &slot : _slots)
+                count += slot.ready && slot.wanted == slot.published;
+            return count;
+        }
+
+        U capacity_probes() const override { return probes::COUNT; }
+        bool raster_probes() const override { return _capture_renderer != nullptr; }
 
         void set_visibility(const Visibility &visibility_buffer) override
         {
