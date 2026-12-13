@@ -80,7 +80,8 @@ namespace research
     // Conditional on the proposals the estimator is their unbiased mean.
     static lcompute::Float3 probe_primary_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
-        lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false, bool voxel = false)
+        lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false, bool voxel = false,
+        lcompute::UInt proposals = 4u, lcompute::Bool oriented = false)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -90,13 +91,13 @@ namespace research
             Float total = 0.f, chosen = 0.f;
             const auto lum = make_float3(.2126f, .7152f, .0722f);
             Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
-            for (auto k : dynamic_range(4u))
+            for (auto k : dynamic_range(proposals))
             {
                 UInt proposal_seed = sample_hash(seed ^ ((k + 1u) * 0x9e3779b9u));
                 auto rng = [&](UInt dim) {
                     return sample_dimension(scene.directions, sample, dim, proposal_seed);
                 };
-                auto [id, pdf] = select_light(scene, point, rng(0u), rng(1u), spatial);
+                auto [id, pdf] = select_primary_light(scene, point, normal, rng(0u), rng(1u), spatial, oriented);
                 auto a = scene.vertices->read(id * 3u).xyz();
                 auto b = scene.vertices->read(id * 3u + 1u).xyz();
                 auto c = scene.vertices->read(id * 3u + 2u).xyz();
@@ -128,7 +129,7 @@ namespace research
                 Float limit = max(1.f - eps / max(length(d), 1e-12f), 0.f);
                 auto [t, hit] = probe_trace(scene, o, d, limit, true, stats, compact, voxel);
                 if_(hit == SoftwareScene::invalid, [&] {
-                    result = selected * (total / (4.f * chosen));
+                    result = selected * (total / (cast<float>(proposals) * chosen));
                 });
             });
         }
