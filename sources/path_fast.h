@@ -35,11 +35,13 @@ namespace research
             Float inv_height = 1.f / cast<float>(height);
             Float aspect = cast<float>(width) * inv_height;
             Float3 sum = make_float3(0.f);
+            UInt primary_hint = SoftwareScene::invalid;
+            UInt shadow0 = SoftwareScene::invalid, shadow1 = SoftwareScene::invalid, shadow2 = SoftwareScene::invalid;
 
             UInt path_rays = 0u, shadow_rays = 0u, box_tests = 0u, triangle_tests = 0u;
-            auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit) {
+            auto trace = [&](Float3 origin, Float3 direction, Float far_t, bool any_hit, UInt candidate) {
                 return trace_software(scene, origin, direction, far_t, any_hit, Bool(false),
-                    path_rays, shadow_rays, box_tests, triangle_tests);
+                    path_rays, shadow_rays, box_tests, triangle_tests, candidate);
             };
             auto power = [](Float a, Float b) {
                 Float m = max(max(a, b), 1e-20f);
@@ -64,7 +66,9 @@ namespace research
                 for (auto bounce : dynamic_range(3u))
                 {
                     UInt dim = 2u + bounce * 9u;
-                    auto [t, id] = trace(origin, dir, 1e30f, false);
+                    UInt candidate = select(SoftwareScene::invalid, primary_hint, bounce == 0u);
+                    auto [t, id] = trace(origin, dir, 1e30f, false, candidate);
+                    if_(bounce == 0u, [&] { primary_hint = id; });
                     if_(id == SoftwareScene::invalid, [&] {
                         L += beta * environment;
                         break_();
@@ -119,8 +123,17 @@ namespace research
                                 Float pdf = selection_pdf * dist2 / max(ln.w * cos_l, 1e-30f);
                                 auto sd = lp - next_origin;
                                 Float distance = length(sd);
+                                UInt hint = select(shadow2, shadow1, bounce == 1u);
+                                hint = select(hint, shadow0, bounce == 0u);
                                 auto [st, blocker] = trace(next_origin, sd / max(distance, 1e-12f),
-                                    max(distance - eps, 0.f), true);
+                                    max(distance - eps, 0.f), true, hint);
+                                if_(blocker != SoftwareScene::invalid, [&] {
+                                    if_(bounce == 0u, [&] { shadow0 = blocker; })
+                                        .else_([&] {
+                                            if_(bounce == 1u, [&] { shadow1 = blocker; })
+                                                .else_([&] { shadow2 = blocker; });
+                                        });
+                                });
                                 if_(blocker == SoftwareScene::invalid, [&] {
                                     auto le = materials->read(material_ids->read(light) * 2u + 1u).xyz();
                                     Float bsdf = cos_s * .31830988618f, mis = 1.f;
