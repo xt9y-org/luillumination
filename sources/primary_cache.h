@@ -17,7 +17,6 @@ namespace research
         auto &boxes = scene.boxes;
         auto &children = scene.children;
         auto &parents = scene.parents;
-        auto &vertices = scene.vertices;
         return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right,
             Float3 up, Float tan_fov, UInt width, UInt height, UInt tile) {
             set_block_size(8u, 8u, 1u);
@@ -41,9 +40,8 @@ namespace research
                 false, Bool(false), nr, sr, bt, tt);
             Float far_depth = 1e30f;
             if_(center_id != SoftwareScene::invalid, [&] {
-                auto a = vertices->read(center_id * 3u).xyz();
-                auto b = vertices->read(center_id * 3u + 1u).xyz();
-                auto c = vertices->read(center_id * 3u + 2u).xyz();
+                auto tri = scene.triangle(center_id);
+                auto a = tri.a, b = tri.b, c = tri.c;
                 auto e1 = b - a, e2 = c - a, origin = camera - a;
                 auto q = cross(origin, e1);
                 Bool covers = true;
@@ -114,9 +112,8 @@ namespace research
                                     UInt n = (ref >> 24u) & 127u;
                                     for (auto i : dynamic_range(first, first + n))
                                     {
-                                        auto a = vertices->read(i * 3u).xyz();
-                                        auto b = vertices->read(i * 3u + 1u).xyz();
-                                        auto c = vertices->read(i * 3u + 2u).xyz();
+                                        auto tri = scene.triangle(i);
+                                        auto a = tri.a, b = tri.b, c = tri.c;
                                         if_(intersects(min(a, min(b, c)), max(a, max(b, c))), [&] {
                                             if_(count >= primary_capacity, [&] {
                                                 complete = false;
