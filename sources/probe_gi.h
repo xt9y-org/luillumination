@@ -545,7 +545,7 @@ namespace research
                         Float v = (cast<float>(pixel / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
                         Float q = 1.f + u * u + v * v;
                         Float solid = 1.f / (q * sqrt(q));
-                        value += _scratch->read(t).xyz() * (sh(j, direction(face, u, v)) * solid);
+                        value += _bootstrap->read(t).xyz() * (sh(j, direction(face, u, v)) * solid);
                         weight += solid;
                     });
                 }
@@ -581,27 +581,27 @@ namespace research
             // Publish metadata separately: no workgroup can observe a new key
             // before the radiance and irradiance writes have finished.
             _publish_meta = _gpu.compile<1>([&](UInt slot, UInt side) {
-                    auto key = _scratch_meta->read(0u);
-                    auto p = _scratch_meta->read(1u);
-                    auto previous = _metadata->read(slot * 4u);
-                    Float confidence = .12f;
-                    if_((previous.w > .5f) & (key.w > .5f) &
-                        (length(previous.xyz() - key.xyz()) < p.w * .01f), [&] {
-                        confidence = _metadata->read(slot * 4u + 3u).w;
-                    });
-                    Float3 lo = p.xyz(), hi = p.xyz();
-                    for (U a = 0; a < 3u; ++a)
-                    {
-                        auto d = direction(UInt(a * 2u), Float(0.f), Float(0.f));
-                        Float plus = sample(_scratch, UInt(0u), side, side, d).w;
-                        Float minus = sample(_scratch, UInt(0u), side, side, -d).w;
-                        hi[a] += clamp(plus, p.w * .10f, p.w * 4.f);
-                        lo[a] -= clamp(minus, p.w * .10f, p.w * 4.f);
-                    }
-                    _metadata->write(slot * 4u, key);
-                    _metadata->write(slot * 4u + 1u, p);
-                    _metadata->write(slot * 4u + 2u, make_float4(lo, 0.f));
-                    _metadata->write(slot * 4u + 3u, make_float4(hi, confidence));
+                auto key = _scratch_meta->read(0u);
+                auto p = _scratch_meta->read(1u);
+                auto previous = _metadata->read(slot * 4u);
+                Float confidence = .12f;
+                if_((previous.w > .5f) & (key.w > .5f) &
+                    (length(previous.xyz() - key.xyz()) < p.w * .01f), [&] {
+                    confidence = _metadata->read(slot * 4u + 3u).w;
+                });
+                Float3 lo = p.xyz(), hi = p.xyz();
+                for (U a = 0; a < 3u; ++a)
+                {
+                    auto d = direction(UInt(a * 2u), Float(0.f), Float(0.f));
+                    Float plus = sample(_scratch, UInt(0u), side, side, d).w;
+                    Float minus = sample(_scratch, UInt(0u), side, side, -d).w;
+                    hi[a] += clamp(plus, p.w * .10f, p.w * 4.f);
+                    lo[a] -= clamp(minus, p.w * .10f, p.w * 4.f);
+                }
+                _metadata->write(slot * 4u, key);
+                _metadata->write(slot * 4u + 1u, p);
+                _metadata->write(slot * 4u + 2u, make_float4(lo, 0.f));
+                _metadata->write(slot * 4u + 3u, make_float4(hi, confidence));
             });
 
             _main = make_main(nullptr);
@@ -684,7 +684,7 @@ namespace research
             Float openness = map_visibility(_sky_map, _sky_view, p, n);
             Float hemisphere = clamp(.5f + .5f * n.y, 0.f, 1.f);
             return make_float3(environment * probes::PI *
-                (.055f + .30f * openness * hemisphere));
+                (.10f + .35f * openness * hemisphere));
         }
 
         auto direct_sun(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 v,
@@ -1153,8 +1153,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (_stage == 7u + levels)
             {
-                stream << _project(side).dispatch(9u * ((6u * side * side + 31u) / 32u))
-                    << _reduce_sh(side).dispatch(9u);
+                stream << _project(_capture_side).dispatch(9u * ((6u * _capture_side * _capture_side + 31u) / 32u))
+                    << _reduce_sh(_capture_side).dispatch(9u);
                 ++_stage;
                 return .4f;
             }
@@ -1183,7 +1183,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             desired(frame);
             if (_update_fence)
             {
-                if (!_update_event.is_completed(_update_fence))
+                if (!_update_event.is_completed(_update_fence) ||
+                    _batch_end_ns.load(std::memory_order_acquire) == 0)
                 {
                     _work_credit = std::max(.25f, _work_credit * .8f);
                     return;
@@ -1220,7 +1221,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Backpressure guarantees at most one outstanding update batch.
             float credit = std::clamp(frame.probe_budget_ms * _work_credit, .25f, 12.f);
             if (ready_probes() < 12u)
-                credit = std::max(credit, std::min(3.5f, frame.probe_budget_ms * 1.2f));
+                credit = std::min(12.f, credit * 1.2f);
             U operations = 0u;
             if (!select(frame)) return;
             _batch_start = std::chrono::steady_clock::now();
