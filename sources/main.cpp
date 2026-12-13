@@ -565,7 +565,7 @@ namespace renderer
                 if (i != 0)
                 {
                     bool split_active = SPLIT_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
-                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE && !PROFILE_RAYS;
+                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE;
                     ImGui::Text("Software | %s | %.1f MiB scratch",
                         SURFACE_PROBES && REFERENCE.depth == 3 ? "surface probes" :
                         (split_active ? "full-resolution split" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"))), experiment.algorithm->working_bytes() / 1048576.0);
@@ -576,7 +576,7 @@ namespace renderer
                     {
                         auto ms = experiment.algorithm->pass_times();
                         ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
-                        if (FAST_RAW && PRIMARY_BEAMS && !SURFACE_PROBES && !split_active)
+                        if ((FAST_RAW || split_active) && PRIMARY_BEAMS && !SURFACE_PROBES)
                             ImGui::Text("Primary beam rebuild %.2f ms | %u px tiles",
                                 experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
                         if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
@@ -842,7 +842,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -857,7 +857,12 @@ namespace renderer
             {"exact-2spp", false, 2u, false, 0u, 2u},
             {"split-4", false, 4u, false, 0u, 4u, 2u, false, true},
             {"split-8", false, 4u, false, 0u, 8u, 2u, false, true},
-            {"split-16", false, 4u, false, 0u, 16u, 2u, false, true}
+            {"split-16", false, 4u, false, 0u, 16u, 2u, false, true},
+            {"split-primary", false, 4u, false, 0u, 8u, 2u, false, true, 0u},
+            {"split-direct", false, 4u, false, 0u, 8u, 2u, false, true, 1u},
+            {"split-bounce1", false, 4u, false, 0u, 8u, 2u, false, true, 2u},
+            {"split-beam8", true, 4u, false, 0u, 8u, 2u, false, true},
+            {"split-beam-move", true, 4u, true, 0u, 8u, 2u, false, true}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -886,6 +891,7 @@ namespace renderer
             input.surface_probes = test.spacing != 0u;
             input.split_path = test.split;
             input.split_spp = test.spp;
+            input.split_stage = test.stage;
             input.probe_spacing = test.spacing;
             input.direct_spp = test.direct;
             input.probe_reconstruct = test.reconstruct;
@@ -906,7 +912,7 @@ namespace renderer
                 if (i >= 3u)
                 {
                     times.push_back(std::chrono::duration<double, std::milli>(end - start).count());
-                    if (reference_spp)
+                    if (reference_spp && test.stage == 3u)
                     {
                         // Readback is intentionally outside the timing interval.
                         init::STREAM << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
@@ -933,6 +939,19 @@ namespace renderer
                 std::printf(" relRMSE=%.3f%% bias=%.3f%% invalid=%zu",
                     100. * quality_rmse / quality_count, 100. * quality_bias / quality_count, invalid);
             std::printf("\n");
+            if (test.split)
+            {
+                // Diagnostic pass is outside all timing and quality intervals.
+                input.profile_rays = true;
+                experiment.algorithm->render(init::STREAM, input, experiment.image);
+                auto r = experiment.algorithm->ray_counts();
+                input.profile_rays = false;
+                double rays = double(r[0] + r[1]);
+                std::printf("[path-count] %-14s path=%llu shadow=%llu boxes=%llu triangles=%llu boxes/ray=%.2f tris/ray=%.2f\n",
+                    test.name, (unsigned long long)r[0], (unsigned long long)r[1],
+                    (unsigned long long)r[2], (unsigned long long)r[3],
+                    rays ? r[2] / rays : 0., rays ? r[3] / rays : 0.);
+            }
             std::fflush(stdout);
         }
         std::fflush(stdout);
