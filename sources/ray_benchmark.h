@@ -21,6 +21,7 @@ namespace research
         auto directions = gpu.create_buffer<luisa::float4>(count);
         auto result = gpu.create_buffer<luisa::uint4>(count);
         std::vector<luisa::uint4> baseline(count), readback(count);
+        std::vector<luisa::float4> input_origins(count);
         auto generate = gpu.compile<1>([&](UInt kind, Float3 eye, Float3 f, Float3 r, Float3 u, Float angle) {
             UInt i = dispatch_id().x;
             UInt pixel = i % (size.x * size.y), sample = (i / (size.x * size.y)) & 63u;
@@ -68,7 +69,11 @@ namespace research
         for (uint32_t kind = 0u; kind < 3u; ++kind)
         {
             if (kind_filter < 3u && kind != kind_filter) continue;
-            stream << generate(kind, camera, forward, right, up, fov).dispatch(count) << synchronize();
+            stream << generate(kind, camera, forward, right, up, fov).dispatch(count)
+                << origins.copy_to(input_origins.data()) << synchronize();
+            uint32_t valid_count = 0u;
+            for (const auto &o : input_origins) if (o.w > .5f) ++valid_count;
+            if (!valid_count) { std::printf("[ray-bench] %s: no valid rays\n", names[kind]); continue; }
             for (uint32_t backend = 0u; backend < 4u; ++backend)
             {
                 bool shadow = kind == 2u, compact = (backend & 1u) != 0u, voxel = backend >= 2u;
@@ -123,9 +128,9 @@ namespace research
                 for (double t : times) total += t;
                 std::sort(times.begin(), times.end());
                 double mean = total / times.size();
-                std::printf("[ray-bench] %-7s %-7s mean=%.3f ms p95=%.3f ms batch=%.2f Mslots/s boxes=%llu tris=%llu mismatches=%llu id-differences=%llu\n",
+                std::printf("[ray-bench] %-7s %-7s mean=%.3f ms p95=%.3f ms queries=%u throughput=%.2f Mrays/s boxes=%llu tris=%llu mismatches=%llu id-differences=%llu\n",
                     names[kind], backends[backend], mean, times[(times.size() * 95u + 99u) / 100u - 1u],
-                    count / (1000. * mean), (unsigned long long)boxes, (unsigned long long)triangles,
+                    valid_count, valid_count / (1000. * mean), (unsigned long long)boxes, (unsigned long long)triangles,
                     (unsigned long long)mismatch, (unsigned long long)id_difference);
                 std::fflush(stdout);
             }
