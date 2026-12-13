@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/software_trace.h"
+#include "sources/packet_trace.h"
 #include "sources/light_sampling.h"
 #include "sources/emitter_sampling.h"
 #include "sources/path_denoise.h"
@@ -25,7 +26,7 @@ namespace research
         lcompute::Buffer<U4> stats;
         UBuffer queues[2], shadows, counts;
         UBuffer sorted, histogram, offsets, sort_entries;
-        bool compact_mode, voxel_mode, fused_mode, dense_mode;
+        bool compact_mode, voxel_mode, fused_mode, dense_mode, packet_mode;
         lcompute::Shader1D<UBuffer, uint32_t> histogram_shadows;
 
         using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -40,13 +41,15 @@ namespace research
         Reset reset;
         Shade shade;
         Shadow shadow;
+        lcompute::Shader1D<UBuffer, bool> packet_shadow;
         Resolve resolve;
         lcompute::Shader1D<> clear_histogram, prefix;
         lcompute::Shader1D<UBuffer, uint32_t> histogram_paths, scatter_paths;
 
     public:
-        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, bool compact, bool voxel, bool fused, bool dense)
-            : compact_mode(compact), voxel_mode(voxel), fused_mode(fused || dense), dense_mode(dense)
+        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, bool compact, bool voxel, bool fused, bool dense, bool packet)
+            : compact_mode(compact), voxel_mode(voxel), fused_mode(fused || dense), dense_mode(dense),
+              packet_mode(packet && !fused && !dense && !compact && !voxel)
         {
             using namespace lcompute;
             fused = fused || dense;
@@ -280,6 +283,39 @@ namespace research
                 });
             });
 
+            if (packet_mode) packet_shadow = gpu.compile<1>([&](BufferUInt queue, Bool profile) {
+                UInt index = dispatch_id().x * 4u;
+                UInt count = counts->read(2u), active = 0u;
+                UInt4 slots = make_uint4(0u);
+                Float4 limit = make_float4(0.f);
+                std::array<Float3, 4> o{make_float3(0.f), make_float3(0.f), make_float3(0.f), make_float3(0.f)};
+                std::array<Float3, 4> d{make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 1.f),
+                    make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 1.f)};
+                if_(index < count, [&] {
+                    for (uint32_t lane = 0u; lane < 4u; ++lane)
+                        if_(index + lane < count, [&] {
+                            UInt slot = queue.read(index + lane);
+                            slots[lane] = slot;
+                            o[lane] = shadow_origin->read(slot).xyz();
+                            auto ray = shadow_direction->read(slot);
+                            d[lane] = ray.xyz(); limit[lane] = ray.w; active |= 1u << lane;
+                        });
+                    UInt4 boxes = make_uint4(0u), triangles = make_uint4(0u);
+                    auto [t, blockers] = trace_packet4(scene, o, d, limit, active, true, profile, boxes, triangles);
+                    for (uint32_t lane = 0u; lane < 4u; ++lane)
+                        if_((active & (1u << lane)) != 0u, [&] {
+                            UInt slot = slots[lane];
+                            if_(blockers[lane] == SoftwareScene::invalid, [&] {
+                                radiance->write(slot, radiance->read(slot) + shadow_value->read(slot));
+                            });
+                            if_(profile, [&] {
+                                auto s = stats->read(slot);
+                                stats->write(slot, s + make_uint4(0u, 1u, boxes[lane], triangles[lane]));
+                            });
+                        });
+                });
+            });
+
             // Coarse 4x4x4 origin cells and eight direction octants. Counting
             // sort uses bounded GPU buffers and never reads queue sizes on CPU.
             if (!dense) {
@@ -366,6 +402,7 @@ namespace research
         bool voxel() const { return voxel_mode; }
         bool fused() const { return fused_mode; }
         bool dense() const { return dense_mode; }
+        bool packet() const { return packet_mode; }
         size_t working_bytes() const
         {
             return size_t(capacity) * (sizeof(F4) * 5 + sizeof(U4)) +
@@ -403,7 +440,9 @@ namespace research
                                 << prefix().dispatch(1u)
                                 << scatter_paths(shadows, 2u).dispatch(paths);
                         }
-                        commands << shadow(reorder ? sorted : shadows, profile, env_nee).dispatch(paths);
+                        if (packet_mode && !env_nee)
+                            commands << packet_shadow(reorder ? sorted : shadows, profile).dispatch((paths + 3u) / 4u);
+                        else commands << shadow(reorder ? sorted : shadows, profile, env_nee).dispatch(paths);
                     }
                     if (reorder && bounce + 1u < max_depth)
                     {
