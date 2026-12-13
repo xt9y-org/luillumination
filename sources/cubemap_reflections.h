@@ -226,6 +226,13 @@ namespace research
         U _transfer_offset=0u;
         B4 _gi_atlas, _gi_cones, _gi_cone_atlas, _gi_indirect, _gi_receiver;
         B4 _direct_receiver, _direct_samples, _receiver_samples;
+        B4 _receiver_filtered,_direct_filtered,_diffuse_scratch,_diffuse_atlas,_sky_atlas;
+        lcompute::Buffer<U> _receiver_alias;
+        lcompute::Shader1D<U> _smooth_receivers,_commit_receivers,_smooth_direct,_commit_direct;
+        lcompute::Shader1D<> _build_diffuse;
+        lcompute::Shader1D<U> _publish_diffuse,_build_sky;
+        U _receiver_filter_step=0u;
+        bool _direct_smoothed=false;
         lcompute::Buffer<U> _receiver_indices, _receiver_indices_atlas, _lit_valid;
         lcompute::Shader1D<U, F3, U, U> _receiver_gather;
         lcompute::Shader1D<U, F3, float> _direct_reconstruct;
@@ -286,7 +293,7 @@ namespace research
 
         enum Stage : U { Idle, Setup, Capture, RadianceMips, GGX, PublishGeometry,
             Direct, PublishDirect, Restore, Leaves, Hierarchy, Reduce, Bounce,
-            ConeBase, ConeMips, LitSource, LitMips, LitGGX, PublishGI, Primary, Shade, ReceiverGather, DirectReconstruct, Transfer, StageCount };
+            ConeBase, ConeMips, LitSource, LitMips, LitGGX, PublishGI, Primary, Shade, ReceiverGather, DirectReconstruct, Transfer, ReceiverFilter, DiffuseFallback, StageCount };
         struct Feedback {
             std::atomic<bool> pending{false};
             std::atomic<double> elapsed{0.0};
@@ -853,7 +860,7 @@ namespace research
         void gather_tree(lcompute::UInt source_slot, lcompute::Float3 center,
             lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 gn,U budget, bool scratch,
             lcompute::UInt receiver_slot, lcompute::UInt iteration, bool exchange, bool exact,
-            lcompute::Float3 &energy, lcompute::Float &weights)
+            lcompute::Float3 &energy, lcompute::Float &weights,lcompute::Float &potential)
         {
             using namespace lcompute;
             using namespace probes;
@@ -906,6 +913,7 @@ namespace research
                                         if_(duplicate, [&] { w = 0.f; });
                                     }
                                     if_(w > 1e-6f, [&] {
+                                        potential+=w;
                                         if(exact){
                                             auto sg=scratch?_gi_geometric->read(local).xyz():_gi_geometric_atlas->read(source_slot*GI_NODES+local).xyz();
                                             w*=exact_connection(p,gn,src.xyz(),sg);
@@ -932,33 +940,35 @@ namespace research
             using namespace lcompute;
             using namespace probes;
             Float3 energy = make_float3(0.f);
-            Float weights = 0.f;
+            Float weights = 0.f,potential=0.f;
             gather_tree(slot, center, p, n,n, budget / 4u, scratch,
-                slot, UInt(0u), false,false, energy, weights);
+                slot, UInt(0u), false,false, energy, weights,potential);
             return safe_radiance(energy / max(PI, weights), make_float3(0.f));
         }
 
         lcompute::Float3 exchange_gather(lcompute::UInt slot, lcompute::Float3 center,
             lcompute::Float3 p, lcompute::Float3 n,lcompute::Float3 gn, lcompute::UInt iteration,
-            lcompute::UInt receiver,bool cached)
+            lcompute::UInt receiver,bool cached,lcompute::Float &rejected)
         {
             using namespace lcompute;
             using namespace probes;
             Float3 energy = make_float3(0.f);
-            Float weights = 0.f;
+            Float weights = 0.f,potential=0.f;
             if(cached){
                 for(auto j:dynamic_range(GI_LEAVES)){
                     Float w=_transfer->read((slot*GI_LEAVES+receiver)*GI_LEAVES+j);
                     if_(w>0.f,[&]{energy+=_gi_field->read(leaf_node(j)).xyz()*w;weights+=w;});
                 }
-            }else gather_tree(slot,center,p,n,gn,85u,true,slot,iteration,false,true,energy,weights);
+            }else gather_tree(slot,center,p,n,gn,85u,true,slot,iteration,false,true,energy,weights,potential);
             for (auto other : dynamic_range(COUNT))
             {
                 if_((other != slot) & (_gi_valid->read(other) != 0u), [&] {
                     auto c = _metadata->read(other * 3u).xyz();
-                    gather_tree(other,c,p,n,gn,85u,false,slot,iteration,true,true,energy,weights);
+                    gather_tree(other,c,p,n,gn,85u,false,slot,iteration,true,true,energy,weights,potential);
                 });
             }
+            rejected=clamp(1.f-weights/max(potential,1e-6f),0.f,1.f);
+            if_(potential<=1e-6f,[&]{rejected=0.f;});
             // One common energy bound for all captures, not one per cube.
             return safe_radiance(energy / max(PI, weights), make_float3(0.f));
         }
@@ -988,7 +998,7 @@ namespace research
                     });
                 }
                 Float area = 0.f, radius = 0.f;
-                Float3 pos = make_float3(0.f), normal_sum = make_float3(0.f), geometric_sum=make_float3(0.f);
+                Float3 pos = make_float3(0.f), normal_sum = make_float3(0.f);
                 Float3 anchor=refp, anchor_gn=make_float3(0.f);
                 Float anchor_distance=1e30f;
                 Float3 albedo = make_float3(0.f), radiance = make_float3(0.f);
@@ -1013,7 +1023,6 @@ namespace research
                             auto geometric=normalize(cross(ge1,ge2));
                             if_(dot(geometric,-d)<0.f,[&]{geometric=-geometric;});
                             Float a = g.w * g.w * omega / max(abs(dot(geometric, -d)), .2f);
-                            geometric_sum+=geometric*a;
                             if_(delta<anchor_distance,[&]{anchor_distance=delta;anchor=p;anchor_gn=geometric;});
                             auto c = clamp(base_color(_scene, id, p), make_float3(0.f), make_float3(.95f));
                             auto e = _scene.triangles->read(id * 5u + 4u).xyz();
@@ -1068,6 +1077,7 @@ namespace research
                 }
                 _gi_position->write(node, make_float4(pos, area));
                 _gi_normal->write(node, make_float4(norm, ite(coherent, radius, -max(radius, .001f))));
+                _gi_geometric->write(node,make_float4(0.f));
             });
 
             _gi_reduce = _gpu.compile<1>([&](UInt width) {
@@ -1111,7 +1121,8 @@ namespace research
                 Float3 incoming = make_float3(0.f);
                 if_(p.w > 0.f, [&] {
                     auto center = _metadata->read(slot * 3u).xyz();
-                    incoming = exchange_gather(slot,center,p.xyz(),n,_gi_geometric->read(node).xyz(),iteration,i,true);
+                    Float rejected=0.f;
+                    incoming = exchange_gather(slot,center,p.xyz(),n,_gi_geometric->read(node).xyz(),iteration,i,true,rejected);
                 });
                 Float3 value = _gi_base->read(node).xyz() + _gi_albedo->read(node).xyz() * incoming;
                 _gi_indirect->write(node, make_float4(incoming, 0.f));
@@ -1176,13 +1187,102 @@ namespace research
             _receiver_gather = _gpu.compile<1>([&](UInt start, Float3 center, UInt slot, UInt iteration) {
                 UInt i=start+dispatch_id().x, raw=_receiver_indices->read(i);
                 auto g=_geometry_scratch->read(raw);
+                UInt face=i/(RECEIVER_SIDE*RECEIVER_SIDE),pixel=i%(RECEIVER_SIDE*RECEIVER_SIDE);
+                UInt x=pixel%RECEIVER_SIDE,y=pixel/RECEIVER_SIDE;
+                UInt anchor=face*RECEIVER_SIDE*RECEIVER_SIDE+(y&~1u)*RECEIVER_SIDE+(x&~1u);
+                UInt ar=_receiver_indices->read(anchor);
+                auto ag=_geometry_scratch->read(ar);
+                Bool coherent=(ag.w>0.f)&(g.w>0.f);
+                auto ap=center+raw_direction(ar)*ag.w;
+                // Use a 32² effective sampling density only on flat, nearby
+                // compatible blocks. Complex cells retain all 64² receivers.
+                for(U k=0;k<4u;++k){
+                    UInt j=anchor+(k>>1u)*RECEIVER_SIDE+(k&1u);
+                    UInt r=_receiver_indices->read(j);
+                    auto h=_geometry_scratch->read(r);
+                    auto diff=center+raw_direction(r)*h.w-ap;
+                    coherent=coherent&(h.w>0.f)&(dot(h.xyz(),ag.xyz())>.995f)&
+                        (abs(dot(diff,ag.xyz()))<max(.005f,ag.w*.001f))&
+                        (length(diff)<max(.08f,ag.w*.06f));
+                }
+                UInt chosen=ite(coherent,anchor,i);
+                _receiver_alias->write(i,chosen);
                 Float3 rgb=make_float3(0.f);
-                if_(g.w>0.f,[&]{
+                Float rejected=0.f;
+                if_((chosen==i)&(g.w>0.f),[&]{
                     auto p=center+raw_direction(raw)*g.w;
                     UInt id=_id_scratch->read(raw);
-                    if_(id!=INVALID,[&]{rgb=exchange_gather(slot,center,p,g.xyz(),geometric_normal(id,g.xyz()),iteration,UInt(0u),false);});
+                    if_(id!=INVALID,[&]{rgb=exchange_gather(slot,center,p,g.xyz(),geometric_normal(id,g.xyz()),iteration,UInt(0u),false,rejected);});
                 });
-                _receiver_samples->write(i,make_float4(rgb,0.f));
+                _receiver_samples->write(i,make_float4(rgb,rejected));
+            });
+            // Bilateral filtering stays inside each face and rejects depth
+            // and normal discontinuities. Aliased planar cells read anchors.
+            auto filter=[&](bool indirect){
+                return _gpu.compile<1>([&,indirect](UInt unused){
+                    UInt i=dispatch_id().x,raw=_receiver_indices->read(i);
+                    auto g=_geometry_scratch->read(raw);
+                    UInt pixel=i%(RECEIVER_SIDE*RECEIVER_SIDE),face=i/(RECEIVER_SIDE*RECEIVER_SIDE);
+                    Int x=cast<int>(pixel%RECEIVER_SIDE),y=cast<int>(pixel/RECEIVER_SIDE);
+                    auto p=raw_direction(raw)*g.w;
+                    Float4 sum=make_float4(0.f);Float weights=0.f;
+                    if_(g.w>0.f,[&]{
+                        for(U k=0;k<9u;++k){
+                            Int sx=clamp(x+int(k%3u)-1,0,int(RECEIVER_SIDE-1u));
+                            Int sy=clamp(y+int(k/3u)-1,0,int(RECEIVER_SIDE-1u));
+                            UInt j=face*RECEIVER_SIDE*RECEIVER_SIDE+cast<U>(sy)*RECEIVER_SIDE+cast<U>(sx);
+                            UInt r=_receiver_indices->read(j);auto h=_geometry_scratch->read(r);
+                            auto delta=raw_direction(r)*h.w-p;
+                            Float radius=max(.025f,g.w*3.f/float(RECEIVER_SIDE));
+                            Float w=clamp((dot(g.xyz(),h.xyz())-.8f)*5.f,0.f,1.f)*
+                                clamp(1.f-abs(dot(delta,g.xyz()))/max(.01f,radius*.15f),0.f,1.f)*
+                                clamp(1.f-length(delta)/(radius*2.f),0.f,1.f);
+                            if_(h.w>0.f,[&]{
+                                Float4 v=indirect?_receiver_samples->read(_receiver_alias->read(j)):_direct_samples->read(j);
+                                sum+=v*w;weights+=w;
+                            });
+                        }
+                    });
+                    auto v=sum/max(weights,1e-6f);
+                    if(indirect)_receiver_filtered->write(i,v);else _direct_filtered->write(i,v);
+                });
+            };
+            _smooth_receivers=filter(true);_smooth_direct=filter(false);
+            _commit_receivers=_gpu.compile<1>([&](UInt unused){UInt i=dispatch_id().x;_receiver_samples->write(i,_receiver_filtered->read(i));});
+            _commit_direct=_gpu.compile<1>([&](UInt unused){UInt i=dispatch_id().x;_direct_samples->write(i,_direct_filtered->read(i));});
+            // Cosine convolution of the reflected cube field. Separate sky
+            // irradiance from surface-reflected radiance (no double counting).
+            _build_diffuse=_gpu.compile<1>([&]{
+                UInt i=dispatch_id().x,face=i/(GI_SIDE*GI_SIDE),pixel=i%(GI_SIDE*GI_SIDE);
+                auto n=direction(face,(cast<float>(pixel%GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f,
+                    (cast<float>(pixel/GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f);
+                Float3 sum=make_float3(0.f);Float weight=0.f;
+                for(auto j:dynamic_range(GI_LEAVES)){
+                    UInt f=j/(GI_SIDE*GI_SIDE),q=j%(GI_SIDE*GI_SIDE);
+                    Float u=(cast<float>(q%GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f;
+                    Float v=(cast<float>(q/GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f;
+                    auto d=direction(f,u,v);Float t=1.f+u*u+v*v;
+                    Float w=max(dot(n,d),0.f)/(t*sqrt(t));
+                    sum+=_gi_cones->read(j).xyz()*w;weight+=w;
+                }
+                _diffuse_scratch->write(i,make_float4(sum/max(weight,1e-6f),0.f));
+            });
+            _publish_diffuse=_gpu.compile<1>([&](UInt slot){UInt i=dispatch_id().x;_diffuse_atlas->write(slot*GI_LEAVES+i,_diffuse_scratch->read(i));});
+            _build_sky=_gpu.compile<1>([&](UInt slot){
+                UInt i=dispatch_id().x,face=i/(GI_SIDE*GI_SIDE),pixel=i%(GI_SIDE*GI_SIDE);
+                auto n=direction(face,(cast<float>(pixel%GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f,
+                    (cast<float>(pixel/GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f);
+                Float sum=0.f,weight=0.f;
+                for(auto j:dynamic_range(GI_LEAVES)){
+                    UInt f=j/(GI_SIDE*GI_SIDE),q=j%(GI_SIDE*GI_SIDE);
+                    Float u=(cast<float>(q%GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f;
+                    Float v=(cast<float>(q/GI_SIDE)+.5f)*2.f/float(GI_SIDE)-1.f;
+                    auto d=direction(f,u,v);Float t=1.f+u*u+v*v;
+                    Float w=max(dot(n,d),0.f)/(t*sqrt(t));
+                    if_(_geometry_scratch->read(raw_index(d)).w<=0.f,[&]{sum+=w;});
+                    weight+=w;
+                }
+                _sky_atlas->write(slot*GI_LEAVES+i,make_float4(make_float3(sum/max(weight,1e-6f)),0.f));
             });
             _gi_publish_receivers = _gpu.compile<1>([&](UInt slot) {
                 UInt i=dispatch_id().x;
@@ -1386,7 +1486,8 @@ namespace research
                 UInt fallback_slot=receiver_slot(slot,p,n,false);
                 if_(_light_valid->read(fallback_slot)!=0u,[&]{
                     auto center=_metadata->read(fallback_slot*3u).xyz();
-                    incident+=make_float3(environment*sky_visibility(fallback_slot,center,p,n,false))*missing;
+                    using namespace probes;
+                    incident+=sample(_sky_atlas,fallback_slot*GI_LEAVES,UInt(GI_SIDE),UInt(GI_SIDE),n).xyz()*environment*missing;
                 });
             });
             result+=base_color(_scene,id,p)*incident;
@@ -1438,7 +1539,10 @@ namespace research
             auto [rgb,missing]=blend_coverage(slot,p,n,true);
             if_(missing>.001f,[&]{
                 UInt fallback_slot=receiver_slot(slot,p,n,true);
-                if_(_gi_valid->read(fallback_slot)!=0u,[&]{rgb+=cones(fallback_slot,p,n,corrected)*missing;});
+                if_(_gi_valid->read(fallback_slot)!=0u,[&]{
+                    using namespace probes;
+                    rgb+=sample(_diffuse_atlas,fallback_slot*GI_LEAVES,UInt(GI_SIDE),UInt(GI_SIDE),n).xyz()*missing;
+                });
             });
             return rgb;
         }
@@ -1910,7 +2014,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _pending = {p, lo, hi, false};
             _face = 0u; _source_level = 1u; _level = 1u; _offset = 0u; _light_offset = 0u;
             _receiver_offset=0u; _direct_reconstructed=false;
-            _transfer_offset=0u;
+            _transfer_offset=0u;_receiver_filter_step=0u;_direct_smoothed=false;
             if(_transfer_origin[slot].x!=p.x||_transfer_origin[slot].y!=p.y||_transfer_origin[slot].z!=p.z||_transfer_raster[slot]!=frame.raster_capture)
                 _transfer_valid[slot]=false;
             _reconstruct_offset=0u; _lit_source_offset=0u;
@@ -2048,7 +2152,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         _refresh = true;
                         _face = 6u; _source_level = LEVELS; _level = LEVELS;
                         _geometry_published = true; _light_published = true;
-                        _light_offset = RECEIVERS; _direct_reconstructed=true;
+                        _light_offset = RECEIVERS; _direct_reconstructed=true;_direct_smoothed=true;
                         stream << _mark_light(k).dispatch(1u);
                     }
                     // Restoring a capture is a separate submission, not
@@ -2106,6 +2210,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream << _light_capture(_light_offset, _pending.origin, _capture_light_env).dispatch(count);
                 _light_offset += count;
                 return;
+            }
+            if(!_direct_smoothed){
+                mark(ReceiverFilter);
+                stream << _smooth_direct(0u).dispatch(RECEIVERS)<<_commit_direct(0u).dispatch(RECEIVERS)
+                    <<_build_sky(_active).dispatch(GI_LEAVES);
+                _direct_smoothed=true;return;
             }
             if (!_direct_reconstructed)
             {
@@ -2196,6 +2306,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream << _receiver_gather(_receiver_offset,_pending.origin,_active,_gi_bounces-1u).dispatch(count);
                 _receiver_offset+=count;return;
             }
+            if(_gi_stage==4u&&_receiver_filter_step==0u){
+                mark(ReceiverFilter);
+                stream<<_smooth_receivers(0u).dispatch(RECEIVERS)<<_commit_receivers(0u).dispatch(RECEIVERS);
+                _receiver_filter_step=1u;return;
+            }
             if (_gi_stage == 4u)
             {
                 mark(ConeBase);
@@ -2211,6 +2326,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (!_gi_level) _gi_stage = 6u;
                 return;
             }
+            if(_gi_stage==6u&&_receiver_filter_step==1u){
+                mark(DiffuseFallback);stream<<_build_diffuse().dispatch(GI_LEAVES);
+                _receiver_filter_step=2u;return;
+            }
             if (_gi_stage == 6u)
             {
                 // Fill unused history levels with the last available field so
@@ -2220,6 +2339,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     stream << _gi_store_history(j).dispatch(GI_NODES);
                 stream << _gi_publish(_active).dispatch(GI_NODES)
                     << _publish_geometric(_active).dispatch(GI_NODES)
+                    << _publish_diffuse(_active).dispatch(GI_LEAVES)
                     << _gi_publish_receivers(_active).dispatch(RECEIVERS)
                     << _gi_publish_cones(_active).dispatch(GI_MIPS)
                     << _gi_publish_history(_active).dispatch(4u*GI_NODES)
@@ -2309,6 +2429,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _direct_receiver = gpu.create_buffer<F4>(COUNT * RECEIVERS);
             _direct_samples = gpu.create_buffer<F4>(RECEIVERS);
             _receiver_samples = gpu.create_buffer<F4>(RECEIVERS);
+            _receiver_filtered=gpu.create_buffer<F4>(RECEIVERS);
+            _direct_filtered=gpu.create_buffer<F4>(RECEIVERS);
+            _receiver_alias=gpu.create_buffer<U>(RECEIVERS);
+            _diffuse_scratch=gpu.create_buffer<F4>(GI_LEAVES);
+            _diffuse_atlas=gpu.create_buffer<F4>(COUNT*GI_LEAVES);
+            _sky_atlas=gpu.create_buffer<F4>(COUNT*GI_LEAVES);
             _receiver_indices = gpu.create_buffer<U>(RECEIVERS);
             _receiver_indices_atlas = gpu.create_buffer<U>(COUNT*RECEIVERS);
             _lit_valid=gpu.create_buffer<U>(COUNT);
@@ -2365,7 +2491,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         double timing_ms(U index) const override { return index + 1u < StageCount ? _timings[index + 1u] : 0.0; }
         static const char *stage_name(Stage stage)
         {
-            static constexpr const char *names[] = {"Idle", "Setup", "Cube visibility", "Radiance mips", "Unlit GGX", "Publish geometry", "Direct radiance", "Publish direct", "Restore capture", "Build leaves", "Build hierarchy", "Reduce radiance", "Bounce transport", "Cone base", "Cone mips", "Lit source", "Lit mips", "Lit GGX", "Publish GI", "Primary raster", "Screen shading", "Receiver gather", "Direct reconstruction", "Exact transfer coefficients"};
+            static constexpr const char *names[] = {"Idle", "Setup", "Cube visibility", "Radiance mips", "Unlit GGX", "Publish geometry", "Direct radiance", "Publish direct", "Restore capture", "Build leaves", "Build hierarchy", "Reduce radiance", "Bounce transport", "Cone base", "Cone mips", "Lit source", "Lit mips", "Lit GGX", "Publish GI", "Primary raster", "Screen shading", "Receiver gather", "Direct reconstruction", "Exact transfer coefficients", "Receiver filter", "Diffuse fallback"};
             return U(stage) < StageCount ? names[U(stage)] : "Unknown";
         }
         bool measure_energy(lcompute::Stream &stream,U slot,EnergyStats &stats) override
