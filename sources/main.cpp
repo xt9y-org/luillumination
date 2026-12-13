@@ -249,7 +249,7 @@ namespace renderer
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
             ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
                 GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
-            ImGui::Text("Software BVH8: %u nodes | %.1f MiB",
+            ImGui::Text("Software BVH4: %u nodes | %.1f MiB",
                 SOFTWARE_GEOMETRY->wide_count, SOFTWARE_GEOMETRY->bytes / 1048576.0);
             ImGui::Text("SAH build + upload: %.1f ms", SOFTWARE_GEOMETRY->build_ms);
             ImGui::Text("Reference: %u SPP | revision %llu",
