@@ -358,8 +358,19 @@ namespace renderer
                 if (SPLIT_PATH) { DEFERRED_PATH = false; SURFACE_PROBES = false; DENOISE = false; WAVEFRONT = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; PROFILE_RAYS = false; }
                 COMPARISON.measured = false;
             }
-            if (SPLIT_PATH && ImGui::SliderInt("Split samples / pixel", &SPLIT_SPP, 1, 16))
-                COMPARISON.measured = false;
+            if (SPLIT_PATH)
+            {
+                if (ImGui::SliderInt("Split samples / pixel", &SPLIT_SPP, 1, 16))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Split compressed BVH8", &COMPACT_BVH))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Split exact voxel DDA", &VOXEL_DDA))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("Split normal-aware emitters", &NORMAL_LIGHTS))
+                    COMPARISON.measured = false;
+                if (ImGui::SliderInt("Split light proposals", &DIRECT_PROPOSALS, 1, 4))
+                    COMPARISON.measured = false;
+            }
             if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
             {
                 if (SURFACE_PROBES) { SPLIT_PATH = false; DEFERRED_PATH = false; WAVEFRONT = false; DENOISE = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; }
@@ -947,6 +958,8 @@ namespace renderer
             {"split-4", false, 4u, false, 0u, 4u, 2u, false, true},
             {"split-8", false, 4u, false, 0u, 8u, 2u, false, true},
             {"split-16", false, 4u, false, 0u, 16u, 2u, false, true},
+            {"split-bvh8-16", false, 4u, false, 0u, 16u, 2u, false, true, 3u, false, false, true},
+            {"split-normal-16", false, 4u, false, 0u, 16u, 2u, false, true, 3u, false, false, true, false, false, 1u, true},
             {"split-primary", false, 4u, false, 0u, 8u, 2u, false, true, 0u},
             {"split-direct", false, 4u, false, 0u, 8u, 2u, false, true, 1u},
             {"split-bounce1", false, 4u, false, 0u, 8u, 2u, false, true, 2u},
