@@ -203,6 +203,8 @@ namespace renderer
     static float EXPOSURE = 0.0f;
     static float ERROR_GAIN = 2.0f;
     static float ENVIRONMENT = .3f;
+    static float SUN = 2.f;
+    static float PROBE_BUDGET = 3.f;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -266,6 +268,8 @@ namespace renderer
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
             changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
+            ImGui::SliderFloat("Sun intensity", &SUN, 0.f, 8.f);
+            ImGui::SliderFloat("GI update budget (ms)", &PROBE_BUDGET, .5f, 12.f);
             changed |= ImGui::Button("Reset reference and experiment");
             if (changed) reset();
 
@@ -278,6 +282,8 @@ namespace renderer
             {
                 auto &gi = *EXPERIMENTS[1]->algorithm;
                 ImGui::Text("Radiance probes: %u / %u", gi.ready_probes(), gi.capacity_probes());
+                ImGui::Text("Scene fallback: %u / 64 | retained: %u", gi.coarse_probes(), gi.cached_probes());
+                ImGui::Text("Last update completion: %.2f ms", gi.probe_batch_ms());
                 ImGui::TextUnformatted(RASTER_CAPTURE && gi.raster_probes() ?
                     "Probe capture: full geometry raster + exact fallback" : "Probe capture: software BVH");
             }
@@ -315,7 +321,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER, RASTER_CAPTURE, GEOMETRY_ONLY
+            REFLECTIVITY, RASTER, RASTER_CAPTURE, GEOMETRY_ONLY, SUN, PROBE_BUDGET
         };
     }
 
@@ -529,8 +535,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if ((REFLECTIVITY > 0.f || GEOMETRY_ONLY) && COMPARISON.selected != 0)
-                ImGui::TextWrapped("Disable reflectivity override and unlit geometry for reference comparisons.");
+            if ((REFLECTIVITY > 0.f || GEOMETRY_ONLY || SUN > 0.f) && COMPARISON.selected != 0)
+                ImGui::TextWrapped("Disable sun, reflectivity override and unlit geometry for reference comparisons.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
