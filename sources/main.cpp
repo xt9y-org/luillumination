@@ -201,8 +201,8 @@ namespace renderer
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
     static bool FAST_RAW = true, PRIMARY_BEAMS = true;
     static int SAMPLE_GROUP_LIMIT = 4;
-    static bool SURFACE_PROBES = true;
-    static int PROBE_SPACING = 4, DIRECT_SPP = 2;
+    static bool SURFACE_PROBES = true, PROBE_RECONSTRUCT = true;
+    static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -297,7 +297,9 @@ namespace renderer
                     COMPARISON.measured = false;
                 if (ImGui::SliderInt("Direct samples / pixel", &DIRECT_SPP, 1, 16))
                     COMPARISON.measured = false;
-                ImGui::TextWrapped("Full-resolution center visibility, fresh indirect paths per probe. Other tracing modes require probes off.");
+                if (ImGui::Checkbox("Reconstruct probe lighting", &PROBE_RECONSTRUCT))
+                    COMPARISON.measured = false;
+                ImGui::TextWrapped("Full-resolution center visibility, fresh indirect paths per probe. Four light proposals per direct sample. Other tracing modes require probes off.");
             }
             if (ImGui::Checkbox("Fast raw kernel (3 bounces)", &FAST_RAW))
                 COMPARISON.measured = false;
@@ -401,7 +403,7 @@ namespace renderer
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
             static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
             HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW,
-            PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES,
+            PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP)
         };
     }
@@ -824,7 +826,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -835,6 +837,7 @@ namespace renderer
             {"surface-4", false, 1u, false, 4u},
             {"surface-8", false, 1u, false, 8u},
             {"surface-4-d4", false, 1u, false, 4u, 16u, 4u},
+            {"surface-4-raw", false, 1u, false, 4u, 16u, 4u, false},
             {"exact-2spp", false, 2u, false, 0u, 2u}
         };
         auto size = experiment.image.size();
@@ -864,6 +867,7 @@ namespace renderer
             input.surface_probes = test.spacing != 0u;
             input.probe_spacing = test.spacing;
             input.direct_spp = test.direct;
+            input.probe_reconstruct = test.reconstruct;
             input.samples_per_frame = test.spp;
             double quality_rmse = 0., quality_bias = 0.;
             size_t invalid = 0u, quality_count = 0u;
