@@ -163,7 +163,7 @@ namespace research
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, F3, float, U>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, float, U, U, float, U, U, U, float, float>;
+            float, float, float, U, U, float, U, U, U, float, float, U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -706,7 +706,7 @@ namespace research
                 Float t=1e30f;UInt id=INVALID;
                 if(visibility_buffer){
                     auto v=(*visibility_buffer)->read(px);
-                    auto hit=resolved_hit(v.x,as<float>(v.y)/max(dot(d,forward),1e-6f),eye,d,false);
+                    auto hit=resolved_hit(v.x,as<float>(v.y)/max(dot(d,forward),1e-6f),eye,d,true);
                     id=hit.second;t=hit.first;
                 }else{
                     auto hit=reference_trace(_scene,eye,d,1e30f);id=hit.second;t=hit.first;
@@ -765,7 +765,7 @@ namespace research
 
         lcompute::Float3 gi_shade(lcompute::UInt id,lcompute::Float3 p,lcompute::Float3 d,
             lcompute::UInt2 pixel,lcompute::Float intensity,lcompute::Float rough,lcompute::Float mirror,
-            lcompute::UInt mode,lcompute::Bool corrected)
+            lcompute::UInt mode,lcompute::Bool corrected,lcompute::Bool fallback_enabled)
         {
             using namespace lcompute;using namespace probes;
             auto n=face_normal(id,d);
@@ -773,7 +773,7 @@ namespace research
             auto emission=_scene.triangles->read(id*5u+4u).xyz();
             auto light=sample_cubes(id,p,n);
             Bool covered=light.weight>1e-12f,filled=false;
-            if_(!covered&(mode!=9u)&(mode!=12u)&(mode!=14u),[&]{
+            if_(fallback_enabled&!covered&(mode!=9u)&(mode!=12u)&(mode!=14u),[&]{
                 auto other=sample_fallback(pixel,id,p,n);
                 light.direct=other.direct;light.indirect=other.indirect;
                 filled=other.weight>1e-8f;
@@ -1075,7 +1075,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
                 Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected,
-                UInt selected, UInt override_roughness, Float light_environment, Float gi_intensity) {
+                UInt selected, UInt override_roughness, Float light_environment, Float gi_intensity, UInt fallback_enabled) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
@@ -1117,7 +1117,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace lcompute;using namespace probes;
             return _gpu.compile<2>([&,visibility_buffer](ImageFloat output,Float3 eye,Float3 forward,Float3 right,Float3 up,
                 Float tan_fov,Float environment,Float mirror,UInt mode,UInt materials,Float roughness,UInt corrected,
-                UInt selected,UInt override_roughness,Float light_environment,Float gi_intensity){
+                UInt selected,UInt override_roughness,Float light_environment,Float gi_intensity,UInt fallback_enabled){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 Float2 uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
                     make_float2(cast<float>(size.x),cast<float>(size.y));
@@ -1174,7 +1174,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto p=eye+d*t;
                         auto mat=_scene.triangles->read(id*5u+4u);
                         Float rough=clamp(ite(override_roughness!=0u,roughness,mat.w),0.f,1.f);
-                        rgb=gi_shade(id,p,d,xy,gi_intensity,rough,mirror,mode,corrected!=0u);
+                        rgb=gi_shade(id,p,d,xy,gi_intensity,rough,mirror,mode,corrected!=0u,fallback_enabled!=0u);
                     });
                 });
                 output.write(xy,make_float4(safe_radiance(rgb,make_float3(0.f)),1.f));
@@ -1439,7 +1439,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
             }
             U mode=frame.reflection_mode;
-            bool surface_view=(mode>=7u&&mode<=14u&&mode!=9u&&mode!=11u&&mode!=12u&&mode!=14u);
+            bool surface_view=frame.trace_uncovered&&(mode>=7u&&mode<=14u&&mode!=9u&&mode!=11u&&mode!=12u&&mode!=14u);
             if(surface_view&&(_fallback_revision!=frame.revision||_fallback_cache_revision!=_cache_revision||
                 _fallback_env!=frame.light_environment||_fallback_depth!=frame.gi_bounces)){
                 if(frame.profile_stages)stream.synchronize();
@@ -1467,7 +1467,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
                 frame.tan_half_fov, frame.environment, frame.reflectivity, mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
-                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment, frame.gi_intensity).dispatch(output.size());
+                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment, frame.gi_intensity, U(frame.trace_uncovered)).dispatch(output.size());
             if (frame.profile_stages)
             {
                 stream.synchronize();
