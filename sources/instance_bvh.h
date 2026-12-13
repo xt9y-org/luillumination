@@ -44,7 +44,7 @@ namespace research
             for (const auto &p : primitives)
             {
                 const auto &t = geometry.triangles[p.id];
-                world[t.instance_id].grow(t.a); world[t.instance_id].grow(t.b); world[t.instance_id].grow(t.c);
+                world[t.instance_id].grow(p.bounds.lo); world[t.instance_id].grow(p.bounds.hi);
                 ++counts[t.instance_id];
             }
 
