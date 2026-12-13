@@ -128,6 +128,7 @@ namespace research
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
+        uint64_t cache_epoch = std::numeric_limits<uint64_t>::max();
 
     public:
         std::array<double, 4> timings{};
@@ -439,10 +440,15 @@ namespace research
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
             uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile,
-            bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented, bool adaptive)
+            bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented, bool adaptive, uint64_t epoch)
         {
             timings = {}; hit_miss = {};
             report = report && cache;
+            if (cache_epoch != epoch)
+            {
+                cache_epoch = epoch; initialized = false; update_cursor = 0u;
+                if (far_field) far_field->invalidate();
+            }
             auto start = std::chrono::steady_clock::now();
             if (far_field) far_field->prepare(stream, seed, spatial);
             auto finish = [&](size_t i) {
