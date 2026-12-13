@@ -5,6 +5,7 @@
 #include <numeric>
 #include <map>
 #include <cstring>
+#include <cstdlib>
 
 namespace research
 {
@@ -34,6 +35,24 @@ namespace research
         struct Bin { Bounds bounds; uint32_t count = 0; };
 
         lcompute::Buffer<luisa::float4> vertices, materials, normals, boxes;
+        lcompute::Buffer<uint32_t> vertex_indices, vertex_blocks;
+        static constexpr uint32_t vertex_block_size = 64u;
+        bool packed_vertices = false;
+        struct TriangleVertices { lcompute::Float3 a, b, c; };
+        TriangleVertices triangle(lcompute::UInt id)
+        {
+            using namespace lcompute;
+            if (packed_vertices)
+            {
+                UInt base = vertex_blocks->read(id / vertex_block_size);
+                UInt i = vertex_indices->read(id);
+                return {vertices->read(base + (i & 255u)).xyz(),
+                    vertices->read(base + ((i >> 8u) & 255u)).xyz(),
+                    vertices->read(base + ((i >> 16u) & 255u)).xyz()};
+            }
+            return {vertices->read(id * 3u).xyz(), vertices->read(id * 3u + 1u).xyz(),
+                vertices->read(id * 3u + 2u).xyz()};
+        }
         lcompute::Buffer<luisa::uint4> children, compact_nodes;
         lcompute::Buffer<uint32_t> compact_leaves;
         uint32_t compact_count = 0u;
