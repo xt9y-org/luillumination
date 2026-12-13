@@ -5,6 +5,7 @@
 #include "sources/path_wavefront.h"
 #include "sources/surface_probes.h"
 #include "sources/path_split.h"
+#include "sources/path_deferred.h"
 #include <memory>
 #include <vector>
 
@@ -22,6 +23,8 @@ namespace research
         bool split_path;
         uint32_t split_spp;
         uint32_t split_stage = 3u;
+        bool deferred = false, radiance_cache = false;
+        uint32_t deferred_direct = 2u, deferred_indirect = 2u;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -86,6 +89,7 @@ namespace research
         Compose compose;
         std::unique_ptr<PathWavefront> queued;
         std::unique_ptr<SurfaceProbes> probes;
+        std::unique_ptr<DeferredPath> deferred;
         bool guides_ready = false;
         uint32_t spp = 0;
         size_t pixels;
@@ -125,7 +129,7 @@ namespace research
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
                 buffers.counter_capacity * sizeof(luisa::uint4) + partial_capacity * sizeof(luisa::float4) +
                 size_t(tile_width) * tile_height * primary_stride * sizeof(uint32_t) +
-                (queued ? queued->working_bytes() : 0u) + (probes ? probes->bytes() : 0u);
+                (queued ? queued->working_bytes() : 0u) + (probes ? probes->bytes() : 0u) + (deferred ? deferred->bytes() : 0u);
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
@@ -135,7 +139,10 @@ namespace research
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
             bool use_probes = frame.surface_probes && frame.max_depth == 3u;
-            bool use_split = frame.split_path && frame.max_depth == 3u && !use_probes &&
+            bool use_deferred = frame.deferred && frame.max_depth == 3u && !use_probes &&
+                !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
+                !frame.environment_nee && !frame.profile_rays;
+            bool use_split = !use_deferred && frame.split_path && frame.max_depth == 3u && !use_probes &&
                 !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
                 !frame.environment_nee;
             if (use_split) spp = std::clamp(std::min(frame.split_spp, spp), 1u, 64u);
@@ -165,6 +172,32 @@ namespace research
             active_groups = 1u;
             bool use_fast = frame.fast_raw && frame.max_depth == 3u && !frame.wavefront &&
                 !denoise && !frame.adaptive && !frame.solid_angle && !frame.environment_nee;
+            if (use_deferred)
+            {
+                if (!deferred) deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache);
+                spp = std::clamp(frame.deferred_indirect, 1u, 16u);
+                if (frame.primary_beams && cache_revision != frame.revision)
+                {
+                    if (frame.profile_time) stream.synchronize();
+                    auto start = std::chrono::steady_clock::now();
+                    stream << build_cache(frame.position, frame.forward, frame.right, frame.up,
+                        frame.tan_half_fov, output.size().x, output.size().y, tile_size).dispatch(tile_width, tile_height);
+                    cache_revision = frame.revision;
+                    if (frame.profile_time)
+                    {
+                        stream.synchronize();
+                        cache_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - start).count();
+                    }
+                }
+                deferred->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
+                    frame.tan_half_fov, seed, frame.environment, frame.hierarchical_lights, tile_size,
+                    frame.primary_beams, std::clamp(frame.deferred_direct, 1u, 16u), spp,
+                    frame.radiance_cache, frame.profile_time);
+                times = deferred->timings;
+                counts = {};
+                return true;
+            }
             if (use_probes)
             {
                 uint32_t spacing = std::clamp(frame.probe_spacing, 2u, 16u);
