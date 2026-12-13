@@ -40,6 +40,7 @@ namespace research
         static constexpr uint32_t voxel_dim = 48u, voxel_capacity = 16u, voxel_stride = voxel_capacity + 1u;
         lcompute::Buffer<uint32_t> voxel_cells;
         V voxel_origin{}, voxel_step{};
+        bool voxel_ready = true;
         lcompute::Buffer<uint32_t> material_ids;
         lcompute::Buffer<luisa::uint2> parents;
         lcompute::Buffer<luisa::uint2> light_alias;
@@ -313,6 +314,8 @@ namespace research
                 voxel_step[a] = std::nextafter(float((double(geometry.hi[a]) + pad -
                     double(voxel_origin[a])) / voxel_dim), INFINITY);
             }
+            uint64_t visits = 0u;
+            constexpr uint64_t voxel_build_budget = 32u * 1024u * 1024u;
             for (uint32_t i = 0u; i < primitives.size(); ++i)
             {
                 int lo[3], hi[3];
@@ -323,6 +326,14 @@ namespace research
                     // Expand in cell coordinates to include shared boundaries.
                     lo[a] = std::clamp(int(std::floor(p - 1e-3)), 0, int(voxel_dim) - 1);
                     hi[a] = std::clamp(int(std::floor(q + 1e-3)), 0, int(voxel_dim) - 1);
+                }
+                uint64_t volume = uint64_t(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+                visits += volume;
+                if (visits > voxel_build_budget)
+                {
+                    voxel_ready = false;
+                    voxels.assign(1u, invalid);
+                    break;
                 }
                 for (int z = lo[2]; z <= hi[2]; ++z)
                     for (int y = lo[1]; y <= hi[1]; ++y)
