@@ -204,6 +204,8 @@ namespace renderer
     static bool SURFACE_PROBES = false, PROBE_RECONSTRUCT = true;
     static bool SPLIT_PATH = true;
     static int SPLIT_SPP = 8;
+    static bool DEFERRED_PATH = false, RADIANCE_CACHE = false;
+    static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2;
     static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
@@ -291,16 +293,31 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Spatial light cache", &HIERARCHICAL_LIGHTS))
                 COMPARISON.measured = false;
+            if (ImGui::Checkbox("Deferred path lighting", &DEFERRED_PATH))
+            {
+                if (DEFERRED_PATH) { SURFACE_PROBES = false; SPLIT_PATH = false; DENOISE = false; WAVEFRONT = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; PROFILE_RAYS = false; }
+                COMPARISON.measured = false;
+            }
+            if (DEFERRED_PATH)
+            {
+                if (ImGui::SliderInt("Deferred direct SPP", &DEFERRED_DIRECT, 1, 16))
+                    COMPARISON.measured = false;
+                if (ImGui::SliderInt("Deferred indirect SPP", &DEFERRED_INDIRECT, 1, 16))
+                    COMPARISON.measured = false;
+                if (ImGui::Checkbox("World-space secondary radiance cache", &RADIANCE_CACHE))
+                    COMPARISON.measured = false;
+                ImGui::TextWrapped("One fresh jittered primary hit per pixel. Optional cache reuses secondary lighting across frames, not images.");
+            }
             if (ImGui::Checkbox("Full-resolution split lighting", &SPLIT_PATH))
             {
-                if (SPLIT_PATH) { SURFACE_PROBES = false; DENOISE = false; WAVEFRONT = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; PROFILE_RAYS = false; }
+                if (SPLIT_PATH) { DEFERRED_PATH = false; SURFACE_PROBES = false; DENOISE = false; WAVEFRONT = false; ADAPTIVE = false; SOLID_ANGLE = false; ENVIRONMENT_NEE = false; PROFILE_RAYS = false; }
                 COMPARISON.measured = false;
             }
             if (SPLIT_PATH && ImGui::SliderInt("Split samples / pixel", &SPLIT_SPP, 1, 16))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Surface probes (approximate GI)", &SURFACE_PROBES))
             {
-                if (SURFACE_PROBES) SPLIT_PATH = false;
+                if (SURFACE_PROBES) { SPLIT_PATH = false; DEFERRED_PATH = false; }
                 COMPARISON.measured = false;
             }
             if (SURFACE_PROBES)
@@ -417,7 +434,8 @@ namespace renderer
             HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW,
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
-            SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP)
+            SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT)
         };
     }
 
@@ -564,18 +582,23 @@ namespace renderer
                     PROFILE_RAYS && i != 0 ? " (includes counters/readback)" : "");
                 if (i != 0)
                 {
-                    bool split_active = SPLIT_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
+                    bool deferred_active = DEFERRED_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
+                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE && !PROFILE_RAYS;
+                    bool split_active = !deferred_active && SPLIT_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
                         !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE;
                     ImGui::Text("Software | %s | %.1f MiB scratch",
                         SURFACE_PROBES && REFERENCE.depth == 3 ? "surface probes" :
-                        (split_active ? "full-resolution split" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"))), experiment.algorithm->working_bytes() / 1048576.0);
+                        (deferred_active ? (RADIANCE_CACHE ? "deferred + radiance cache" : "deferred exact lighting") :
+                        (split_active ? "full-resolution split" : (WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR")))), experiment.algorithm->working_bytes() / 1048576.0);
                     if (SURFACE_PROBES && REFERENCE.depth == 3)
                         ImGui::Text("Probe spacing %d px | direct %d SPP", PROBE_SPACING, DIRECT_SPP);
                     else ImGui::Text("Sample groups: %u", experiment.algorithm->sample_groups());
                     if (PROFILE && experiment.valid)
                     {
                         auto ms = experiment.algorithm->pass_times();
-                        ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
+                        if (deferred_active)
+                            ImGui::Text("Visibility %.2f | direct %.2f | indirect %.2f | cache update %.2f ms", ms[0], ms[1], ms[2], ms[3]);
+                        else ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
                         if ((FAST_RAW || split_active) && PRIMARY_BEAMS && !SURFACE_PROBES)
                             ImGui::Text("Primary beam rebuild %.2f ms | %u px tiles",
                                 experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
@@ -842,7 +865,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -862,7 +885,10 @@ namespace renderer
             {"split-direct", false, 4u, false, 0u, 8u, 2u, false, true, 1u},
             {"split-bounce1", false, 4u, false, 0u, 8u, 2u, false, true, 2u},
             {"split-beam8", true, 4u, false, 0u, 8u, 2u, false, true},
-            {"split-beam-move", true, 4u, true, 0u, 8u, 2u, false, true}
+            {"split-beam-move", true, 4u, true, 0u, 8u, 2u, false, true},
+            {"deferred-2", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, false},
+            {"deferred-4", true, 1u, false, 0u, 4u, 4u, false, false, 3u, true, false},
+            {"deferred-cache", true, 1u, false, 0u, 2u, 2u, false, false, 3u, true, true}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -892,6 +918,10 @@ namespace renderer
             input.split_path = test.split;
             input.split_spp = test.spp;
             input.split_stage = test.stage;
+            input.deferred = test.deferred;
+            input.radiance_cache = test.cache;
+            input.deferred_direct = test.direct;
+            input.deferred_indirect = test.spp;
             input.probe_spacing = test.spacing;
             input.direct_spp = test.direct;
             input.probe_reconstruct = test.reconstruct;
@@ -932,7 +962,7 @@ namespace renderer
             if (times.size() % 2u == 0u)
                 median = .5 * (median + times[times.size() / 2u - 1u]);
             std::printf("[path-bench] %-14s samples=%u/%s direct=%u groups=%u mean=%.3f ms median=%.3f ms p95=%.3f ms equivalent=%.2f FPS",
-                test.name, test.spp, test.spacing ? "probe" : "pixel", test.spacing ? test.direct : test.spp,
+                test.name, test.spp, test.spacing ? "probe" : (test.deferred ? "indirect" : "pixel"), (test.spacing || test.deferred) ? test.direct : test.spp,
                 experiment.algorithm->sample_groups(), sum / times.size(),
                 median, times[p95], 1000. * times.size() / sum);
             if (quality_count)
