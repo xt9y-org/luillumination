@@ -7,10 +7,16 @@ namespace research
     // Frame-local surface irradiance probes. Full-resolution primary visibility
     // and direct illumination are independent of the sparse indirect estimate.
     // No persistent radiance, voxel opacity, or image history is used.
+    struct TraceStats {
+        lcompute::UInt paths = 0u, shadows = 0u, boxes = 0u, triangles = 0u;
+    };
+
     static auto probe_trace(SoftwareScene &scene, lcompute::Float3 o,
-        lcompute::Float3 d, lcompute::Float far_t, bool shadow)
+        lcompute::Float3 d, lcompute::Float far_t, bool shadow, TraceStats *stats = nullptr)
     {
         using namespace lcompute;
+        if (stats) return trace_software(scene, o, d, far_t, shadow, Bool(true),
+            stats->paths, stats->shadows, stats->boxes, stats->triangles);
         UInt a = 0u, b = 0u, c = 0u, e = 0u;
         return trace_software(scene, o, d, far_t, shadow, Bool(false), a, b, c, e);
     }
@@ -28,7 +34,7 @@ namespace research
     static lcompute::Float3 probe_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
         lcompute::UInt dim, lcompute::UInt seed, lcompute::Bool spatial,
-        bool competing_bsdf)
+        bool competing_bsdf, TraceStats *stats = nullptr)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -54,7 +60,7 @@ namespace research
                     auto o = offset_ray(point, normal);
                     auto sd = target - o;
                     Float limit = max(1.f - eps / max(length(sd), 1e-12f), 0.f);
-                    auto [t, hit] = probe_trace(scene, o, sd, limit, true);
+                    auto [t, hit] = probe_trace(scene, o, sd, limit, true, stats);
                     if_(hit == SoftwareScene::invalid, [&] {
                         Float bsdf = cs * .31830988618f, mis = 1.f;
                         if (competing_bsdf) mis = probe_mis(pdf, bsdf);
@@ -72,7 +78,7 @@ namespace research
     // Conditional on the proposals the estimator is their unbiased mean.
     static lcompute::Float3 probe_primary_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
-        lcompute::UInt seed, lcompute::Bool spatial)
+        lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -118,7 +124,7 @@ namespace research
                 auto o = offset_ray(point, normal);
                 auto d = target - o;
                 Float limit = max(1.f - eps / max(length(d), 1e-12f), 0.f);
-                auto [t, hit] = probe_trace(scene, o, d, limit, true);
+                auto [t, hit] = probe_trace(scene, o, d, limit, true, stats);
                 if_(hit == SoftwareScene::invalid, [&] {
                     result = selected * (total / (4.f * chosen));
                 });
@@ -132,14 +138,15 @@ namespace research
     // Sky escape remains here. The next emitter hit competes with secondary NEE.
     static lcompute::Float3 probe_indirect(SoftwareScene &scene, lcompute::Float3 point,
         lcompute::Float3 normal, lcompute::UInt sample, lcompute::UInt seed,
-        lcompute::Float environment, lcompute::Bool spatial)
+        lcompute::Float environment, lcompute::Bool spatial, TraceStats *stats = nullptr,
+        lcompute::UInt depth = 2u)
     {
         using namespace lcompute;
         auto rng = [&](UInt d) { return sample_dimension(scene.directions, sample, d, seed); };
         Float3 result = make_float3(0.f);
         auto d = sample_cosine(normal, rng(0u), rng(1u));
         auto o = offset_ray(point, normal);
-        auto [t, id] = probe_trace(scene, o, d, 1e30f, false);
+        auto [t, id] = probe_trace(scene, o, d, 1e30f, false, stats);
         if_(id == SoftwareScene::invalid, [&] { result = make_float3(environment); })
             .else_([&] {
                 auto p = o + d * t;
@@ -147,10 +154,13 @@ namespace research
                 if_(dot(n, d) > 0.f, [&] { n = -n; });
                 auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
                 if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
-                    result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, true);
+                    if_(depth == 1u, [&] {
+                        result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, false, stats);
+                    }).else_([&] {
+                    result = color * probe_direct(scene, p, n, sample, 2u, seed, spatial, true, stats);
                     auto d2 = sample_cosine(n, rng(6u), rng(7u));
                     auto o2 = offset_ray(p, n);
-                    auto [t2, id2] = probe_trace(scene, o2, d2, 1e30f, false);
+                    auto [t2, id2] = probe_trace(scene, o2, d2, 1e30f, false, stats);
                     if_(id2 == SoftwareScene::invalid, [&] { result += color * environment; })
                         .else_([&] {
                             auto p2 = o2 + d2 * t2;
@@ -167,8 +177,9 @@ namespace research
                                 result += color * le * probe_mis(max(dot(n, d2), 0.f) * .31830988618f, pdf);
                             });
                             auto c2 = scene.materials->read(mat).xyz();
-                            result += color * c2 * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false);
+                            result += color * c2 * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false, stats);
                         });
+                    });
                 });
             });
         return result;
