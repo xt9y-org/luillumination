@@ -51,14 +51,23 @@ namespace research
         return x;
     }
 
-    static lcompute::UInt reverse_bits(lcompute::UInt x)
-    {
-        x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
-        x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
-        x = ((x & 0x0f0f0f0fu) << 4u) | ((x >> 4u) & 0x0f0f0f0fu);
-        x = ((x & 0x00ff00ffu) << 8u) | ((x >> 8u) & 0x00ff00ffu);
-        return (x << 16u) | (x >> 16u);
-    }
+    // The sample index is at most 63. Precompute the Gray-code XOR
+    // and bit reversal on the CPU, leaving one lookup per dimension.
+    static constexpr auto sobol_table = [] {
+        std::array<uint32_t, 64u * 32u> table{};
+        for (uint32_t dimension = 0; dimension < 32u; ++dimension)
+            for (uint32_t index = 0; index < 64u; ++index)
+            {
+                uint32_t gray = index ^ (index >> 1u), value = 0u;
+                for (uint32_t bit = 0; bit < 6u; ++bit)
+                    if (gray & (1u << bit)) value ^= sobol_directions[dimension * 6u + bit];
+                uint32_t reversed = 0u;
+                for (uint32_t bit = 0; bit < 32u; ++bit)
+                    reversed |= ((value >> bit) & 1u) << (31u - bit);
+                table[dimension * 64u + index] = reversed;
+            }
+        return table;
+    }();
 
     // Fast Owen-style nested scrambling (Burley/Laine-Karras).
     static lcompute::Float sample_dimension(lcompute::Buffer<uint32_t> &directions,
@@ -66,24 +75,16 @@ namespace research
     {
         using namespace lcompute;
         UInt scramble = sample_hash(seed ^ (dimension * 0x9e3779b9u));
-        UInt value = sample_hash(index ^ scramble);
+        UInt value = 0u;
         if_(dimension < 32u, [&] {
-            UInt gray = index ^ (index >> 1u);
-            UInt x = 0u;
-            for (uint32_t bit = 0; bit < 6; ++bit)
-            {
-                if_((gray & (1u << bit)) != 0u, [&] {
-                    x ^= directions->read(dimension * 6u + bit);
-                });
-            }
-            x = reverse_bits(x);
+            UInt x = directions->read(dimension * 64u + index);
             x ^= x * 0x3d20adeau;
             x += scramble;
             x *= (scramble >> 16u) | 1u;
             x ^= x * 0x05526c56u;
             x ^= x * 0x53a22864u;
-            value = reverse_bits(x);
-        });
+            value = reverse(x);
+        }).else_([&] { value = sample_hash(index ^ scramble); });
         return cast<float>(value >> 8u) * (1.f / 16777216.f);
     }
 }
