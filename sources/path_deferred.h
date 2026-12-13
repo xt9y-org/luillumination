@@ -227,8 +227,9 @@ namespace research
                         auto n = normal->read(xy).xyz();
                         UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
                         Float3 sum = make_float3(0.f);
+                        UInt hint = SoftwareScene::invalid;
                         for (auto i : dynamic_range(spp))
-                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel, proposals, oriented);
+                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel, proposals, oriented, &hint);
                         output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
                     });
                 });
