@@ -64,6 +64,7 @@ namespace research
         size_t projection_slots = 0u;
         uint64_t projection_revision = std::numeric_limits<uint64_t>::max();
         lcompute::Buffer<uint32_t> owners;
+        lcompute::Buffer<float> variance;
         lcompute::Buffer<luisa::uint2> cache_stats;
         lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool, bool> visibility;
         lcompute::Shader2D<Image, uint32_t, uint32_t, bool, uint32_t, bool> direct;
@@ -91,6 +92,7 @@ namespace research
             keys = gpu.create_buffer<U4>(cache ? capacity : 1u);
             values = gpu.create_buffer<F4>(cache ? capacity : 1u);
             owners = gpu.create_buffer<uint32_t>(cache ? capacity : 1u);
+            variance = gpu.create_buffer<float>(cache ? capacity : 1u);
             request_keys = gpu.create_buffer<U4>(cache ? pixels : 1u);
             requests = gpu.create_buffer<F4>(cache ? pixels : 1u);
             cache_stats = gpu.create_buffer<luisa::uint2>(cache ? pixels : 1u);
@@ -263,7 +265,12 @@ namespace research
                                         auto key = key_for(q, hit, qn);
                                         UInt slot = slot_for(key);
                                         auto value = values->read(slot);
-                                        if_((value.w >= 16.f) & equal(keys->read(slot), key), [&] {
+                                        Float lum = dot(value.xyz(), make_float3(.2126f, .7152f, .0722f));
+                                        Float error = sqrt(max(variance->read(slot), 0.f) /
+                                            max(value.w * max(value.w - 1.f, 1.f), 1.f));
+                                        Bool confident = (value.w >= 16.f) &
+                                            (error <= .25f * max(lum, .01f)) & ((lum > .001f) | (value.w >= 32.f));
+                                        if_(confident & equal(keys->read(slot), key), [&] {
                                             sum += value.xyz(); found = true;
                                             if_(report, [&] { hits += 1u; });
                                         });
@@ -290,6 +297,7 @@ namespace research
                 owners->write(i, SoftwareScene::invalid);
                 if_(invalidate, [&] {
                     values->write(i, make_float4(0.f));
+                    variance->write(i, 0.f);
                     keys->write(i, make_uint4(SoftwareScene::invalid));
                 });
             });
@@ -304,11 +312,25 @@ namespace research
                     if_((key.w & 0x80000000u) != 0u, [&] { n = -n; });
                     UInt h = sample_hash(slot ^ seed ^ 0x243f6a88u);
                     Float3 sum = make_float3(0.f);
+                    const auto luminance = make_float3(.2126f, .7152f, .0722f);
+                    Float batch_mean = 0.f, batch_m2 = 0.f;
                     for (auto i : dynamic_range(4u))
-                        sum += secondary_radiance(scene, p, n, id, i, h, environment, spatial, nullptr, compact, voxel);
+                    {
+                        auto v = secondary_radiance(scene, p, n, id, i, h, environment, spatial, nullptr, compact, voxel);
+                        sum += v;
+                        Float l = dot(v, luminance), d = l - batch_mean;
+                        batch_mean += d / cast<float>(i + 1u);
+                        batch_m2 += d * (l - batch_mean);
+                    }
                     auto old = values->read(slot);
-                    Float count = 0.f;
-                    if_(equal(key, keys->read(slot)), [&] { count = min(old.w, 60.f); });
+                    Float count = 0.f, old_m2 = 0.f;
+                    if_(equal(key, keys->read(slot)), [&] {
+                        count = min(old.w, 60.f);
+                        old_m2 = variance->read(slot) * count / max(old.w, 1.f);
+                    });
+                    Float delta = batch_mean - dot(old.xyz(), luminance);
+                    Float m2 = old_m2 + batch_m2 + delta * delta * count * 4.f / (count + 4.f);
+                    variance->write(slot, max(m2, 0.f));
                     values->write(slot, make_float4((old.xyz() * count + sum) / (count + 4.f), count + 4.f));
                     keys->write(slot, key);
                 });
@@ -324,7 +346,7 @@ namespace research
             size_t pixels = size_t(size.x) * size.y;
             return pixels * 2 * sizeof(F4) +
                 (cache_mode ? pixels : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
-                (cache_mode ? capacity : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t)) +
+                (cache_mode ? capacity : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t) + sizeof(float)) +
                 std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
         }
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
