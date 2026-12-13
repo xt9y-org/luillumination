@@ -199,7 +199,10 @@ namespace research
         lcompute::Shader1D<U, F3, float> _light_capture;
         // Cube-local geometry hierarchy and Jacobi radiance fields. No external GI grid.
         B4 _gi_position, _gi_normal, _gi_albedo, _gi_base, _gi_field, _gi_next;
-        B4 _gi_atlas, _gi_cones;
+        B4 _gi_atlas, _gi_cones, _gi_cone_atlas, _gi_indirect, _gi_receiver;
+        B4 _lit_atlas;
+        S1 _lit_source;
+        lcompute::Shader1D<U> _lit_publish, _gi_publish_cones, _gi_publish_receivers;
         lcompute::Buffer<U> _gi_valid;
         lcompute::Shader1D<F3> _gi_leaves;
         lcompute::Shader1D<U> _gi_parents, _gi_reduce, _gi_copy, _gi_cone_mip, _gi_publish;
@@ -232,6 +235,7 @@ namespace research
         U _gi_stage = 0u, _gi_level = 0u, _gi_iteration = 0u, _gi_offset = 0u;
         U _gi_bounces = 3u;
         bool _light_published = false;
+        U _lit_source_level = 1u, _lit_level = 1u, _lit_offset = 0u;
         std::array<bool, probes::COUNT> _gi_ready{};
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false, _geometry_published = false;
@@ -241,8 +245,8 @@ namespace research
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
-        auto lookup(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 r,
-            lcompute::Float roughness, lcompute::Bool corrected)
+        lcompute::Float3 corrected_direction(lcompute::UInt slot, lcompute::Float3 p,
+            lcompute::Float3 r, lcompute::Bool corrected)
         {
             using namespace lcompute;
             using namespace probes;
@@ -271,11 +275,21 @@ namespace research
                 if_(hit & (exit >= max(enter, 0.f)) & (t < 1e29f) &
                     (dot(v, v) > 1e-12f), [&] { d = normalize(v); });
             });
+            return d;
+        }
+
+        lcompute::Float3 lookup(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 r,
+            lcompute::Float roughness, lcompute::Bool corrected, bool lit = false)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            auto d = corrected_direction(slot, p, r, corrected);
             Float mip = clamp(roughness, 0.f, 1.f) * float(LEVELS - 1u);
             UInt a = cast<U>(floor(mip)), b = min(a + 1u, LEVELS - 1u);
             UInt base = slot * TEXELS;
-            auto x = sample(_atlas, base, UInt(SIDE), SIDE >> a, d).xyz();
-            auto y = sample(_atlas, base, UInt(SIDE), SIDE >> b, d).xyz();
+            const auto &atlas = lit ? _lit_atlas : _atlas;
+            auto x = sample(atlas, base, UInt(SIDE), SIDE >> a, d).xyz();
+            auto y = sample(atlas, base, UInt(SIDE), SIDE >> b, d).xyz();
             return safe_radiance(x + (y - x) * (mip - cast<float>(a)), make_float3(0.f));
         }
 
@@ -537,8 +551,9 @@ namespace research
             using namespace lcompute;
             using namespace probes;
             auto [face, uv] = coordinates(d);
-            UInt2 xy = cast<luisa::uint2>(clamp((uv * .5f + .5f) * float(SIDE),
-                make_float2(0.f), make_float2(float(SIDE - 1u))));
+            auto pixel = clamp((uv * .5f + .5f) * float(SIDE),
+                make_float2(0.f), make_float2(float(SIDE - 1u)));
+            UInt2 xy = make_uint2(cast<U>(pixel.x), cast<U>(pixel.y));
             return face * SIDE * SIDE + xy.y * SIDE + xy.x;
         }
 
@@ -756,12 +771,13 @@ namespace research
                 UInt node = i / (GI_SIDE * GI_SIDE) * GI_FACE_NODES + GI_LEAF_START + i % (GI_SIDE * GI_SIDE);
                 auto p = _gi_position->read(node);
                 auto n = _gi_normal->read(node).xyz();
-                Float3 value = _gi_base->read(node).xyz();
+                Float3 incoming = make_float3(0.f);
                 if_(p.w > 0.f, [&] {
                     auto center = _metadata->read(slot * 3u).xyz();
-                    value += _gi_albedo->read(node).xyz() *
-                        gather(slot, center, p.xyz(), n, 192u, true);
+                    incoming = gather(slot, center, p.xyz(), n, 192u, true);
                 });
+                Float3 value = _gi_base->read(node).xyz() + _gi_albedo->read(node).xyz() * incoming;
+                _gi_indirect->write(node, make_float4(incoming, 0.f));
                 _gi_next->write(node, make_float4(safe_radiance(value, make_float3(0.f)), 0.f));
             });
             _gi_copy = _gpu.compile<1>([&](UInt unused) {
@@ -802,9 +818,184 @@ namespace research
                 _gi_atlas->write(target + 1u, _gi_normal->read(i));
                 _gi_atlas->write(target + 2u, _gi_field->read(i));
             });
+            _gi_publish_cones = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                _gi_cone_atlas->write(slot * GI_MIPS + i, _gi_cones->read(i));
+            });
+            _gi_publish_receivers = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                UInt node = i / (GI_SIDE * GI_SIDE) * GI_FACE_NODES + GI_LEAF_START + i % (GI_SIDE * GI_SIDE);
+                _gi_receiver->write(slot * GI_LEAVES + i, _gi_indirect->read(node));
+            });
+            _lit_source = _gpu.compile<1>([&] {
+                UInt i = dispatch_id().x, face = i / (SIDE * SIDE), pixel = i % (SIDE * SIDE);
+                UInt id = _id_scratch->read(i);
+                Float3 rgb = _radiance_scratch->read(i).xyz();
+                if_(id != INVALID, [&] {
+                    UInt x = (pixel % SIDE) / (SIDE / GI_SIDE), y = (pixel / SIDE) / (SIDE / GI_SIDE);
+                    UInt node = face * GI_FACE_NODES + GI_LEAF_START + morton(x, y);
+                    auto g = _geometry_scratch->read(i);
+                    auto n = _gi_normal->read(node);
+                    if_(dot(g.xyz(), n.xyz()) > .75f, [&] {
+                        rgb += _gi_albedo->read(node).xyz() * _gi_indirect->read(node).xyz();
+                    });
+                });
+                auto value = make_float4(safe_radiance(rgb, make_float3(0.f)), 1.f);
+                _source->write(i, value); _scratch->write(i, value);
+            });
+            _lit_publish = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                _lit_atlas->write(slot * TEXELS + i, _scratch->read(i));
+            });
             _gi_mark = _gpu.compile<1>([&](UInt slot) {
                 _gi_valid->write(slot, 1u);
             });
+        }
+
+        lcompute::UInt assigned_slot(lcompute::UInt id)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            UInt mesh = min(cast<U>(_scene.triangles->read(id * 5u).w), std::max(_scene.mesh_count, 1u) - 1u);
+            return min(_mesh_probes->read(mesh), COUNT - 1u);
+        }
+
+        // Fast direct-light reuse is restricted to geometrically compatible
+        // samples. The fallback evaluates the actual source, never fake ambient.
+        lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
+            lcompute::Float3 p, lcompute::Float3 n, lcompute::Float environment)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float3 result = make_float3(0.f);
+            Bool found = false;
+            if_(_light_valid->read(slot) != 0u, [&] {
+                auto center = _metadata->read(slot * 3u).xyz();
+                auto delta = p - center;
+                Float len = length(delta);
+                if_(len > 1e-5f, [&] {
+                    UInt i = slot * CAPTURE_TEXELS + raw_index(delta / len);
+                    auto g = _geometry_atlas->read(i);
+                    Float tolerance = max(.015f, len * .025f);
+                    if_((_id_atlas->read(i) != INVALID) & (abs(g.w - len) < tolerance) &
+                        (dot(g.xyz(), n) > .85f), [&] {
+                        result = _radiance_atlas->read(i).xyz(); found = true;
+                    });
+                });
+            });
+            if_(!found, [&] { result = direct_radiance(id, p, n, environment, 4u); });
+            return result;
+        }
+
+        lcompute::Float3 cones(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 n,
+            lcompute::Bool corrected)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float3 axis = make_float3(0.f, 1.f, 0.f);
+            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+            auto x = normalize(cross(axis, n)), y = cross(n, x);
+            Float3 rgb = make_float3(0.f);
+            auto center = _metadata->read(slot * 3u).xyz();
+            for (U j = 0u; j < 5u; ++j)
+            {
+                Float3 d = n;
+                if (j != 0u)
+                {
+                    float a = float(j - 1u) * PI * .5f;
+                    d = normalize(n * .57735027f + (x * std::cos(a) + y * std::sin(a)) * .81649658f);
+                }
+                auto v = corrected_direction(slot, p, d, corrected);
+                UInt i = raw_index(v);
+                auto g = _geometry_atlas->read(slot * CAPTURE_TEXELS + i);
+                Float visible = 0.f;
+                if_(g.w > 0.f, [&] {
+                    auto q = center + raw_direction(i) * g.w;
+                    auto delta = q - p;
+                    Float dist = length(delta);
+                    if_((dist > 1e-4f) & (dot(n, delta) > 0.f) & (dot(g.xyz(), -delta) > 0.f), [&] {
+                        visible = cube_visibility(slot, center, p, q, 0.f, false);
+                    });
+                });
+                rgb += sample(_gi_cone_atlas, slot * GI_MIPS, UInt(GI_SIDE), UInt(4u), v).xyz() *
+                    (j == 0u ? .33333333f : .16666667f) * visible;
+            }
+            return rgb;
+        }
+
+        // Interpolate only compatible cubemap leaf receivers. Geometry not
+        // visible from the capture uses the actual bounded area gather instead.
+        lcompute::Float3 cached_indirect(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 n)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            auto center = _metadata->read(slot * 3u).xyz();
+            auto delta = p - center;
+            Float3 sum = make_float3(0.f);
+            Float weights = 0.f;
+            if_(length(delta) > 1e-5f, [&] {
+                auto [face, uv] = coordinates(normalize(delta));
+                auto pixel = (uv * .5f + .5f) * float(GI_SIDE) - .5f;
+                auto cell = floor(pixel), frac = pixel - cell;
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt x = cast<U>(clamp(cast<int>(cell.x) + int(j & 1u), 0, int(GI_SIDE - 1u)));
+                    UInt y = cast<U>(clamp(cast<int>(cell.y) + int(j >> 1u), 0, int(GI_SIDE - 1u)));
+                    UInt m = morton(x, y);
+                    UInt index = (slot * GI_NODES + face * GI_FACE_NODES + GI_LEAF_START + m) * 3u;
+                    auto src = _gi_atlas->read(index), shape = _gi_atlas->read(index + 1u);
+                    auto d = p - src.xyz();
+                    Float radius = max(.015f, abs(shape.w));
+                    if_((src.w > 0.f) & (dot(shape.xyz(), n) > .85f) &
+                        (abs(dot(shape.xyz(), d)) < max(.02f, radius * .18f)) &
+                        (length(d) < radius * 2.f), [&] {
+                        Float w = (j & 1u ? frac.x : 1.f - frac.x) *
+                            (j & 2u ? frac.y : 1.f - frac.y);
+                        sum += _gi_receiver->read(slot * GI_LEAVES + face * GI_SIDE * GI_SIDE + m).xyz() * w;
+                        weights += w;
+                    });
+                }
+            });
+            Float3 result = make_float3(0.f);
+            if_(weights > 1e-5f, [&] { result = sum / weights; }).else_([&] {
+                result = gather(slot, center, p, n, 48u, false);
+            });
+            return result;
+        }
+
+        lcompute::Float3 gi_shade(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
+            lcompute::Float3 d, lcompute::Float environment, lcompute::Float intensity,
+            lcompute::Float rough, lcompute::Float mirror, lcompute::UInt mode, lcompute::Bool corrected)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            UInt slot = assigned_slot(id);
+            auto color = base_color(_scene, id, p);
+            Float3 indirect = make_float3(0.f), reflected = make_float3(0.f);
+            Float3 direct = make_float3(0.f);
+            if_((mode == 8u), [&] { direct = direct_lookup(slot, id, p, n, environment); });
+            if_(_gi_valid->read(slot) != 0u, [&] {
+                if_(mode == 9u, [&] { indirect = cones(slot, p, n, corrected); }).else_([&] {
+                    if_(mode == 10u, [&] {
+                        indirect = gather(slot, _metadata->read(slot * 3u).xyz(), p, n, 192u, false);
+                    }).else_([&] { indirect = cached_indirect(slot, p, n); });
+                });
+                if_((mode == 8u) & (mirror > 0.f), [&] {
+                    auto r = normalize(d - 2.f * dot(d, n) * n);
+                    reflected = lookup(slot, p, r, rough, corrected, true);
+                });
+            });
+            auto diffuse = color * indirect * intensity;
+            // Keep the diagnostic reflectivity override, but no unlit palette
+            // radiance is admitted to the physically lit composite.
+            Float3 result = diffuse;
+            if_(mode == 8u, [&] {
+                auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
+                Float weight = ite(_gi_valid->read(slot) != 0u, mirror, 0.f);
+                result = emission + (max(direct - emission, make_float3(0.f)) + diffuse) *
+                    (1.f - weight) + reflected * weight;
+            });
+            return safe_radiance(result, make_float3(0.f));
         }
 
         // Same unlit hash palette as the Nanite preview, using stable source
@@ -1074,13 +1265,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
-                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, Float light_environment) {
+                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, Float light_environment, Float gi_intensity) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
                 Float3 rgb = make_float3(environment);
-                if_((mode >= 3u) & (mode <= 6u), [&] {
+                if_(((mode >= 3u) & (mode <= 6u)) | (mode == 11u), [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
                     if_(_metadata->read(selected * 3u).w > .5f, [&] {
@@ -1107,6 +1298,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             if_(mode == 5u, [&] {
                                 rgb = ite(id == INVALID, make_float3(0.f), g.xyz() * .5f + .5f);
                             });
+                            if_(mode == 11u, [&] {
+                                rgb = make_float3(0.f);
+                                if_(_gi_valid->read(selected) != 0u, [&] {
+                                    rgb = sample(_gi_cone_atlas, selected * GI_MIPS, UInt(GI_SIDE), UInt(GI_SIDE), d).xyz();
+                                });
+                            });
                             if_(mode == 6u, [&] {
                                 rgb = make_float3(.03f);
                                 if_(_light_valid->read(selected) != 0u, [&] {
@@ -1132,19 +1329,25 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto exact = trace(_scene, eye, d, 1e30f);
                         t = exact.first; id = exact.second;
                     }
-                    if_(mode == 7u, [&] { rgb = make_float3(light_environment); });
+                    if_((mode == 7u) | (mode == 8u), [&] { rgb = make_float3(light_environment); });
+                    if_(mode >= 9u, [&] { rgb = make_float3(0.f); });
                     if_(id != INVALID, [&] {
                         auto p = eye + d * t;
                         auto n = normal(_scene, id, d);
                         auto albedo = geometry_color(id, p, materials);
                         auto mat = _scene.triangles->read(id * 5u + 4u);
+                        if_(mode >= 8u, [&] {
+                            Float rough = clamp(ite(override_roughness != 0u, roughness, mat.w), 0.f, 1.f);
+                            rgb = gi_shade(id, p, n, d, light_environment, gi_intensity, rough, mirror, mode, corrected != 0u);
+                        }).else_([&] {
                         if_(mode == 7u, [&] {
-                            rgb = direct_radiance(id, p, n, light_environment, 4u);
+                            rgb = direct_lookup(assigned_slot(id), id, p, n, light_environment);
                         }).else_([&] {
                         if_(mode == 2u, [&] { rgb = albedo; }).else_([&] {
                             Float rough = ite(override_roughness != 0u, roughness, mat.w);
                             rgb = shade(id, p, n, d, albedo, environment,
                                 mirror, clamp(rough, 0.f, 1.f), mode, corrected != 0u);
+                        });
                         });
                         });
                     });
@@ -1164,6 +1367,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _capture_raster = frame.raster_capture;
             _baking = true;
             _geometry_published = false;
+            _light_published = false;
+            _gi_stage = 0u; _gi_iteration = 0u; _gi_offset = 0u; _gi_level = 0u;
+            _gi_bounces = std::clamp(frame.gi_bounces, 1u, 4u);
+            _lit_source_level = 1u; _lit_level = 1u; _lit_offset = 0u;
         }
 
         void update(lcompute::Stream &stream, const Frame &frame)
@@ -1193,6 +1400,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _remove_serial = frame.remove_serial;
                 if (_baking && _active == selected) _baking = false;
                 _probes[selected].ready = false;
+                _gi_ready[selected] = false;
                 stream << _remove(selected).dispatch(1u);
             }
             if (frame.assignment_serial != _assignment_serial)
@@ -1203,7 +1411,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     .dispatch(frame.assign_all ? std::max(_scene.mesh_count, 1u) : 1u);
             }
             if (frame.material_colors != _capture_materials || frame.environment != _capture_env ||
-                frame.light_environment != _capture_light_env)
+                frame.light_environment != _capture_light_env || frame.gi_bounces != _gi_bounces)
             {
                 // Rebuild the selected cube explicitly when its unlit source changes.
                 F3 origin = _baking && _active == selected ? _pending.origin :
@@ -1266,6 +1474,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _pending.ready = true;
                 _probes[_active] = _pending;
                 _geometry_published = true;
+                _gi_ready[_active] = false;
                 return;
             }
             if (_light_offset < CAPTURE_TEXELS)
@@ -1275,8 +1484,97 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _light_offset += count;
                 return;
             }
-            stream << _publish_light(_active).dispatch(CAPTURE_TEXELS)
-                << _mark_light(_active).dispatch(1u);
+            if (!_light_published)
+            {
+                stream << _publish_light(_active).dispatch(CAPTURE_TEXELS)
+                    << _mark_light(_active).dispatch(1u);
+                _light_published = true;
+                return;
+            }
+            transport_step(stream);
+        }
+
+        void transport_step(lcompute::Stream &stream)
+        {
+            using namespace probes;
+            // Build the hierarchy once, then update only radiance between
+            // Jacobi iterations. Each stage is bounded and camera-independent.
+            if (_gi_stage == 0u)
+            {
+                stream << _gi_leaves(_pending.origin).dispatch(GI_LEAVES);
+                _gi_level = GI_SIDE / 2u; _gi_stage = 1u; return;
+            }
+            if (_gi_stage == 1u)
+            {
+                U w = _gi_level;
+                stream << _gi_parents(w).dispatch(6u * w * w);
+                _gi_level >>= 1u;
+                if (!_gi_level) { _gi_stage = 2u; _gi_level = GI_SIDE / 2u; }
+                return;
+            }
+            if (_gi_stage == 2u)
+            {
+                U w = _gi_level;
+                stream << _gi_reduce(w).dispatch(6u * w * w);
+                _gi_level >>= 1u;
+                if (!_gi_level) { _gi_stage = 3u; _gi_offset = 0u; }
+                return;
+            }
+            if (_gi_stage == 3u)
+            {
+                U count = std::min(128u, GI_LEAVES - _gi_offset);
+                stream << _gi_bounce(_gi_offset, _active).dispatch(count);
+                _gi_offset += count;
+                if (_gi_offset == GI_LEAVES)
+                {
+                    ++_gi_iteration;
+                    if (_gi_iteration < _gi_bounces)
+                    {
+                        stream << _gi_copy(0u).dispatch(GI_LEAVES);
+                        _gi_stage = 2u; _gi_level = GI_SIDE / 2u;
+                    }
+                    else { _gi_stage = 4u; }
+                }
+                return;
+            }
+            if (_gi_stage == 4u)
+            {
+                stream << _gi_cone_base().dispatch(GI_LEAVES);
+                _gi_level = GI_SIDE / 2u; _gi_stage = 5u; return;
+            }
+            if (_gi_stage == 5u)
+            {
+                U w = _gi_level;
+                stream << _gi_cone_mip(w).dispatch(6u * w * w);
+                _gi_level >>= 1u;
+                if (!_gi_level) _gi_stage = 6u;
+                return;
+            }
+            if (_gi_stage == 6u)
+            {
+                stream << _gi_publish(_active).dispatch(GI_NODES)
+                    << _gi_publish_receivers(_active).dispatch(GI_LEAVES)
+                    << _gi_publish_cones(_active).dispatch(GI_MIPS)
+                    << _lit_source().dispatch(CAPTURE_TEXELS);
+                _gi_stage = 7u; return;
+            }
+            if (_lit_source_level < LEVELS)
+            {
+                U w = SIDE >> _lit_source_level;
+                stream << _downsample(_lit_source_level).dispatch(6u * w * w);
+                ++_lit_source_level; return;
+            }
+            if (_lit_level < LEVELS)
+            {
+                U w = SIDE >> _lit_level, total = 6u * w * w;
+                U count = std::min(4096u, total - _lit_offset);
+                stream << _filter(_lit_level, _lit_offset, 128u).dispatch(count);
+                _lit_offset += count;
+                if (_lit_offset == total) { ++_lit_level; _lit_offset = 0u; }
+                return;
+            }
+            stream << _lit_publish(_active).dispatch(TEXELS) << _gi_mark(_active).dispatch(1u);
+            _gi_ready[_active] = true;
             _baking = false;
         }
 
@@ -1295,6 +1593,19 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _radiance_scratch = gpu.create_buffer<F4>(CAPTURE_TEXELS);
             _id_scratch = gpu.create_buffer<U>(CAPTURE_TEXELS);
             _light_valid = gpu.create_buffer<U>(COUNT);
+            _gi_valid = gpu.create_buffer<U>(COUNT);
+            _gi_position = gpu.create_buffer<F4>(GI_NODES);
+            _gi_normal = gpu.create_buffer<F4>(GI_NODES);
+            _gi_albedo = gpu.create_buffer<F4>(GI_NODES);
+            _gi_base = gpu.create_buffer<F4>(GI_NODES);
+            _gi_field = gpu.create_buffer<F4>(GI_NODES);
+            _gi_next = gpu.create_buffer<F4>(GI_NODES);
+            _gi_indirect = gpu.create_buffer<F4>(GI_NODES);
+            _gi_atlas = gpu.create_buffer<F4>(COUNT * GI_NODES * 3u);
+            _gi_cones = gpu.create_buffer<F4>(GI_MIPS);
+            _gi_cone_atlas = gpu.create_buffer<F4>(COUNT * GI_MIPS);
+            _gi_receiver = gpu.create_buffer<F4>(COUNT * GI_LEAVES);
+            _lit_atlas = gpu.create_buffer<F4>(COUNT * TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
             _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
@@ -1312,6 +1623,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         U capacity_probes() const override { return probes::COUNT; }
         bool raster_probes() const override { return bool(_static_raster); }
         bool baking() const override { return _baking; }
+        U ready_gi() const override { U count = 0u; for (bool v : _gi_ready) count += v; return count; }
         F3 probe_position(U slot) const override
         {
             slot = std::min(slot, probes::COUNT - 1u);
@@ -1321,7 +1633,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
-            if (raster && (frame.reflection_mode < 3u || frame.reflection_mode > 6u))
+            if (raster && (frame.reflection_mode < 3u || frame.reflection_mode > 6u) && frame.reflection_mode != 11u)
             {
                 auto size = output.size();
                 draw(stream, _primary_visibility, _primary_depth, frame.position,
@@ -1331,7 +1643,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
                 frame.tan_half_fov, frame.environment, frame.reflectivity, frame.reflection_mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
-                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment).dispatch(output.size());
+                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment, frame.gi_intensity).dispatch(output.size());
             return true;
         }
     };
