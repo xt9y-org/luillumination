@@ -196,7 +196,13 @@ namespace renderer
     static bool SELF_CHECK = false;
     static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
     static bool RASTER = true, RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
-    static int SKY_SAMPLES = 4, LIGHT_SAMPLES = 4, VIEW_MODE = 0;
+    static int VIEW_MODE=0, MATERIAL_MODE=0, REFLECTION_SLOT=0, REFLECTION_MESH=0;
+    static bool PARALLAX=true, RASTER_CAPTURE=true, LIT_CAPTURE=true;
+    static bool ROUGHNESS_OVERRIDE=true, REFLECTIVITY_OVERRIDE=true, ASSIGN_ALL=false;
+    static float ROUGHNESS=.35f, REFLECTIVITY=.35f;
+    static uint32_t CAPTURE_SERIAL=0u,REMOVE_SERIAL=0u,ASSIGNMENT_SERIAL=0u,REBAKE_SERIAL=0u;
+    static float BOX_MIN[4][3]{},BOX_MAX[4][3]{};
+    static luisa::float3 INITIAL_PROBE{};
     static float EXPOSURE = 0.f, ERROR_GAIN = 2.f, ENVIRONMENT = .3f;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
@@ -241,15 +247,49 @@ namespace renderer
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Direct lighting only");
+            ImGui::TextUnformatted("Direct lighting + filtered reflections | no GI");
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
             if(ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f)) reset();
-            if(ImGui::SliderInt("Sky visibility samples",&SKY_SAMPLES,0,32)) reset();
-            if(ImGui::SliderInt("Area light samples",&LIGHT_SAMPLES,0,32)) reset();
             ImGui::Checkbox("Rasterized primary visibility",&RASTER);
-            if(ImGui::Combo("View",&VIEW_MODE,"Direct lighting\0Albedo\0Geometric normals\0"))
-                COMPARISON.measured=false;
+            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0");
+            ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random per-mesh materials\0");
+            ImGui::Checkbox("Override roughness",&ROUGHNESS_OVERRIDE);
+            ImGui::SliderFloat("Roughness",&ROUGHNESS,0.f,1.f);
+            ImGui::Checkbox("Override reflectivity",&REFLECTIVITY_OVERRIDE);
+            ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f);
+            ImGui::Checkbox("Parallax correction",&PARALLAX);
+            ImGui::Checkbox("Capture direct-lit geometry",&LIT_CAPTURE);
+            ImGui::Checkbox("Rasterized cubemap capture",&RASTER_CAPTURE);
+            if(ImGui::CollapsingHeader("Reflection probes",ImGuiTreeNodeFlags_DefaultOpen)){
+                ImGui::SliderInt("Cubemap slot",&REFLECTION_SLOT,0,3);
+                ImGui::SliderInt("Source mesh ID",&REFLECTION_MESH,0,int(std::max(GEOMETRY->mesh_count,1u)-1u));
+                if(ImGui::Button("Assign mesh to selected cubemap")){ASSIGN_ALL=false;++ASSIGNMENT_SERIAL;}
+                if(ImGui::Button("Assign all meshes")){ASSIGN_ALL=true;++ASSIGNMENT_SERIAL;}
+                ImGui::DragFloat3("Proxy box min",BOX_MIN[REFLECTION_SLOT],.1f);
+                ImGui::DragFloat3("Proxy box max",BOX_MAX[REFLECTION_SLOT],.1f);
+                if(ImGui::Button("Reset proxy to scene bounds")){
+                    for(int a=0;a<3;++a){
+                        BOX_MIN[REFLECTION_SLOT][a]=GEOMETRY->scene_min[a]-.001f;
+                        BOX_MAX[REFLECTION_SLOT][a]=GEOMETRY->scene_max[a]+.001f;
+                    }
+                }
+                if(ImGui::Button("Capture at camera"))++CAPTURE_SERIAL;
+                if(ImGui::Button("Rebake selected cubemap"))++REBAKE_SERIAL;
+                ImGui::SameLine();
+                if(ImGui::Button("Remove cubemap"))++REMOVE_SERIAL;
+            }
+            if(EXPERIMENTS.size()>1){
+                auto &e=*EXPERIMENTS[1]->algorithm;
+                ImGui::Text("Shadow maps: %u / %u",e.ready_shadow_maps(),e.total_shadow_maps());
+                ImGui::Text("Reflection cubemaps: %u / %u",e.ready_probes(),e.capacity_probes());
+                auto p=e.probe_position(uint32_t(REFLECTION_SLOT));
+                ImGui::Text("Capture: %.2f %.2f %.2f",p.x,p.y,p.z);
+                if(e.ready_shadow_maps()<e.total_shadow_maps())ImGui::TextUnformatted("Building static source shadow maps");
+                else if(e.baking())ImGui::TextUnformatted("Filtering reflection cubemap");
+                else ImGui::TextUnformatted("Static lighting and reflections ready");
+                if(!e.raster_probes())ImGui::TextWrapped("Native raster unavailable; using exact BVH capture.");
+            }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
@@ -295,7 +335,14 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            RASTER, uint32_t(SKY_SAMPLES), uint32_t(LIGHT_SAMPLES), uint32_t(VIEW_MODE)
+            RASTER, RASTER_CAPTURE, MATERIAL_MODE==0, PARALLAX, LIT_CAPTURE,
+            ROUGHNESS_OVERRIDE, REFLECTIVITY_OVERRIDE, ASSIGN_ALL,
+            ROUGHNESS, REFLECTIVITY, uint32_t(VIEW_MODE), uint32_t(REFLECTION_SLOT), uint32_t(REFLECTION_MESH),
+            CAPTURE_SERIAL, REMOVE_SERIAL, ASSIGNMENT_SERIAL, REBAKE_SERIAL,
+            luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0],BOX_MIN[REFLECTION_SLOT][1],BOX_MIN[REFLECTION_SLOT][2]),
+            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0],BOX_MAX[REFLECTION_SLOT][1],BOX_MAX[REFLECTION_SLOT][2]),
+            INITIAL_PROBE,luisa::make_float3(BOX_MIN[0][0],BOX_MIN[0][1],BOX_MIN[0][2]),
+            luisa::make_float3(BOX_MAX[0][0],BOX_MAX[0][1],BOX_MAX[0][2])
         };
     }
 
@@ -518,8 +565,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (COMPARISON.selected != 0 && VIEW_MODE != 0)
-                ImGui::TextWrapped("Select direct lighting for radiance comparison.");
+            if (COMPARISON.selected != 0 && (VIEW_MODE != 4 || MATERIAL_MODE!=0))
+                ImGui::TextWrapped("Select direct lighting only and model materials; reference depth 2 isolates direct paths (including environment).");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
@@ -566,6 +613,11 @@ namespace init
             ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
             auto &camera = *::renderer::CAMERA;
             auto &geometry = *::renderer::GEOMETRY;
+            ::renderer::INITIAL_PROBE=(geometry.scene_min+geometry.scene_max)*.5f;
+            for(int slot=0;slot<4;++slot)for(int a=0;a<3;++a){
+                ::renderer::BOX_MIN[slot][a]=geometry.scene_min[a]-.001f;
+                ::renderer::BOX_MAX[slot][a]=geometry.scene_max[a]+.001f;
+            }
             std::string path = MODEL_PATH;
             std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
                 return char(std::tolower(c));
@@ -579,6 +631,7 @@ namespace init
                 camera.pos = start;
                 camera.yaw = -1.556f;
                 camera.pitch = .09f;
+                ::renderer::INITIAL_PROBE.y=start.y;::renderer::INITIAL_PROBE.z=start.z;
             }
         }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
@@ -629,7 +682,7 @@ namespace init
                 experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
                     if (index == 0) { research::display(image, source, exposure); return; }
                     using namespace lcompute;
-                    if_(mode==0u,[&]{research::display(image,source,exposure);}).else_([&]{
+                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u),[&]{research::display(image,source,exposure);}).else_([&]{
                         auto xy=dispatch_id().xy();
                         auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
                         image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
