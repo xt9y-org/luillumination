@@ -64,9 +64,10 @@ namespace research
         size_t projection_slots = 0u;
         uint64_t projection_revision = std::numeric_limits<uint64_t>::max();
         lcompute::Buffer<uint32_t> owners;
+        lcompute::Buffer<luisa::uint2> cache_stats;
         lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool, bool> visibility;
         lcompute::Shader2D<Image, uint32_t, uint32_t, bool> direct;
-        lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t> indirect;
+        lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t, bool> indirect;
         lcompute::Shader1D<bool> clear;
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
         luisa::uint2 size;
@@ -78,6 +79,7 @@ namespace research
 
     public:
         std::array<double, 4> timings{};
+        std::array<uint64_t, 2> hit_miss{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
             lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel)
             : size(resolution), compact_mode(compact), voxel_mode(voxel)
@@ -91,6 +93,7 @@ namespace research
             owners = gpu.create_buffer<uint32_t>(capacity);
             request_keys = gpu.create_buffer<U4>(pixels);
             requests = gpu.create_buffer<F4>(pixels);
+            cache_stats = gpu.create_buffer<luisa::uint2>(pixels);
             size_t slots = beam_cache.size() / primary_stride * primary_capacity;
             if (slots * 3u * sizeof(F4) <= 64u * 1024u * 1024u) projection_slots = slots;
             projected = gpu.create_buffer<F4>(std::max(size_t(1), projection_slots * 3u));
@@ -230,10 +233,11 @@ namespace research
                 });
             });
             indirect = gpu.compile<2>([&, key_for, slot_for, equal](ImageFloat output, UInt spp, UInt seed,
-                Float environment, Bool spatial, Bool cache, UInt cursor) {
+                Float environment, Bool spatial, Bool cache, UInt cursor, Bool report) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 auto p = position->read(xy);
                 UInt pixel = xy.y * wh.x + xy.x;
+                UInt hits = 0u, misses = 0u;
                 if_(p.w == 0.f, [&] {
                     output.write(xy, make_float4(make_float3(environment), 1.f));
                 }).else_([&] {
@@ -261,7 +265,9 @@ namespace research
                                         auto value = values->read(slot);
                                         if_((value.w >= 16.f) & equal(keys->read(slot), key), [&] {
                                             sum += value.xyz(); found = true;
+                                            if_(report, [&] { hits += 1u; });
                                         });
+                                        if_(report & !found, [&] { misses += 1u; });
                                         // One request per pixel, unique owner per slot.
                                         if_((i == 0u) & (((slot - cursor) & (capacity - 1u)) < update_budget), [&] {
                                             request_keys->write(pixel, key);
@@ -277,6 +283,7 @@ namespace research
                         output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
                     });
                 });
+                if_(report, [&] { cache_stats->write(pixel, make_uint2(hits, misses)); });
             });
             clear = gpu.compile<1>([&](Bool invalidate) {
                 UInt i = dispatch_id().x;
@@ -312,16 +319,16 @@ namespace research
         bool voxel() const { return voxel_mode; }
         size_t bytes() const
         {
-            return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4)) +
+            return size_t(size.x) * size.y * (2 * sizeof(F4) + sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
                 size_t(capacity) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t)) +
                 std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
         }
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
             uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile,
-            bool raster, uint64_t revision)
+            bool raster, uint64_t revision, bool report)
         {
-            timings = {};
+            timings = {}; hit_miss = {};
             auto start = std::chrono::steady_clock::now();
             auto finish = [&](size_t i) {
                 if (!profile) return;
@@ -347,7 +354,7 @@ namespace research
                 initialized = true; previous_environment = environment; previous_spatial = spatial;
             }
             else initialized = false;
-            stream << indirect(output, indirect_spp, seed, environment, spatial, cache, update_cursor).dispatch(size);
+            stream << indirect(output, indirect_spp, seed, environment, spatial, cache, update_cursor, report).dispatch(size);
             finish(2);
             if (cache)
             {
@@ -355,6 +362,12 @@ namespace research
                 update_cursor = (update_cursor + update_budget) & (capacity - 1u);
             }
             finish(3);
+            if (report)
+            {
+                std::vector<luisa::uint2> readback(size_t(size.x) * size.y);
+                stream << cache_stats.copy_to(readback.data()) << lcompute::synchronize();
+                for (auto v : readback) { hit_miss[0] += v.x; hit_miss[1] += v.y; }
+            }
         }
     };
 }
