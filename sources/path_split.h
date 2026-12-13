@@ -9,13 +9,13 @@ namespace research
     // disjoint integrals; the latter excludes first-hit emitter emission.
     // No spatial radiance sharing or reconstruction, including at silhouettes.
     static auto split_path_shader(lcompute::Device &gpu, SoftwareScene &scene,
-        lcompute::Buffer<uint32_t> &primary_cache, bool profile)
+        lcompute::Buffer<uint32_t> &primary_cache, bool profile, bool compact = false, bool voxel = false)
     {
         using namespace lcompute;
         return gpu.compile<2>([&](ImageFloat output, BufferFloat4 partial,
             Float3 camera, Float3 forward, Float3 right, Float3 up, Float tan_fov,
             UInt spp, UInt groups, UInt seed, Float environment, Bool spatial,
-            UInt stage, UInt tile, Bool beams, BufferUInt4 counters) {
+            UInt stage, UInt tile, Bool beams, BufferUInt4 counters, UInt proposals, Bool oriented) {
             set_block_size(8u, 8u, 1u);
             auto launch = dispatch_id().xy();
             UInt width = dispatch_size().x / groups, height = dispatch_size().y;
@@ -45,7 +45,7 @@ namespace research
                 auto ray = normalize(forward + tan_fov * (sx * right + sy * up));
                 auto [t, id] = trace_software(scene, camera, ray, 1e30f, false, Bool(profile),
                     stats.paths, stats.shadows, stats.boxes, stats.triangles, hint,
-                    &primary_cache, cache_offset, beams);
+                    &primary_cache, cache_offset, beams, compact, voxel);
                 hint = id;
                 if_(id == SoftwareScene::invalid, [&] {
                     sum += make_float3(environment);
@@ -59,11 +59,11 @@ namespace research
                     if_(max(albedo.x, max(albedo.y, albedo.z)) > 0.f, [&] {
                         if_(stage >= 1u, [&] {
                             sum += albedo * probe_primary_direct(scene, point, normal, sample, direct_seed, spatial, diagnostic,
-                                false, false, 4u, Bool(false), &shadow_hint);
+                                compact, voxel, proposals, oriented, &shadow_hint);
                         });
                         if_(stage >= 2u, [&] {
                             sum += albedo * probe_indirect(scene, point, normal, sample, indirect_seed,
-                                environment, spatial, diagnostic, stage - 1u);
+                                environment, spatial, diagnostic, stage - 1u, compact, voxel);
                         });
                     });
                 });
