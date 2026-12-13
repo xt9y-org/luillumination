@@ -29,6 +29,12 @@ namespace research
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
+        // Fixed power-stratified quadrature of the original emissive triangles.
+        // RGB flux includes the inverse triangle probability and sample count.
+        static constexpr uint32_t direct_samples = 4u;
+        struct DirectSample { luisa::float3 position{}, normal{}, flux{}; };
+        std::array<DirectSample,direct_samples> direct{};
+        uint32_t direct_count=0u;
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
@@ -176,6 +182,25 @@ namespace research
                 cdf.push_back(float(sum));
             }
             if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
+            if(sum>0.0 && !light_ids.empty()){
+                direct_count=direct_samples;
+                for(uint32_t k=0;k<direct_count;++k){
+                    float u=(float(k)+.5f)/float(direct_count);
+                    size_t j=std::min(size_t(std::upper_bound(cdf.begin(),cdf.end(),u)-cdf.begin()),light_ids.size()-1u);
+                    const auto &t=geometry.triangles[light_ids[j]];
+                    auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),gn=cross(e1,e2);
+                    float twice_area=std::sqrt(dot(gn,gn));
+                    float probability=cdf[j]-(j?cdf[j-1u]:0.f);
+                    if(twice_area<=1e-12f||probability<=0.f)continue;
+                    float a=std::sqrt((float(k)+.5f)/float(direct_count));
+                    float b=float((k*3u+1u)%direct_count+.5f)/float(direct_count);
+                    auto p=add(t.a,add(scale(e1,a*(1.f-b)),scale(e2,a*b)));
+                    auto n=scale(gn,1.f/twice_area);
+                    auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_count)));
+                    direct[k]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
+                        luisa::make_float3(flux[0],flux[1],flux[2])};
+                }
+            }
             if(cdf.empty())cdf.push_back(1.f);
             if (light_ids.empty()) light_ids.push_back(0);
 
