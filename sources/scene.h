@@ -14,6 +14,9 @@ namespace scene
         std::array<float, 3> emission{0.0f, 0.0f, 0.0f};
         float metallic{};
         float roughness{1.0f};
+        std::string albedo_path;
+        bool authored_color = false;
+        bool albedo_srgb = true;
     };
 
     struct Mesh
