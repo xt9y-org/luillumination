@@ -12,13 +12,15 @@ namespace research
     };
 
     static auto probe_trace(SoftwareScene &scene, lcompute::Float3 o,
-        lcompute::Float3 d, lcompute::Float far_t, bool shadow, TraceStats *stats = nullptr)
+        lcompute::Float3 d, lcompute::Float far_t, bool shadow, TraceStats *stats = nullptr, bool compact = false)
     {
         using namespace lcompute;
         if (stats) return trace_software(scene, o, d, far_t, shadow, Bool(true),
-            stats->paths, stats->shadows, stats->boxes, stats->triangles);
+            stats->paths, stats->shadows, stats->boxes, stats->triangles,
+            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact);
         UInt a = 0u, b = 0u, c = 0u, e = 0u;
-        return trace_software(scene, o, d, far_t, shadow, Bool(false), a, b, c, e);
+        return trace_software(scene, o, d, far_t, shadow, Bool(false), a, b, c, e,
+            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact);
     }
 
     static lcompute::Float probe_mis(lcompute::Float a, lcompute::Float b)
@@ -34,7 +36,7 @@ namespace research
     static lcompute::Float3 probe_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
         lcompute::UInt dim, lcompute::UInt seed, lcompute::Bool spatial,
-        bool competing_bsdf, TraceStats *stats = nullptr)
+        bool competing_bsdf, TraceStats *stats = nullptr, bool compact = false)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -60,7 +62,7 @@ namespace research
                     auto o = offset_ray(point, normal);
                     auto sd = target - o;
                     Float limit = max(1.f - eps / max(length(sd), 1e-12f), 0.f);
-                    auto [t, hit] = probe_trace(scene, o, sd, limit, true, stats);
+                    auto [t, hit] = probe_trace(scene, o, sd, limit, true, stats, compact);
                     if_(hit == SoftwareScene::invalid, [&] {
                         Float bsdf = cs * .31830988618f, mis = 1.f;
                         if (competing_bsdf) mis = probe_mis(pdf, bsdf);
@@ -78,7 +80,7 @@ namespace research
     // Conditional on the proposals the estimator is their unbiased mean.
     static lcompute::Float3 probe_primary_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
-        lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr)
+        lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -124,7 +126,7 @@ namespace research
                 auto o = offset_ray(point, normal);
                 auto d = target - o;
                 Float limit = max(1.f - eps / max(length(d), 1e-12f), 0.f);
-                auto [t, hit] = probe_trace(scene, o, d, limit, true, stats);
+                auto [t, hit] = probe_trace(scene, o, d, limit, true, stats, compact);
                 if_(hit == SoftwareScene::invalid, [&] {
                     result = selected * (total / (4.f * chosen));
                 });
