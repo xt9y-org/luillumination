@@ -12,15 +12,19 @@ namespace research
     };
 
     static auto probe_trace(SoftwareScene &scene, lcompute::Float3 o,
-        lcompute::Float3 d, lcompute::Float far_t, bool shadow, TraceStats *stats = nullptr, bool compact = false, bool voxel = false)
+        lcompute::Float3 d, lcompute::Float far_t, bool shadow, TraceStats *stats = nullptr, bool compact = false, bool voxel = false,
+        lcompute::UInt *hint = nullptr)
     {
         using namespace lcompute;
-        if (stats) return trace_software(scene, o, d, far_t, shadow, Bool(true),
-            stats->paths, stats->shadows, stats->boxes, stats->triangles,
-            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
+        UInt candidate = SoftwareScene::invalid;
+        if (hint) candidate = *hint;
         UInt a = 0u, b = 0u, c = 0u, e = 0u;
-        return trace_software(scene, o, d, far_t, shadow, Bool(false), a, b, c, e,
-            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
+        auto [t, id] = trace_software(scene, o, d, far_t, shadow, Bool(stats != nullptr),
+            stats ? stats->paths : a, stats ? stats->shadows : b,
+            stats ? stats->boxes : c, stats ? stats->triangles : e,
+            candidate, nullptr, 0u, Bool(false), compact, voxel);
+        if (hint) if_(id != SoftwareScene::invalid, [&] { *hint = id; });
+        return std::pair{t, id};
     }
 
     static lcompute::Float probe_mis(lcompute::Float a, lcompute::Float b)
@@ -80,7 +84,8 @@ namespace research
     static lcompute::Float3 probe_primary_direct(SoftwareScene &scene,
         lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
         lcompute::UInt seed, lcompute::Bool spatial, TraceStats *stats = nullptr, bool compact = false, bool voxel = false,
-        lcompute::UInt proposals = 4u, lcompute::Bool oriented = false)
+        lcompute::UInt proposals = 4u, lcompute::Bool oriented = false,
+        lcompute::UInt *hint = nullptr)
     {
         using namespace lcompute;
         Float3 result = make_float3(0.f);
@@ -125,7 +130,7 @@ namespace research
                 auto o = offset_ray(point, normal);
                 auto d = target - o;
                 Float limit = max(1.f - eps / max(length(d), 1e-12f), 0.f);
-                auto [t, hit] = probe_trace(scene, o, d, limit, true, stats, compact, voxel);
+                auto [t, hit] = probe_trace(scene, o, d, limit, true, stats, compact, voxel, hint);
                 if_(hit == SoftwareScene::invalid, [&] {
                     result = selected * (total / (cast<float>(proposals) * chosen));
                 });
