@@ -63,9 +63,13 @@ namespace research
         });
 
         const char *names[] = {"primary", "diffuse", "shadow"};
-        const char *backends[] = {"bvh4", "bvh8", "voxel4", "voxel8"};
+        const char *backends[] = {"bvh4", "bvh8", "voxel4", "voxel8", "instance"};
         std::printf("[ray-bench] %u rays/batch | packed=%u | voxel=%u | distance-skip=%u\n",
             count, unsigned(scene.packed_vertices), unsigned(scene.voxel_ready), unsigned(scene.distance_skip));
+        if (scene.instance_bvh.ready)
+            std::printf("[ray-bench] shared BLAS=%u instances=%u extra=%.2f MiB\n",
+                scene.instance_bvh.mesh_count, scene.instance_bvh.instance_count,
+                scene.instance_bvh.bytes / 1048576.0);
         for (uint32_t kind = 0u; kind < 3u; ++kind)
         {
             if (kind_filter < 3u && kind != kind_filter) continue;
@@ -74,10 +78,13 @@ namespace research
             uint32_t valid_count = 0u;
             for (const auto &o : input_origins) if (o.w > .5f) ++valid_count;
             if (!valid_count) { std::printf("[ray-bench] %s: no valid rays\n", names[kind]); continue; }
-            for (uint32_t backend = 0u; backend < 4u; ++backend)
+            for (uint32_t backend = 0u; backend < 5u; ++backend)
             {
-                bool shadow = kind == 2u, compact = (backend & 1u) != 0u, voxel = backend >= 2u;
+                bool instance = backend == 4u;
+                bool shadow = kind == 2u, compact = !instance && (backend & 1u) != 0u,
+                    voxel = !instance && backend >= 2u;
                 if (voxel && !scene.voxel_ready) continue;
+                if (instance && !scene.instance_bvh.ready) continue;
                 auto query = gpu.compile<1>([&](Bool profile) {
                     UInt i = dispatch_id().x;
                     auto o = origins->read(i), d = directions->read(i);
@@ -86,7 +93,7 @@ namespace research
                     if_(o.w > .5f, [&] {
                         auto [distance, id] = trace_software(scene, o.xyz(), d.xyz(), d.w,
                             shadow, profile, paths, shadows, boxes, triangles,
-                            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
+                            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel, !instance);
                         hit = id; t = distance;
                     });
                     result->write(i, make_uint4(hit, as<uint32_t>(t), boxes, triangles));
