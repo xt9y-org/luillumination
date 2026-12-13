@@ -11,6 +11,14 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth;
+        float reflectivity = 0.f;
+        bool raster = false;
+    };
+
+    struct Visibility {
+        lcompute::Buffer<uint32_t> *depth{}, *id{}, *table{};
+        lcompute::Buffer<luisa::uint4> *clusters{}, *info{}, *pool{};
+        lcompute::Buffer<luisa::float4> *transforms{}, *colors{};
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
@@ -20,15 +28,24 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
+        virtual void set_visibility(const Visibility &) {}
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
         ) = 0;
     };
 
+}
+
+#include "sources/probe_gi.h"
+
+namespace research
+{
     static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &, const GpuScene &, luisa::uint2)
+        lcompute::Device &gpu, const GpuScene &scene, luisa::uint2)
     {
-        return {};
+        std::vector<std::unique_ptr<Experiment>> experiments;
+        experiments.push_back(std::make_unique<ProbeGI>(gpu, scene));
+        return experiments;
     }
 }
