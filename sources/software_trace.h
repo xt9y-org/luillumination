@@ -156,14 +156,20 @@ namespace research
                     if_((abs(lo[a]) < 1e30f) & (abs(hi[a]) < 1e30f), [&] {
                         Float pad = max(1e-7f, (abs(lo[a]) + abs(hi[a]) + abs(origin[a])) * 3.814697265625e-6f);
                         Float l = lo[a] - pad, h = hi[a] + pad;
-                        if_(parallel[a], [&] {
+                        if_(direction[a] == 0.f, [&] {
                             valid = valid & (origin[a] >= l) & (origin[a] <= h);
                         }).else_([&] {
-                            Float t0 = (l - origin[a]) * safe_inverse[a];
-                            Float t1 = (h - origin[a]) * safe_inverse[a];
-                            Float guard = max(abs(t0), abs(t1)) * 3.814697265625e-6f;
-                            near_t = max(near_t, min(t0, t1) - guard);
-                            end_t = min(end_t, max(t0, t1) + guard);
+                            // Very small directions and overflowing products
+                            // cannot safely narrow this conservative interval.
+                            if_(!parallel[a], [&] {
+                                Float t0 = (l - origin[a]) * safe_inverse[a];
+                                Float t1 = (h - origin[a]) * safe_inverse[a];
+                                if_((abs(t0) < 1e30f) & (abs(t1) < 1e30f), [&] {
+                                    Float guard = max(abs(t0), abs(t1)) * 3.814697265625e-6f;
+                                    near_t = max(near_t, min(t0, t1) - guard);
+                                    end_t = min(end_t, max(t0, t1) + guard);
+                                });
+                            });
                         });
                     });
                 }
