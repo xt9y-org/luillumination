@@ -189,14 +189,14 @@ namespace research
         B4 _atlas, _scratch, _source, _metadata, _lut;
         // Unfiltered geometric and physical radiance layers, separate from GGX.
         B4 _geometry_atlas, _geometry_scratch, _radiance_atlas, _radiance_scratch;
-        lcompute::Buffer<U> _id_atlas, _id_scratch;
+        lcompute::Buffer<U> _id_atlas, _id_scratch, _light_valid;
         lcompute::Shader1D<U, F3, float> _light_capture;
         lcompute::Buffer<U> _mesh_probes;
         lcompute::Shader1D<U, U, U> _assign;
         S1 _clear, _build_lut;
         lcompute::Shader1D<U, U, U> _filter;
         lcompute::Shader1D<U> _downsample;
-        lcompute::Shader1D<U> _publish;
+        lcompute::Shader1D<U> _publish, _publish_light, _mark_light;
         lcompute::Shader1D<U, F3, F3, F3> _publish_meta;
         lcompute::Shader1D<U, F3, F3> _box;
         lcompute::Shader1D<U> _remove;
@@ -215,7 +215,7 @@ namespace research
         U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
         U _light_offset = 0u;
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
-        bool _initialized = false, _baking = false;
+        bool _initialized = false, _baking = false, _geometry_published = false;
         float _capture_env = .025f, _capture_light_env = .3f;
         bool _capture_materials = false;
         bool _capture_raster = false;
@@ -287,6 +287,7 @@ namespace research
             });
             _clear = _gpu.compile<1>([&] {
                 _metadata->write(dispatch_id().x * 3u, make_float4(0.f));
+                _light_valid->write(dispatch_id().x, 0u);
             });
             _build_lut = _gpu.compile<1>([&] {
                 UInt i = dispatch_id().x;
@@ -396,13 +397,18 @@ namespace research
                     UInt target = slot * CAPTURE_TEXELS + i;
                     _geometry_atlas->write(target, _geometry_scratch->read(i));
                     _id_atlas->write(target, _id_scratch->read(i));
-                    _radiance_atlas->write(target, _radiance_scratch->read(i));
                 });
             });
+            _publish_light = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                _radiance_atlas->write(slot * CAPTURE_TEXELS + i, _radiance_scratch->read(i));
+            });
+            _mark_light = _gpu.compile<1>([&](UInt slot) { _light_valid->write(slot, 1u); });
             _publish_meta = _gpu.compile<1>([&](UInt slot, Float3 origin, Float3 lo, Float3 hi) {
                 _metadata->write(slot * 3u + 1u, make_float4(lo, 0.f));
                 _metadata->write(slot * 3u + 2u, make_float4(hi, 0.f));
                 _metadata->write(slot * 3u, make_float4(origin, 1.f));
+                _light_valid->write(slot, 0u);
             });
             _box = _gpu.compile<1>([&](UInt slot, Float3 lo, Float3 hi) {
                 _metadata->write(slot * 3u + 1u, make_float4(lo, 0.f));
@@ -410,6 +416,7 @@ namespace research
             });
             _remove = _gpu.compile<1>([&](UInt slot) {
                 _metadata->write(slot * 3u, make_float4(0.f));
+                _light_valid->write(slot, 0u);
             });
             _capture = make_capture(nullptr);
             _main = make_main(nullptr);
@@ -419,7 +426,7 @@ namespace research
         // The same emissive triangles, uniform triangle selection, area PDF,
         // two-sided emitter cosine and visibility test are used. No MIS weight
         // is needed because no competing emitter-hit estimator is accumulated.
-        auto direct_radiance(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
+        lcompute::Float3 direct_radiance(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
             lcompute::Float environment, U samples)
         {
             using namespace lcompute;
@@ -779,7 +786,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             if_(mode == 5u, [&] {
                                 rgb = ite(id == INVALID, make_float3(0.f), g.xyz() * .5f + .5f);
                             });
-                            if_(mode == 6u, [&] { rgb = _radiance_atlas->read(index).xyz(); });
+                            if_(mode == 6u, [&] {
+                                rgb = make_float3(.03f);
+                                if_(_light_valid->read(selected) != 0u, [&] {
+                                    rgb = _radiance_atlas->read(index).xyz();
+                                });
+                            });
                         });
                     });
                 }).else_([&] {
@@ -830,6 +842,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _capture_materials = frame.material_colors;
             _capture_raster = frame.raster_capture;
             _baking = true;
+            _geometry_published = false;
         }
 
         void update(lcompute::Stream &stream, const Frame &frame)
@@ -923,6 +936,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_offset == total) { ++_level; _offset = 0u; }
                 return;
             }
+            // Keep the working reflection path independent of the additional
+            // lighting bake. Publish its geometry and GGX chain first.
+            if (!_geometry_published)
+            {
+                stream << _publish(_active).dispatch(TEXELS)
+                    << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
+                _pending.ready = true;
+                _probes[_active] = _pending;
+                _geometry_published = true;
+                return;
+            }
             if (_light_offset < CAPTURE_TEXELS)
             {
                 U count = std::min(4096u, CAPTURE_TEXELS - _light_offset);
@@ -930,10 +954,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _light_offset += count;
                 return;
             }
-            stream << _publish(_active).dispatch(TEXELS)
-                << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
-            _pending.ready = true;
-            _probes[_active] = _pending;
+            stream << _publish_light(_active).dispatch(CAPTURE_TEXELS)
+                << _mark_light(_active).dispatch(1u);
             _baking = false;
         }
 
@@ -951,6 +973,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _geometry_scratch = gpu.create_buffer<F4>(CAPTURE_TEXELS);
             _radiance_scratch = gpu.create_buffer<F4>(CAPTURE_TEXELS);
             _id_scratch = gpu.create_buffer<U>(CAPTURE_TEXELS);
+            _light_valid = gpu.create_buffer<U>(COUNT);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
             _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
