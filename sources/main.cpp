@@ -67,7 +67,7 @@ typedef struct Experiment {
     std::string name;
     std::unique_ptr<research::Experiment> algorithm;
     lcompute::Image<float> image;
-    Shader<lcompute::Image<float>, float> shader;
+    Shader<lcompute::Image<float>, float, uint32_t> shader;
     bool valid = false;
     double milliseconds = 0.0;
 
@@ -220,6 +220,11 @@ namespace renderer
     static float ENVIRONMENT = .025f;
     static float LIGHT_ENVIRONMENT = .3f;
     static luisa::float3 INITIAL_PROBE{};
+    static bool AUTO_COVERAGE=true;
+    static uint32_t COVERAGE_COUNT=0u;
+    static std::array<luisa::float3,3> COVERAGE_ORIGINS{};
+    static research::EnergyStats ENERGY_STATS{};
+    static bool ENERGY_VALID=false;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -269,6 +274,8 @@ namespace renderer
             ImGui::SliderInt("Diffuse bounces", &GI_BOUNCES, 1, 4);
             ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
             ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
+            ImGui::Checkbox("Automatic stationary coverage", &AUTO_COVERAGE);
+            ImGui::Text("Additional planned probes: %u", COVERAGE_COUNT);
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
@@ -308,7 +315,15 @@ namespace renderer
                 ImGui::Text("Capture origin: %.2f %.2f %.2f", p.x, p.y, p.z);
                 ImGui::Text("Cubemaps: %u / %u | 256 x 256 x 6", reflection.ready_probes(), reflection.capacity_probes());
                 ImGui::Text("GI ready: %u / %u", reflection.ready_gi(), reflection.ready_probes());
-                ImGui::Text("Stage: %s", reflection.bake_stage());
+                ImGui::Text("Stage: %s | slot %u", reflection.bake_stage(),reflection.active_probe());
+                if(reflection.baking()) ImGui::ProgressBar(std::clamp(reflection.bake_progress(),0.f,1.f),ImVec2(-1,0));
+                if(ImGui::Button("Measure selected cube radiance"))
+                    ENERGY_VALID=reflection.measure_energy(init::STREAM,uint32_t(REFLECTION_SLOT),ENERGY_STATS);
+                if(ENERGY_VALID){
+                    ImGui::Text("Samples %u | invalid %u",ENERGY_STATS.samples,ENERGY_STATS.invalid);
+                    ImGui::Text("Direct mean / peak %.4g / %.4g",ENERGY_STATS.direct_mean,ENERGY_STATS.direct_peak);
+                    ImGui::Text("GI mean / peak %.4g / %.4g",ENERGY_STATS.indirect_mean,ENERGY_STATS.indirect_peak);
+                }
                 ImGui::TextUnformatted(reflection.baking() ? "Baking (unlit preview until GI ready)" : "Static captures ready");
                 if (ImGui::CollapsingHeader("Stage timings"))
                 {
@@ -325,6 +340,10 @@ namespace renderer
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             if (ImGui::CollapsingHeader("Reference tools"))
             {
+                if(ImGui::Button("Configure diffuse reference comparison")){
+                    SHOW_REFERENCE=true; REFERENCE.paused=false; REFLECTION_MODE=8; REFLECTIVITY=0.f;
+                    GI_INTENSITY=1.f; reset();
+                }
                 ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
                 ImGui::Checkbox("Pause reference", &REFERENCE.paused);
                 ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
@@ -378,7 +397,7 @@ namespace renderer
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE, AUTO_COVERAGE, COVERAGE_COUNT, COVERAGE_ORIGINS
         };
     }
 
@@ -554,7 +573,9 @@ namespace renderer
 
                 if (experiment.valid)
                 {
-                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
+                    uint32_t display_mode=uint32_t(REFLECTION_MODE);
+                    if(i==1 && display_mode==8u && experiment.algorithm->ready_gi()==0u) display_mode=2u;
+                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE, display_mode);
                     image(shader);
                 }
                 else ImGui::TextUnformatted("No current output.");
@@ -601,8 +622,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (COMPARISON.selected != 0)
-                ImGui::TextWrapped("Reflection-only experiment is not a diffuse transport reference comparison.");
+            if (COMPARISON.selected != 0 && (REFLECTION_MODE != 8 || REFLECTIVITY > .0001f || std::abs(GI_INTENSITY-1.f)>.0001f || !experiment.algorithm || experiment.algorithm->ready_gi()==0u))
+                ImGui::TextWrapped("Use the complete GI mode, zero reflectivity, GI intensity 1 and a ready bake for the diffuse reference comparison.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
@@ -736,6 +757,25 @@ namespace init
                         ::renderer::BOX_MAX[0][axis] = p[axis] + positive + padding;
                 }
             }
+            // Pre-place additional stationary probes only when CPU geometry
+            // confirms a clear segment and a minimum clearance at the endpoint.
+            if(path.find("sponza")!=std::string::npos && inside){
+                auto p=::renderer::INITIAL_PROBE;
+                research::V origin{p.x,p.y,p.z};
+                for(float sign:{-1.f,1.f}){
+                    float room=proxy_distance(cpu_geometry,origin,0,sign);
+                    float travel=std::min(7.f,std::isfinite(room)?room*.45f:7.f);
+                    if(travel<1.5f)continue;
+                    auto q=origin;q[0]+=sign*travel;
+                    bool clear=true;
+                    for(int axis=0;axis<3;++axis)for(float side:{-1.f,1.f}){
+                        float distance=proxy_distance(cpu_geometry,q,axis,side);
+                        clear&=distance>.2f;
+                    }
+                    if(clear && ::renderer::COVERAGE_COUNT<3u)
+                        ::renderer::COVERAGE_ORIGINS[::renderer::COVERAGE_COUNT++]=luisa::make_float3(q[0],q[1],q[2]);
+                }
+            }
             ::renderer::BOX_INITIALIZED = true;
         }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
@@ -782,15 +822,17 @@ namespace init
             experiment->name += "###algorithm" + std::to_string(index);
             experiment->image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
 
-            experiment->shader = shader<lcompute::Image<float>, float>(
-                experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
+            experiment->shader = shader<lcompute::Image<float>, float, uint32_t>(
+                experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
                     if (index == 0) { research::display(image, source, exposure); return; }
-                    // The reflection test is an unlit display, matching the geometry preview.
                     using namespace lcompute;
-                    auto xy = dispatch_id().xy();
-                    auto rgb = research::safe_radiance(source.read(xy).xyz(), make_float3(0.f));
-                    image.write(xy, make_float4(clamp(rgb * exp2(exposure),
-                        make_float3(0.f), make_float3(1.f)), 1.f));
+                    // Preserve exact unlit, depth and normal diagnostics. All
+                    // physical radiance modes use the same HDR display as reference.
+                    if_((mode==6u)|(mode>=7u),[&]{research::display(image,source,exposure);}).else_([&]{
+                        auto xy=dispatch_id().xy();
+                        auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
+                        image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
+                    });
                 }
             );
 
