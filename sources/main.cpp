@@ -205,7 +205,7 @@ namespace renderer
     static int REFLECTION_MESH = 0;
     static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
     static int REFLECTION_MODE = 8, REFLECTION_SLOT = 0;
-    static int GI_BOUNCES = 3;
+    static int GI_BOUNCES = 2;
     static float GI_INTENSITY = 1.f;
     static float REFLECTION_ROUGHNESS = .35f;
     static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
@@ -269,7 +269,7 @@ namespace renderer
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Cubemap light transport");
+            ImGui::TextUnformatted("Fast cubemap radiance redistribution");
             ImGui::TextUnformatted("Static captures | no screen accumulation");
             ImGui::SliderFloat("Diffuse GI intensity", &GI_INTENSITY, 0.f, 2.f);
             ImGui::SliderInt("Diffuse bounces", &GI_BOUNCES, 1, 4);
@@ -290,7 +290,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0Cubemap GI + lit reflections\0Diffuse cone GI only\0Area gathering GI only (slow)\0Transport radiance faces\0Cached area GI only\0Missing receiver coverage\0Rejected light transfers\0");
+                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0Cubemap GI + lit reflections\0Diffuse cone GI only\0Area gathering GI only (slow)\0Transport radiance faces\0Cached area GI only\0Missing receiver coverage\0Estimated transport attenuation\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -580,7 +580,8 @@ namespace renderer
                 if (experiment.valid)
                 {
                     uint32_t display_mode=uint32_t(REFLECTION_MODE);
-                    if(i==1 && display_mode==8u && experiment.algorithm->ready_gi()==0u) display_mode=2u;
+                    if(i==1 && display_mode==8u && experiment.algorithm->ready_gi()==0u)
+                        display_mode=experiment.algorithm->ready_direct()?7u:2u;
                     init::STREAM << shader.dispatch(experiment.image, EXPOSURE, display_mode);
                     image(shader);
                 }
