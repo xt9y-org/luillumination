@@ -143,8 +143,14 @@ namespace research
                 auto base = boxes->read(group * 2u).xyz();
                 auto extent = boxes->read(group * 2u + 1u).xyz();
                 auto refs = children->read(group * 4u + 3u);
-                Bool4 valid = (refs != make_uint4(SoftwareScene::invalid)) &
-                    ((make_uint4(pending) & lane_bits) != make_uint4(0u));
+                // LuisaCompute supports bitwise operations on integer vectors,
+                // but not on Bool4. Keep each active lane as a 0/1 uint.
+                auto lane_mask = [](Bool4 condition) {
+                    return select(make_uint4(0u), make_uint4(1u), condition);
+                };
+                UInt4 tested = lane_mask(refs != make_uint4(SoftwareScene::invalid)) &
+                    lane_mask((make_uint4(pending) & lane_bits) != make_uint4(0u));
+                UInt4 valid = tested;
                 Float4 near_t = make_float4(0.f), end_t = make_float4(best);
                 for (uint32_t axis = 0; axis < 3; ++axis)
                 {
@@ -155,20 +161,17 @@ namespace research
                     auto hi = make_float4(base[axis] + pad) + cast<float4>(bits >> 16u) * scale;
                     auto t0 = (lo - origin[axis]) * safe_inverse[axis];
                     auto t1 = (hi - origin[axis]) * safe_inverse[axis];
-                    auto slab_valid = (lo <= make_float4(origin[axis])) & (hi >= make_float4(origin[axis]));
-                    valid = valid & select(make_bool4(true), slab_valid, make_bool4(parallel[axis]));
+                    UInt4 slab_valid = lane_mask(lo <= make_float4(origin[axis])) &
+                        lane_mask(hi >= make_float4(origin[axis]));
+                    valid &= select(make_uint4(1u), slab_valid, make_bool4(parallel[axis]));
                     near_t = max(near_t, select(min(t0, t1), make_float4(0.f), make_bool4(parallel[axis])));
                     end_t = min(end_t, select(max(t0, t1), make_float4(best), make_bool4(parallel[axis])));
                 }
-                valid = valid & (near_t <= end_t);
+                valid &= lane_mask(near_t <= end_t);
                 if_(profile, [&] {
-                    auto tested = (refs != make_uint4(SoftwareScene::invalid)) &
-                        ((make_uint4(pending) & lane_bits) != make_uint4(0u));
-                    box_tests += cast<uint32_t>(tested.x) + cast<uint32_t>(tested.y) +
-                        cast<uint32_t>(tested.z) + cast<uint32_t>(tested.w);
+                    box_tests += tested.x + tested.y + tested.z + tested.w;
                 });
-                pending = cast<uint32_t>(valid.x) | (cast<uint32_t>(valid.y) << 1u) |
-                    (cast<uint32_t>(valid.z) << 2u) | (cast<uint32_t>(valid.w) << 3u);
+                pending = valid.x | (valid.y << 1u) | (valid.z << 2u) | (valid.w << 3u);
                 // Process leaf siblings from the current register-resident
                 // node before loading it again. Descending saves only the mask.
                 loop([&] {
