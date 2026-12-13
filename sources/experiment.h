@@ -21,6 +21,9 @@ namespace research
         uint32_t reflection_mode = 0u, reflection_slot = 0u;
         uint32_t capture_serial = 0u, remove_serial = 0u;
         luisa::float3 box_min{}, box_max{};
+        bool roughness_override = false;
+        uint32_t mesh_id = 0u, assignment_serial = 0u, rebake_serial = 0u;
+        bool assign_all = false;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
