@@ -619,8 +619,6 @@ namespace research
         {
             using namespace lcompute;
             using namespace probes;
-            auto color = base_color(_scene, id, p);
-            auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
             Float3 incoming = make_float3(0.f);
             Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
             auto origin = p + n * eps;
@@ -631,7 +629,16 @@ namespace research
                 Float v = radical_inverse(j);
                 if (nl > 0u)
                 {
-                    UInt light = _scene.lights->read(min(cast<U>(u * float(nl)), nl - 1u));
+                    UInt low=0u, high=nl-1u;
+                    loop([&]{
+                        if_(low>=high,[&]{break_();});
+                        UInt mid=low+(high-low)/2u;
+                        if_(u<_scene.light_cdf->read(mid),[&]{high=mid;}).else_([&]{low=mid+1u;});
+                    });
+                    UInt light=_scene.lights->read(low);
+                    Float previous=0.f;
+                    if_(low>0u,[&]{previous=_scene.light_cdf->read(low-1u);});
+                    Float probability=max(_scene.light_cdf->read(low)-previous,1e-12f);
                     auto la = _scene.triangles->read(light * 5u).xyz();
                     auto e1 = _scene.triangles->read(light * 5u + 1u).xyz();
                     auto e2 = _scene.triangles->read(light * 5u + 2u).xyz();
@@ -648,11 +655,10 @@ namespace research
                     Float cos_l = abs(dot(cross_light / max(2.f * area, 1e-12f), -l));
                     if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) &
                         (area > 1e-12f), [&] {
-                        Float pdf = dist2 / (float(nl) * area * cos_l);
+                        Float pdf = dist2 * probability / (area * cos_l);
                         auto sd = lp - origin;
                         Float len = length(sd);
-                        // Reject clearly occluded connections using the
-                        // cube first; exact visibility remains bake-only.
+                        // Exact visibility remains bake-only.
                         auto hit = trace(_scene, origin, sd / max(len, 1e-12f), max(len - eps, 0.f));
                         if_(hit.second == INVALID, [&] {
                             incoming += le * (cos_s / (PI * max(pdf, 1e-30f)));
@@ -1162,12 +1168,12 @@ namespace research
             if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
             auto x = normalize(cross(axis, n)), y = cross(n, x);
             Float visible = 0.f;
-            for (U j = 0u; j < 5u; ++j)
+            for (U j = 0u; j < 9u; ++j)
             {
                 Float3 d = n;
                 if (j != 0u)
                 {
-                    float a = float(j - 1u) * PI * .5f;
+                    float a = float(j - 1u) * PI * .25f;
                     d = normalize(n * .57735027f +
                         (x * std::cos(a) + y * std::sin(a)) * .81649658f);
                 }
@@ -1190,7 +1196,7 @@ namespace research
                         _geometry_atlas->read(slot * CAPTURE_TEXELS + index);
                     if_(g.w <= 0.f, [&] {
                         Float w = cube_visibility(slot, center, p, q, 0.f, scratch);
-                        visible += w * (j == 0u ? .33333333f : .16666667f);
+                        visible += w * (j == 0u ? .2f : .1f);
                     });
                 });
             }
