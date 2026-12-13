@@ -824,7 +824,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -833,11 +833,29 @@ namespace renderer
             {"beam-rebuild", true, 4u, true},
             {"surface-2", false, 1u, false, 2u},
             {"surface-4", false, 1u, false, 4u},
-            {"surface-8", false, 1u, false, 8u}
+            {"surface-8", false, 1u, false, 8u},
+            {"surface-4-d4", false, 1u, false, 4u, 16u, 4u},
+            {"exact-2spp", false, 2u, false, 0u, 2u}
         };
         auto size = experiment.image.size();
-        std::printf("[path-bench] %ux%u, 16 paths/pixel or probe, depth 3, software, %u measured frames/case\n",
+        std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
             size.x, size.y, samples);
+        uint32_t reference_spp = init::env_uint("LUILLUMINATION_BENCHMARK_REFERENCE_SPP", 0u, 0u, 4096u);
+        std::vector<luisa::float4> truth, candidate;
+        if (reference_spp)
+        {
+            truth.resize(size_t(size.x) * size.y);
+            candidate.resize(truth.size());
+            for (uint32_t i = 0u; i < reference_spp; ++i)
+            {
+                init::STREAM << init::PATH_SHADER(REFERENCE.image, input.position, input.forward,
+                    input.right, input.up, input.tan_half_fov, i, REFERENCE_SEED,
+                    input.max_depth, input.environment).dispatch(size);
+                if ((i & 15u) == 15u) init::STREAM.synchronize();
+            }
+            init::STREAM << REFERENCE.image.copy_to(truth.data()) << lcompute::synchronize();
+            std::printf("[path-bench] quality reference: %u SPP (finite-sample reference)\n", reference_spp);
+        }
         for (uint32_t k = 0u; k < sizeof(cases) / sizeof(cases[0]); ++k)
         {
             const auto &test = cases[k];
@@ -845,7 +863,10 @@ namespace renderer
             input.group_limit = test.groups;
             input.surface_probes = test.spacing != 0u;
             input.probe_spacing = test.spacing;
-            input.direct_spp = 2u;
+            input.direct_spp = test.direct;
+            input.samples_per_frame = test.spp;
+            double quality_rmse = 0., quality_bias = 0.;
+            size_t invalid = 0u, quality_count = 0u;
             std::vector<double> times;
             times.reserve(samples);
             for (uint32_t i = 0u; i < samples + 3u; ++i)
@@ -858,7 +879,19 @@ namespace renderer
                 init::STREAM.synchronize();
                 auto end = std::chrono::steady_clock::now();
                 if (i >= 3u)
+                {
                     times.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+                    if (reference_spp)
+                    {
+                        // Readback is intentionally outside the timing interval.
+                        init::STREAM << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
+                        auto m = research::compare(truth.data(), candidate.data(), truth.size());
+                        quality_rmse += m.relative_rmse;
+                        quality_bias += m.relative_bias;
+                        invalid += m.invalid;
+                        ++quality_count;
+                    }
+                }
             }
             double sum = 0.;
             for (double ms : times) sum += ms;
@@ -867,9 +900,15 @@ namespace renderer
             double median = times[times.size() / 2u];
             if (times.size() % 2u == 0u)
                 median = .5 * (median + times[times.size() / 2u - 1u]);
-            std::printf("[path-bench] %-14s groups=%u mean=%.3f ms median=%.3f ms p95=%.3f ms equivalent=%.2f FPS\n",
-                test.name, experiment.algorithm->sample_groups(), sum / times.size(),
+            std::printf("[path-bench] %-14s samples=%u/%s direct=%u groups=%u mean=%.3f ms median=%.3f ms p95=%.3f ms equivalent=%.2f FPS",
+                test.name, test.spp, test.spacing ? "probe" : "pixel", test.spacing ? test.direct : test.spp,
+                experiment.algorithm->sample_groups(), sum / times.size(),
                 median, times[p95], 1000. * times.size() / sum);
+            if (quality_count)
+                std::printf(" relRMSE=%.3f%% bias=%.3f%% invalid=%zu",
+                    100. * quality_rmse / quality_count, 100. * quality_bias / quality_count, invalid);
+            std::printf("\n");
+            std::fflush(stdout);
         }
         std::fflush(stdout);
     }
