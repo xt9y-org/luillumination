@@ -579,6 +579,111 @@ namespace research
             _main = make_main(nullptr);
         }
 
+        static F3 unit(F3 a)
+        {
+            float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            return a / std::max(l, 1e-8f);
+        }
+
+        static F3 cross_host(F3 a, F3 b)
+        {
+            return luisa::make_float3(a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+        }
+
+        LightView light_view(F3 incoming) const
+        {
+            F3 forward = unit(incoming);
+            auto axis = std::abs(forward.y) > .95f ?
+                luisa::make_float3(0.f, 0.f, 1.f) : luisa::make_float3(0.f, 1.f, 0.f);
+            F3 right = unit(cross_host(forward, axis));
+            F3 up = cross_host(right, forward);
+            auto e = _scene.scene_max - _scene.scene_min;
+            float radius = std::max(.1f, .5f * std::sqrt(e.x * e.x + e.y * e.y + e.z * e.z));
+            return {_scene_center - forward * (radius * 1.2f), forward, right, up,
+                radius * 1.08f, radius * 2.4f};
+        }
+
+        auto map_visibility(const lcompute::Image<uint32_t> &map, const LightView &view,
+            lcompute::Float3 p, lcompute::Float3 n)
+        {
+            using namespace lcompute;
+            Float visible = 1.f;
+            const float texel = 2.f * view.span / float(SHADOW_SIZE);
+            auto f = make_float3(view.forward.x, view.forward.y, view.forward.z);
+            auto r = make_float3(view.right.x, view.right.y, view.right.z);
+            auto u = make_float3(view.up.x, view.up.y, view.up.z);
+            auto e = make_float3(view.eye.x, view.eye.y, view.eye.z);
+            if (_static_raster)
+            {
+                auto d = p + n * (texel * .65f) - e;
+                Float2 uv = make_float2(dot(d, r), -dot(d, u)) / (2.f * view.span) + .5f;
+                Float z = dot(d, f);
+                if_((uv.x >= 0.f) & (uv.x < 1.f) & (uv.y >= 0.f) & (uv.y < 1.f) &
+                    (z >= 0.f) & (z <= view.range), [&] {
+                    auto pixel = uv * float(SHADOW_SIZE) - .5f;
+                    auto cell = floor(pixel);
+                    Int x = cast<int>(cell.x), y = cast<int>(cell.y);
+                    auto frac = pixel - cell;
+                    visible = 0.f;
+                    Float bias = texel * (.35f + .8f * (1.f - abs(dot(n, f))));
+                    for (U j = 0; j < 4u; ++j)
+                    {
+                        UInt ix = cast<U>(clamp(x + int(j & 1u), 0, int(SHADOW_SIZE - 1u)));
+                        UInt iy = cast<U>(clamp(y + int(j >> 1u), 0, int(SHADOW_SIZE - 1u)));
+                        auto v = map->read(make_uint2(ix, iy));
+                        Float weight = (j & 1u ? frac.x : 1.f - frac.x) *
+                            (j & 2u ? frac.y : 1.f - frac.y);
+                        visible += weight * ite((v.x == probes::INVALID) |
+                            (z <= as<float>(v.y) + bias), 1.f, 0.f);
+                    }
+                });
+            }
+            else
+            {
+                auto hit = probes::trace(_scene, p + n * max(texel * .01f, 1e-5f), -f, 1e30f);
+                visible = ite(hit.second == probes::INVALID, 1.f, 0.f);
+            }
+            return visible;
+        }
+
+        auto sky_irradiance(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float environment)
+        {
+            using namespace lcompute;
+            // A stable, deliberately conservative approximation to the visible sky
+            // hemisphere. Use as a floor for the integrated probe irradiance, not
+            // an additive second copy of the sky contribution.
+            Float openness = map_visibility(_sky_map, _sky_view, p, n);
+            Float hemisphere = clamp(.5f + .5f * n.y, 0.f, 1.f);
+            return make_float3(environment * probes::PI *
+                (.055f + .30f * openness * hemisphere));
+        }
+
+        auto direct_sun(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 v,
+            lcompute::Float3 f0, lcompute::Float roughness, lcompute::Float intensity)
+        {
+            using namespace lcompute;
+            auto l = make_float3(-_sun_view.forward.x, -_sun_view.forward.y, -_sun_view.forward.z);
+            Float nl = max(dot(n, l), 0.f), nv = max(dot(n, v), 0.f);
+            Float3 diffuse = make_float3(0.f), specular = make_float3(0.f);
+            if_((nl > 0.f) & (intensity > 0.f), [&] {
+                Float visible = map_visibility(_sun_map, _sun_view, p, n);
+                diffuse = make_float3(1.f, .96f, .89f) * (intensity * nl * visible);
+                Float3 h = (l + v) / max(length(l + v), 1e-6f);
+                Float nh = max(dot(n, h), 0.f), vh = max(dot(v, h), 0.f);
+                Float a = max(roughness * roughness, .0025f);
+                Float a2 = a * a;
+                Float denominator = nh * nh * (a2 - 1.f) + 1.f;
+                Float distribution = a2 / max(probes::PI * denominator * denominator, 1e-8f);
+                Float k = (roughness + 1.f) * (roughness + 1.f) * .125f;
+                Float g = nv / max(nv * (1.f - k) + k, 1e-6f) *
+                    nl / max(nl * (1.f - k) + k, 1e-6f);
+                auto fresnel = f0 + (make_float3(1.f) - f0) * pow(1.f - vh, 5.f);
+                specular = diffuse * fresnel * (distribution * g / max(4.f * nl * nv, 1e-5f));
+            });
+            return std::pair{diffuse, specular};
+        }
+
         auto shade(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
             lcompute::Float3 color, lcompute::Float3 emission, lcompute::Float metallic,
             lcompute::Float material_roughness, lcompute::Float environment, lcompute::Float mirror, lcompute::Float sun)
@@ -678,6 +783,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _clear_visibility = _gpu.compile<2>([](ImageUInt image) {
                 image.write(dispatch_id().xy(), make_uint4(probes::INVALID, 0x7f800000u, 0u, 0u));
             });
+            auto shadow_size = luisa::make_uint2(SHADOW_SIZE);
+            _sun_map = _gpu.create_image<uint32_t>(PixelStorage::INT2, shadow_size, 1u, false, true);
+            _sky_map = _gpu.create_image<uint32_t>(PixelStorage::INT2, shadow_size, 1u, false, true);
+            _sun_depth = _gpu.create_depth_buffer(DepthFormat::D32, shadow_size);
+            _sky_depth = _gpu.create_depth_buffer(DepthFormat::D32, shadow_size);
             _raster = make_main(&_primary_visibility);
             _raster_capture = make_capture(&_cube_visibility);
         }
@@ -722,11 +832,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace lcompute;
             using namespace probes;
             return _gpu.compile<1>([&, visibility_buffer](UInt face, UInt side, Float environment, Float step, Float sun) {
-                UInt i = dispatch_id().x;
+                UInt index = dispatch_id().x;
+                UInt i = index % (side * side);
+                UInt capture_face = ite(face < 6u, face, index / (side * side));
                 UInt2 xy = make_uint2(i % side, i / side);
                 Float u = (cast<float>(xy.x) + .5f) * (2.f / cast<float>(side)) - 1.f;
                 Float w = (cast<float>(xy.y) + .5f) * (2.f / cast<float>(side)) - 1.f;
-                auto d = direction(face, u, w);
+                auto d = direction(capture_face, u, w);
                 auto center = _scratch_meta->read(1u).xyz();
                 Float t = 1e30f;
                 UInt id = INVALID;
@@ -761,7 +873,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     radiance = emission + clamp(mat.xyz(), make_float3(0.f), make_float3(.96f)) *
                         (1.f - mat.w) * (max(irradiance, sky) + direct_diffuse) / PI;
                 });
-                _bootstrap->write(face * side * side + i, make_float4(radiance, depth));
+                _bootstrap->write(capture_face * side * side + i, make_float4(radiance, depth));
             });
         }
 
@@ -829,127 +941,270 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         static int wrap(int x) { return ((x % 4) + 4) % 4; }
 
-        float spacing(U i) const { return _spacing * float(1u << (2u * (i / probes::CASCADE))); }
-
-        F3 center(U i) const
+        static U cascade(U physical)
         {
-            const auto &k = _slots[i].wanted;
-            float s = spacing(i);
+            U bank = physical / probes::CASCADE;
+            return bank >= 3u ? bank - 3u : bank;
+        }
+
+        float spacing(U i) const { return _spacing * float(1u << (2u * cascade(i))); }
+
+        F3 position(const std::array<int, 3> &k, float s) const
+        {
             return luisa::make_float3((float(k[0]) + .5f) * s,
                 (float(k[1]) + .5f) * s, (float(k[2]) + .5f) * s);
         }
 
-        void select(F3 camera)
+        F3 center(U i) const { return position(_slots[i].wanted, spacing(i)); }
+
+        void desired(const Frame &frame)
         {
             using namespace probes;
             for (U c = 0; c < 3u; ++c)
             {
                 float s = spacing(c * CASCADE);
-                int ox = int(std::floor(camera.x / s - .5f)) - 1;
-                int oy = int(std::floor(camera.y / s - .5f)) - 1;
-                int oz = int(std::floor(camera.z / s - .5f)) - 1;
+                // The entire far cascade is scene-anchored. Fine cascades lead the
+                // camera by half a cell to capture the visible corridor in advance.
+                F3 p = c == 2u ? _scene_center : frame.position + frame.forward * (s * .5f);
+                int ox = int(std::floor(p.x / s - .5f)) - 1;
+                int oy = int(std::floor(p.y / s - .5f)) - 1;
+                int oz = int(std::floor(p.z / s - .5f)) - 1;
                 for (int z = oz; z < oz + 4; ++z)
                     for (int y = oy; y < oy + 4; ++y)
                         for (int x = ox; x < ox + 4; ++x)
                         {
                             U i = c * CASCADE + wrap(x) + GRID * (wrap(y) + GRID * wrap(z));
-                            auto &slot = _slots[i];
-                            std::array<int, 3> key{x, y, z};
-                            if (slot.wanted != key)
-                            {
-                                slot.wanted = key;
-                                if (_active == int(i)) { _active = -1; _stage = 0; _filter_offset = 0; }
-                            }
+                            _wanted[i] = {x, y, z};
                         }
             }
-            if (_active >= 0) return;
+        }
+
+        int resident(U logical) const
+        {
+            using namespace probes;
+            if (_slots[logical].ready && _slots[logical].published == _wanted[logical])
+                return int(logical);
+            if (logical < 2u * CASCADE)
+            {
+                U alternate = logical + 3u * CASCADE;
+                if (_slots[alternate].ready && _slots[alternate].published == _wanted[logical])
+                    return int(alternate);
+            }
+            return -1;
+        }
+
+        bool select(const Frame &frame)
+        {
+            using namespace probes;
+            if (_active >= 0) return true;
             float best = std::numeric_limits<float>::infinity();
+            int chosen = -1;
+            bool quick = false;
+            U coarse = coarse_probes();
             for (U i = 0; i < COUNT; ++i)
             {
-                auto &slot = _slots[i];
-                auto p = center(i);
-                float s = spacing(i);
-                float x = (p.x - camera.x) / s, y = (p.y - camera.y) / s, z = (p.z - camera.z) / s;
-                float distance = x * x + y * y + z * z;
-                bool fresh = slot.ready && slot.wanted == slot.published;
-                float score = distance + (fresh ? 100.f : 0.f) -
-                    (fresh ? std::min(float(_clock - slot.stamp) * .03f, 90.f) : 0.f);
-                // Favor the coarsest fallback while the cache is initially empty.
-                if (!fresh) score -= float(i / CASCADE) * .4f;
-                if (score < best) { best = score; _active = int(i); }
+                int current = resident(i);
+                bool missing = current < 0;
+                U c = cascade(i);
+                auto p = position(_wanted[i], spacing(i));
+                auto delta = (p - frame.position) / spacing(i);
+                float dist = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+                float ahead = delta.x * frame.forward.x + delta.y * frame.forward.y +
+                    delta.z * frame.forward.z;
+                float score = dist - std::clamp(ahead, -2.f, 2.f) * .75f;
+                if (missing)
+                {
+                    // Establish nearby lighting immediately while reserving enough
+                    // work for a complete global fallback independent of movement.
+                    if (c == 2u) score -= coarse < 8u ? 5.f : 2.f;
+                    if (c == 0u) score -= 3.f;
+                    score -= 100.f;
+                }
+                else
+                {
+                    auto &slot = _slots[U(current)];
+                    uint64_t age = _clock - slot.stamp;
+                    if (slot.quality >= 2u && age < 90u) continue;
+                    score += slot.quality < 2u ? 0.f : 30.f;
+                    score -= std::min(float(age) * .05f, 60.f);
+                }
+                if (score < best)
+                {
+                    best = score;
+                    chosen = int(i);
+                    quick = missing;
+                }
             }
+            if (chosen < 0) return false;
+            U logical = U(chosen);
+            int current = resident(logical);
+            U target = current >= 0 ? U(current) : logical;
+            if (current < 0 && logical < 2u * CASCADE)
+            {
+                U alternate = logical + 3u * CASCADE;
+                if (_slots[target].ready && (!_slots[alternate].ready ||
+                    _slots[alternate].stamp < _slots[target].stamp))
+                    target = alternate;
+            }
+            _slots[target].wanted = _wanted[logical];
+            _active = int(target);
+            _quick = quick;
+            _capture_side = quick ? 8u : (SIDE >> cascade(target));
             _stage = 0; _filter_offset = 0;
+            return true;
+        }
+
+        void shadows(lcompute::Stream &stream)
+        {
+            if (_shadows_ready || !_static_raster) return;
+            for (U i = 0; i < 2u; ++i)
+            {
+                const auto &v = i == 0u ? _sun_view : _sky_view;
+                auto &image = i == 0u ? _sun_map : _sky_map;
+                auto &depth = i == 0u ? _sun_depth : _sky_depth;
+                draw(stream, image, depth, v.eye, v.forward, v.right, v.up,
+                    v.span, .0001f, SHADOW_SIZE, SHADOW_SIZE, v.range);
+            }
+            _shadows_ready = true;
+        }
+
+        float advance(lcompute::Stream &stream, const Frame &frame)
+        {
+            using namespace probes;
+            U i = U(_active);
+            float step = spacing(i);
+            U side = SIDE >> cascade(i), levels = LEVELS - cascade(i);
+            if (_stage == 0u)
+            {
+                stream << _relocate(center(i), step).dispatch(1u);
+                ++_stage;
+                return .1f;
+            }
+            if (_stage <= 6u)
+            {
+                if (_quick)
+                {
+                    // Six low-resolution faces in one dispatch; publish a usable
+                    // irradiance and reflection probe before full-quality refinement.
+                    stream << _capture(6u, _capture_side, frame.environment, step, frame.sun)
+                        .dispatch(6u * _capture_side * _capture_side);
+                    _stage = 7u;
+                    return .6f;
+                }
+                if (!frame.raster_capture || !raster_capture(stream, center(i), _stage - 1u,
+                    _capture_side, frame.environment, step, frame.sun))
+                    stream << _capture(_stage - 1u, _capture_side, frame.environment, step, frame.sun)
+                        .dispatch(_capture_side * _capture_side);
+                ++_stage;
+                return frame.raster_capture && _static_raster ? 3.f :
+                    std::max(.25f, float(_capture_side * _capture_side) / 1024.f);
+            }
+            if (_stage == 7u)
+            {
+                stream << _expand(_capture_side, side).dispatch(6u * side * side);
+                ++_stage;
+                return .2f;
+            }
+            if (_stage < 7u + levels)
+            {
+                U level = _stage - 7u, w = side >> level;
+                U count = std::min(_quick ? 8192u : 1024u, 6u * w * w - _filter_offset);
+                stream << _filter(level, side, _filter_offset, _quick ? 8u : 64u).dispatch(count);
+                _filter_offset += count;
+                if (_filter_offset == 6u * w * w)
+                {
+                    _filter_offset = 0;
+                    ++_stage;
+                }
+                return std::max(.1f, float(count) * (_quick ? 8.f : 64.f) / 65536.f);
+            }
+            if (_stage == 7u + levels)
+            {
+                stream << _project(side).dispatch(9u * ((6u * side * side + 31u) / 32u))
+                    << _reduce_sh(side).dispatch(9u);
+                ++_stage;
+                return .4f;
+            }
+            // A complete cube, visibility data, irradiance and all mip levels
+            // become visible together. The previous bank remains readable.
+            stream << _publish(i, side).dispatch(8u * side * side - 2u);
+            auto &slot = _slots[i];
+            slot.ready = true; slot.published = slot.wanted; slot.stamp = _clock;
+            slot.quality = _quick ? 1u : 2u;
+            _active = -1; _stage = 0; _filter_offset = 0;
+            return .2f;
         }
 
         void update(lcompute::Stream &stream, const Frame &frame)
         {
             using namespace probes;
+            ++_clock;
+            desired(frame);
+            if (_update_fence)
+            {
+                if (!_update_event.is_completed(_update_fence))
+                {
+                    _work_credit = std::max(.25f, _work_credit * .8f);
+                    return;
+                }
+                _batch_ms = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - _batch_start).count();
+                _update_fence = 0u;
+                _work_credit = std::min(4.f, _work_credit + .15f);
+            }
+            shadows(stream);
             if (!_initialized)
             {
                 stream << _build_lut().dispatch(64u * 64u);
                 _initialized = true;
             }
-            if (_environment != frame.environment)
+            if (_environment != frame.environment || _sun != frame.sun)
             {
-                stream << _clear().dispatch(COUNT);
-                for (auto &slot : _slots) slot.ready = false;
-                _active = -1; _stage = 0;
-                _environment = frame.environment;
+                stream << _clear().dispatch(PHYSICAL_COUNT);
+                for (auto &slot : _slots) { slot.ready = false; slot.quality = 0u; }
+                _active = -1; _stage = 0; _filter_offset = 0;
+                _environment = frame.environment; _sun = frame.sun;
             }
-            ++_clock;
-            select(frame.position);
-            U i = U(_active);
-            float s = spacing(i);
-            U side = SIDE >> (i / CASCADE);
-            U levels = LEVELS - i / CASCADE;
-            // One bounded stage per frame, no host readbacks or synchronization.
-            if (_stage == 0u)
-                stream << _relocate(center(i), s).dispatch(1u);
-            else if (_stage <= 6u)
+            // The budget is an adaptive work estimate, not a blocking GPU timer.
+            // Backpressure guarantees at most one outstanding update batch.
+            float credit = std::clamp(frame.probe_budget_ms * _work_credit, .25f, 12.f);
+            if (ready_probes() < 12u) credit = std::max(credit, 3.5f);
+            U operations = 0u;
+            _batch_start = std::chrono::steady_clock::now();
+            while (operations < 32u && credit > 0.f && select(frame))
             {
-                if (!frame.raster_capture || !raster_capture(stream, center(i), _stage - 1u,
-                    side, frame.environment, s))
-                    stream << _capture(_stage - 1u, side, frame.environment, s).dispatch(side * side);
+                credit -= advance(stream, frame);
+                ++operations;
             }
-            else if (_stage < 6u + levels)
+            if (operations)
             {
-                U level = _stage - 6u, w = side >> level;
-                U count = std::min(1024u, 6u * w * w - _filter_offset);
-                stream << _filter(level, side, _filter_offset).dispatch(count);
-                _filter_offset += count;
-                if (_filter_offset < 6u * w * w) return;
-                _filter_offset = 0;
+                auto signal = _update_event.signal();
+                _update_fence = signal.fence;
+                stream << signal;
             }
-            else if (_stage == 6u + levels)
-                stream << _project(side).dispatch(9u * ((6u * side * side + 31u) / 32u))
-                    << _reduce_sh(side).dispatch(9u);
-            else
-            {
-                stream << _publish(i, side).dispatch(8u * side * side - 2u);
-                auto &slot = _slots[i];
-                slot.ready = true; slot.published = slot.wanted; slot.stamp = _clock;
-                _active = -1; _stage = 0;
-                return;
-            }
-            ++_stage;
         }
 
     public:
         ProbeGI(lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
             : _gpu(gpu), _scene(scene),
-              _spacing(std::max(scene.extent / 32.f, .25f))
+              _spacing(std::max(scene.extent / 32.f, .25f)),
+              _scene_center((scene.scene_min + scene.scene_max) * .5f)
         {
             using namespace probes;
             _atlas = gpu.create_buffer<F4>(ATLAS_TEXELS);
-            _metadata = gpu.create_buffer<F4>(COUNT * 4u);
-            _coefficients = gpu.create_buffer<F4>(COUNT * 9u);
+            _metadata = gpu.create_buffer<F4>(PHYSICAL_COUNT * 4u);
+            _coefficients = gpu.create_buffer<F4>(PHYSICAL_COUNT * 9u);
             _scratch = gpu.create_buffer<F4>(TEXELS);
+            _bootstrap = gpu.create_buffer<F4>(6u * SIDE * SIDE);
             _scratch_sh = gpu.create_buffer<F4>(9u);
             _sh_partial = gpu.create_buffer<F4>(9u * ((6u * SIDE * SIDE + 31u) / 32u));
             _scratch_meta = gpu.create_buffer<F4>(2u);
             _lut = gpu.create_buffer<F4>(64u * 64u);
-            compile();
+            _update_event = gpu.create_event();
+            _sun_view = light_view(luisa::make_float3(-.45f, -.82f, -.35f));
+            _sky_view = light_view(luisa::make_float3(0.f, -1.f, 0.f));
             init_raster(resolution);
+            compile();
         }
 
         const char *name() const override { return "Parallax cubemap GI"; }
@@ -957,12 +1212,28 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         U ready_probes() const override
         {
             U count = 0u;
-            for (const auto &slot : _slots)
-                count += slot.ready && slot.wanted == slot.published;
+            for (U i = 0; i < probes::COUNT; ++i) count += resident(i) >= 0;
             return count;
         }
 
         U capacity_probes() const override { return probes::COUNT; }
+
+        U coarse_probes() const override
+        {
+            U count = 0u;
+            for (U i = 2u * probes::CASCADE; i < probes::COUNT; ++i)
+                count += resident(i) >= 0;
+            return count;
+        }
+
+        U cached_probes() const override
+        {
+            U count = 0u;
+            for (const auto &slot : _slots) count += slot.ready;
+            return count > ready_probes() ? count - ready_probes() : 0u;
+        }
+
+        float probe_batch_ms() const override { return _batch_ms; }
         bool raster_probes() const override { return bool(_static_raster); }
 
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
@@ -977,7 +1248,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             auto &shader = raster ? _raster : _main;
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
-                frame.tan_half_fov, frame.environment, frame.reflectivity, U(frame.geometry_only)).dispatch(output.size());
+                frame.tan_half_fov, frame.environment, frame.reflectivity, U(frame.geometry_only), frame.sun).dispatch(output.size());
             return true;
         }
     };
