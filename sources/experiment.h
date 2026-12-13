@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/reference.h"
+#include <nanite.h>
 #include <memory>
 #include <vector>
 
@@ -13,6 +14,7 @@ namespace research
         uint32_t frame, seed, max_depth;
         float reflectivity = 0.f;
         bool raster = false;
+        bool raster_capture = true;
     };
 
     struct Visibility {
@@ -29,6 +31,7 @@ namespace research
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
         virtual void set_visibility(const Visibility &) {}
+        virtual void set_capture(nanite_renderer *, const Visibility &) {}
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
