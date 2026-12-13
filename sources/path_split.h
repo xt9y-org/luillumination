@@ -8,12 +8,14 @@ namespace research
     // primary hit. Direct emitter illumination and indirect transport are
     // disjoint integrals; the latter excludes first-hit emitter emission.
     // No spatial radiance sharing or reconstruction, including at silhouettes.
-    static auto split_path_shader(lcompute::Device &gpu, SoftwareScene &scene)
+    static auto split_path_shader(lcompute::Device &gpu, SoftwareScene &scene,
+        lcompute::Buffer<uint32_t> &primary_cache, bool profile)
     {
         using namespace lcompute;
         return gpu.compile<2>([&](ImageFloat output, BufferFloat4 partial,
             Float3 camera, Float3 forward, Float3 right, Float3 up, Float tan_fov,
-            UInt spp, UInt groups, UInt seed, Float environment, Bool spatial) {
+            UInt spp, UInt groups, UInt seed, Float environment, Bool spatial,
+            UInt stage, UInt tile, Bool beams, BufferUInt4 counters) {
             set_block_size(8u, 8u, 1u);
             auto launch = dispatch_id().xy();
             UInt width = dispatch_size().x / groups, height = dispatch_size().y;
@@ -27,6 +29,11 @@ namespace research
             UInt indirect_seed = sample_hash(pixel_seed ^ 0xc2b2ae35u);
             Float inv_h = 1.f / cast<float>(height);
             Float3 sum = make_float3(0.f);
+            TraceStats stats;
+            auto *diagnostic = profile ? &stats : nullptr;
+            UInt tile_width = (width + tile - 1u) / tile;
+            UInt cache_offset = ((xy.y / tile) * tile_width + xy.x / tile) * primary_stride;
+            UInt hint = SoftwareScene::invalid;
 
             for (auto k : dynamic_range(count))
             {
@@ -36,7 +43,10 @@ namespace research
                 Float sx = (2.f * (cast<float>(xy.x) + jx) - cast<float>(width)) * inv_h;
                 Float sy = 1.f - 2.f * (cast<float>(xy.y) + jy) * inv_h;
                 auto ray = normalize(forward + tan_fov * (sx * right + sy * up));
-                auto [t, id] = probe_trace(scene, camera, ray, 1e30f, false);
+                auto [t, id] = trace_software(scene, camera, ray, 1e30f, false, Bool(profile),
+                    stats.paths, stats.shadows, stats.boxes, stats.triangles, hint,
+                    &primary_cache, cache_offset, beams);
+                hint = id;
                 if_(id == SoftwareScene::invalid, [&] {
                     sum += make_float3(environment);
                 }).else_([&] {
@@ -47,13 +57,19 @@ namespace research
                     auto albedo = scene.materials->read(material).xyz();
                     sum += scene.materials->read(material + 1u).xyz();
                     if_(max(albedo.x, max(albedo.y, albedo.z)) > 0.f, [&] {
-                        auto direct = probe_primary_direct(scene, point, normal, sample, direct_seed, spatial);
-                        auto indirect = probe_indirect(scene, point, normal, sample, indirect_seed, environment, spatial);
-                        sum += albedo * (direct + indirect);
+                        if_(stage >= 1u, [&] {
+                            sum += albedo * probe_primary_direct(scene, point, normal, sample, direct_seed, spatial, diagnostic);
+                        });
+                        if_(stage >= 2u, [&] {
+                            sum += albedo * probe_indirect(scene, point, normal, sample, indirect_seed,
+                                environment, spatial, diagnostic, stage - 1u);
+                        });
                     });
                 });
             }
 
+            if (profile) counters.write(group * width * height + pixel,
+                make_uint4(stats.paths, stats.shadows, stats.boxes, stats.triangles));
             auto value = make_float4(sum / cast<float>(count), 1.f);
             if_(groups == 1u, [&] { output.write(xy, value); })
                 .else_([&] { partial.write(group * width * height + pixel, value); });
