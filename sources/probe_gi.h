@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <chrono>
+#include <luisa/runtime/event.h>
 #include <luisa/backends/ext/native_shader_ext.h>
 
 namespace research
@@ -16,7 +18,8 @@ namespace research
         static constexpr uint32_t GRID = 4u;
         static constexpr uint32_t CASCADE = 64u;
         static constexpr uint32_t COUNT = 192u;
-        static constexpr uint32_t ATLAS_TEXELS = CASCADE * (32766u + 8190u + 2046u);
+        static constexpr uint32_t PHYSICAL_COUNT = 320u;
+        static constexpr uint32_t ATLAS_TEXELS = CASCADE * (2u * 32766u + 2u * 8190u + 2046u);
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
 
@@ -57,12 +60,21 @@ namespace research
             return 8u * (side * side - width * width);
         }
 
+        static auto cascade_of(UInt slot)
+        {
+            UInt bank = slot / CASCADE;
+            return ite(bank >= 3u, bank - 3u, bank);
+        }
+
         static auto atlas_base(UInt slot)
         {
-            UInt cascade = slot / CASCADE;
+            UInt bank = slot / CASCADE;
+            UInt cascade = cascade_of(slot);
             UInt stride = 8u * (SIDE >> cascade) * (SIDE >> cascade) - 2u;
-            UInt start = ite(cascade == 0u, 0u, ite(cascade == 1u,
-                CASCADE * 32766u, CASCADE * (32766u + 8190u)));
+            UInt start = ite(bank == 0u, 0u, ite(bank == 1u, CASCADE * 32766u,
+                ite(bank == 2u, CASCADE * (32766u + 8190u),
+                ite(bank == 3u, CASCADE * (32766u + 8190u + 2046u),
+                CASCADE * (2u * 32766u + 8190u + 2046u)))));
             return start + (slot % CASCADE) * stride;
         }
 
@@ -211,35 +223,49 @@ namespace research
         using Image = lcompute::Image<float>;
         using B4 = lcompute::Buffer<F4>;
         using S1 = lcompute::Shader1D<>;
-        using CaptureShader = lcompute::Shader1D<U, U, float, float>;
-        using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3, float, float, float, U>;
+        using CaptureShader = lcompute::Shader1D<U, U, float, float, float>;
+        using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3, float, float, float, U, float>;
 
         struct Slot {
             std::array<int, 3> wanted{}, published{};
             bool ready = false;
             uint64_t stamp = 0;
+            U quality = 0;
         };
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         float _spacing;
+        F3 _scene_center;
+        struct LightView { F3 eye, forward, right, up; float span, range; };
+        LightView _sun_view{}, _sky_view{};
+        static constexpr U SHADOW_SIZE = 1024u;
         B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut, _sh_partial;
         S1 _clear, _build_lut;
         lcompute::Shader1D<F3, float> _relocate;
         CaptureShader _capture, _raster_capture;
-        lcompute::Image<uint32_t> _primary_visibility, _cube_visibility;
-        lcompute::DepthBuffer _primary_depth, _cube_depth;
+        lcompute::Image<uint32_t> _primary_visibility, _cube_visibility, _sun_map, _sky_map;
+        lcompute::DepthBuffer _primary_depth, _cube_depth, _sun_depth, _sky_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
         lcompute::Shader2D<lcompute::Image<uint32_t>> _clear_visibility;
-        lcompute::Shader1D<U, U, U> _filter;
+        lcompute::Shader1D<U, U, U, U> _filter;
+        lcompute::Shader1D<U, U> _expand;
+        B4 _bootstrap;
         lcompute::Shader1D<U, U> _publish;
         lcompute::Shader1D<U> _project, _reduce_sh;
         MainShader _main, _raster;
-        std::array<Slot, probes::COUNT> _slots{};
+        std::array<Slot, probes::PHYSICAL_COUNT> _slots{};
+        std::array<std::array<int, 3>, probes::COUNT> _wanted{};
+        lcompute::Event _update_event;
+        uint64_t _update_fence = 0u;
+        std::chrono::steady_clock::time_point _batch_start{};
+        float _batch_ms = 0.f, _work_credit = 1.f;
+        bool _shadows_ready = false;
         int _active = -1;
-        U _stage = 0, _filter_offset = 0;
+        U _stage = 0, _filter_offset = 0, _capture_side = 8u;
+        bool _quick = true;
         uint64_t _clock = 0;
-        float _environment = -1.f;
+        float _environment = -1.f, _sun = -1.f;
         bool _initialized = false;
 
         auto visibility(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 n)
@@ -250,7 +276,7 @@ namespace research
             auto delta = p + n * (meta.w * .025f) - meta.xyz();
             Float distance = length(delta);
             auto d = delta / max(distance, 1e-6f);
-            UInt side = SIDE >> (slot / CASCADE);
+            UInt side = SIDE >> cascade_of(slot);
             auto moments = sample(_atlas, atlas_base(slot), side, side, d, true);
             Float mean = moments.x;
             Float variance = max(moments.y - mean * mean, meta.w * meta.w * .0004f);
@@ -267,7 +293,7 @@ namespace research
             auto meta = _metadata->read(slot * 4u + 1u);
             auto lo = _metadata->read(slot * 4u + 2u).xyz();
             auto hi = _metadata->read(slot * 4u + 3u).xyz();
-            UInt side = SIDE >> (slot / CASCADE);
+            UInt side = SIDE >> cascade_of(slot);
             UInt base = atlas_base(slot);
             Float3 d = r;
             if_(all(p >= lo) & all(p <= hi), [&] {
@@ -296,7 +322,7 @@ namespace research
                     });
                 });
             });
-            UInt last = LEVELS - 1u - slot / CASCADE;
+            UInt last = LEVELS - 1u - cascade_of(slot);
             Float mip = clamp(roughness, 0.f, 1.f) * cast<float>(last);
             UInt l = cast<U>(floor(mip));
             UInt h = min(l + 1u, last);
@@ -332,6 +358,16 @@ namespace research
                     UInt slot = c * CASCADE + ring(xyz.x) + GRID *
                         (ring(xyz.y) + GRID * ring(xyz.z));
                     auto key = _metadata->read(slot * 4u);
+                    if_(c < 2u, [&] {
+                        UInt other = slot + 3u * CASCADE;
+                        auto alternate = _metadata->read(other * 4u);
+                        auto target = (make_float3(cast<float>(xyz.x), cast<float>(xyz.y),
+                            cast<float>(xyz.z)) + .5f) * step;
+                        if_((alternate.w > .5f) & (length(alternate.xyz() - target) < step * .01f) &
+                            ((key.w <= .5f) | (length(key.xyz() - target) >= step * .01f)), [&] {
+                            slot = other; key = alternate;
+                        });
+                    });
                     auto expected = (make_float3(cast<float>(xyz.x), cast<float>(xyz.y),
                         cast<float>(xyz.z)) + .5f) * step;
                     Float w = ite(x == 1, frac.x, 1.f - frac.x) *
@@ -371,14 +407,14 @@ namespace research
                         if_(w1 > 0.f, [&] { s += reflection(s1, p, r, roughness) * w1; });
                         reflected += s / max(w0 + w1, 1e-6f) * blend * attenuation;
                     }
-                    remaining -= blend;
+                    remaining -= blend * attenuation;
                 }).else_([&] {
                     // A populated, fully occluded neighborhood contributes no light.
-                    remaining *= 1.f - clamp(spatial, 0.f, 1.f);
+                    // Keep the remaining weight for coarser, scene-anchored data.
                 });
             }
-            diffuse += make_float3(environment * PI * remaining);
-            if (specular) reflected += make_float3(environment * remaining);
+            diffuse += make_float3(environment * PI * remaining * .08f);
+            if (specular) reflected += make_float3(environment * remaining * .08f);
             return std::pair{diffuse, reflected};
         }
 
@@ -450,7 +486,7 @@ namespace research
 
             _capture = make_capture(nullptr);
 
-            _filter = _gpu.compile<1>([&](UInt level, UInt side, UInt start) {
+            _filter = _gpu.compile<1>([&](UInt level, UInt side, UInt start, UInt samples) {
                 UInt width = side >> level;
                 UInt i = start + dispatch_id().x;
                 UInt face = i / (width * width), pixel = i % (width * width);
@@ -460,9 +496,9 @@ namespace research
                 Float rough = cast<float>(level) / log2(cast<float>(side));
                 Float3 sum = make_float3(0.f);
                 Float weight = 0.f;
-                for (auto j : dynamic_range(64u))
+                for (auto j : dynamic_range(samples))
                 {
-                    auto h = ggx(n, rough, (cast<float>(j) + .5f) / 64.f, radical_inverse(j));
+                    auto h = ggx(n, rough, (cast<float>(j) + .5f) / cast<float>(samples), radical_inverse(j));
                     auto l = normalize(2.f * dot(n, h) * h - n);
                     Float nl = max(dot(n, l), 0.f);
                     if_(nl > 0.f, [&] {
@@ -471,6 +507,14 @@ namespace research
                     });
                 }
                 _scratch->write(offset(side, width) + i, make_float4(sum / max(weight, 1e-6f), 0.f));
+            });
+
+            _expand = _gpu.compile<1>([&](UInt source, UInt target) {
+                UInt i = dispatch_id().x;
+                UInt face = i / (target * target), pixel = i % (target * target);
+                UInt x = min((pixel % target) * source / target, source - 1u);
+                UInt y = min((pixel / target) * source / target, source - 1u);
+                _scratch->write(i, _bootstrap->read(face * source * source + y * source + x));
             });
 
             _project = _gpu.compile<1>([&](UInt side) {
@@ -537,7 +581,7 @@ namespace research
 
         auto shade(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
             lcompute::Float3 color, lcompute::Float3 emission, lcompute::Float metallic,
-            lcompute::Float material_roughness, lcompute::Float environment, lcompute::Float mirror)
+            lcompute::Float material_roughness, lcompute::Float environment, lcompute::Float mirror, lcompute::Float sun)
         {
             using namespace lcompute;
             Float roughness = clamp(material_roughness * (1.f - mirror) + .04f * mirror, .04f, 1.f);
@@ -551,8 +595,13 @@ namespace research
             UInt y = min(cast<U>(roughness * 64.f), 63u);
             auto lut = _lut->read(y * 64u + x);
             auto f = f0 + (make_float3(1.f) - f0) * pow(1.f - nv, 5.f);
-            auto diffuse = color * (1.f - metal) * (make_float3(1.f) - f) * irradiance / probes::PI;
-            return emission + diffuse + radiance * (f0 * lut.x + lut.y);
+            auto sky = sky_irradiance(p, n, environment);
+            irradiance = max(irradiance, sky);
+            auto kd = color * (1.f - metal) * (make_float3(1.f) - f);
+            auto diffuse = kd * irradiance / probes::PI;
+            auto [direct_diffuse, direct_specular] = direct_sun(p, n, -d, f0, roughness, sun);
+            return emission + diffuse + kd * direct_diffuse / probes::PI +
+                direct_specular + radiance * (f0 * lut.x + lut.y);
         }
 
         struct RasterCamera {
@@ -584,8 +633,14 @@ void main() {
     float z = dot(d, camera.forward.xyz);
     camera_z = z;
     triangle_id = id;
-    gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
-        -dot(d, camera.up.xyz) / camera.up.w, z - camera.eye.w, z);
+    if (camera.forward.w > 0.0)
+        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
+            -dot(d, camera.up.xyz) / camera.up.w, z / camera.forward.w, 1.0);
+    else
+        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
+            -dot(d, camera.up.xyz) / camera.up.w, 0.0001, z);
+    // Reverse-Z perspective: near maps to one, infinity to zero.
+    if (camera.forward.w <= 0.0) gl_Position.z = camera.eye.w;
 }
 )";
             constexpr char pixel[] = R"(
@@ -629,16 +684,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
             lcompute::DepthBuffer &depth, F3 eye, F3 forward, F3 right, F3 up,
-            float tan_fov, float near_plane, U width, U height)
+            float tan_fov, float near_plane, U width, U height, float ortho_range = 0.f)
         {
             using namespace lcompute;
             RasterCamera camera{
                 {eye.x, eye.y, eye.z, near_plane},
-                {forward.x, forward.y, forward.z, 0.f},
+                {forward.x, forward.y, forward.z, ortho_range},
                 {right.x, right.y, right.z, tan_fov * float(width) / float(height)},
                 {up.x, up.y, up.z, tan_fov}
             };
-            stream << depth.clear(1.f)
+            stream << depth.clear(ortho_range > 0.f ? 1.f : 0.f)
                 << _clear_visibility(visibility).dispatch(visibility.size());
             auto launcher = _static_raster->launcher();
             auto bindings = _static_raster->bindings();
@@ -656,7 +711,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             MeshFormat format;
             RasterState state{
                 .cull_mode = CullMode::None,
-                .depth_state = DepthState{true, Comparison::Less, true}
+                .depth_state = DepthState{true, ortho_range > 0.f ? Comparison::Less : Comparison::Greater, true}
             };
             stream << std::move(launcher).draw(std::move(geometry), format,
                 Viewport{0u, 0u, width, height}, state, &depth, visibility.view());
@@ -666,7 +721,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             using namespace lcompute;
             using namespace probes;
-            return _gpu.compile<1>([&, visibility_buffer](UInt face, UInt side, Float environment, Float step) {
+            return _gpu.compile<1>([&, visibility_buffer](UInt face, UInt side, Float environment, Float step, Float sun) {
                 UInt i = dispatch_id().x;
                 UInt2 xy = make_uint2(i % side, i / side);
                 Float u = (cast<float>(xy.x) + .5f) * (2.f / cast<float>(side)) - 1.f;
@@ -701,14 +756,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto mat = _scene.triangles->read(id * 5u + 3u);
                     auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
                     auto [irradiance, unused] = indirect(p, n, n, Float(1.f), Float(0.f), false);
+                    auto sky = sky_irradiance(p, n, environment);
+                    auto [direct_diffuse, ignored] = direct_sun(p, n, -d, make_float3(.04f), Float(1.f), sun);
                     radiance = emission + clamp(mat.xyz(), make_float3(0.f), make_float3(.96f)) *
-                        (1.f - mat.w) * irradiance / PI;
+                        (1.f - mat.w) * (max(irradiance, sky) + direct_diffuse) / PI;
                 });
-                _scratch->write(face * side * side + i, make_float4(radiance, depth));
+                _bootstrap->write(face * side * side + i, make_float4(radiance, depth));
             });
         }
 
-        bool raster_capture(lcompute::Stream &stream, F3 p, U face, U side, float env, float step)
+        bool raster_capture(lcompute::Stream &stream, F3 p, U face, U side, float env, float step, float sun)
         {
             if (!_static_raster || !_raster_capture) return false;
             static constexpr float forward[6][3] = {
@@ -725,7 +782,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             auto u = luisa::make_float3(up[face][0], up[face][1], up[face][2]);
             draw(stream, _cube_visibility, _cube_depth, p, f, r, u,
                 1.f, std::max(step * .00005f, .0001f), side, side);
-            stream << _raster_capture(face, side, env, step).dispatch(side * side);
+            stream << _raster_capture(face, side, env, step, sun).dispatch(side * side);
             return true;
         }
 
@@ -734,7 +791,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace lcompute;
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye, Float3 forward,
-                Float3 right, Float3 up, Float tan_fov, Float environment, Float mirror, UInt geometry_only) {
+                Float3 right, Float3 up, Float tan_fov, Float environment, Float mirror, UInt geometry_only, Float sun) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float sx = (2.f * (cast<float>(xy.x) + .5f) / cast<float>(size.x) - 1.f) *
@@ -763,7 +820,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     if_(geometry_only != 0u, [&] {
                         rgb = color.xyz();
                     }).else_([&] {
-                        rgb = shade(p, n, d, color.xyz(), mat.xyz(), color.w, mat.w, environment, mirror);
+                        rgb = shade(p, n, d, color.xyz(), mat.xyz(), color.w, mat.w, environment, mirror, sun);
                     });
                 });
                 output.write(xy, make_float4(rgb, 1.f));
