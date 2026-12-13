@@ -57,7 +57,8 @@ namespace research
         static constexpr uint32_t capacity = 65536u;
         static constexpr uint32_t update_budget = 8192u;
 
-        Image position, normal;
+        Image position, normal, coverage_sum;
+        lcompute::Shader2D<Image, uint32_t, uint32_t> coverage_resolve;
         lcompute::Buffer<U4> keys, request_keys;
         lcompute::Buffer<F4> values, requests, projected;
         lcompute::Shader1D<F3, F3, F3, F3> project;
@@ -74,6 +75,7 @@ namespace research
         luisa::uint2 size;
         float cell;
         bool compact_mode, voxel_mode, cache_mode, raster_mode;
+        uint32_t coverage_mode;
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
@@ -82,12 +84,24 @@ namespace research
         std::array<double, 4> timings{};
         std::array<uint64_t, 2> hit_miss{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
-            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel, bool cache, bool raster)
-            : size(resolution), compact_mode(compact), voxel_mode(voxel), cache_mode(cache), raster_mode(raster)
+            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel, bool cache, bool raster, uint32_t coverage)
+            : size(resolution), compact_mode(compact), voxel_mode(voxel), cache_mode(cache), raster_mode(raster), coverage_mode(coverage)
         {
             using namespace lcompute;
             position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
             normal = gpu.create_image<float>(PixelStorage::FLOAT4, size);
+            if (coverage_mode > 1u)
+            {
+                coverage_sum = gpu.create_image<float>(PixelStorage::FLOAT4, size);
+                coverage_resolve = gpu.compile<2>([&](ImageFloat output, UInt index, UInt count) {
+                    auto xy = dispatch_id().xy();
+                    Float3 value = output.read(xy).xyz();
+                    if_(index != 0u, [&] { value += coverage_sum->read(xy).xyz(); });
+                    if_(index + 1u == count, [&] {
+                        output.write(xy, make_float4(value / cast<float>(count), 1.f));
+                    }).else_([&] { coverage_sum->write(xy, make_float4(value, 1.f)); });
+                });
+            }
             size_t pixels = size_t(size.x) * size.y;
             keys = gpu.create_buffer<U4>(cache ? capacity : 1u);
             values = gpu.create_buffer<F4>(cache ? capacity : 1u);
@@ -359,10 +373,11 @@ namespace research
         bool voxel() const { return voxel_mode; }
         bool cache_enabled() const { return cache_mode; }
         bool raster_enabled() const { return raster_mode; }
+        uint32_t coverage() const { return coverage_mode; }
         size_t bytes() const
         {
             size_t pixels = size_t(size.x) * size.y;
-            return pixels * 2 * sizeof(F4) +
+            return pixels * (coverage_mode > 1u ? 3u : 2u) * sizeof(F4) +
                 (cache_mode ? pixels : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
                 (cache_mode ? capacity : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t) + sizeof(float)) +
                 std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
@@ -379,7 +394,7 @@ namespace research
                 if (!profile) return;
                 stream.synchronize();
                 auto now = std::chrono::steady_clock::now();
-                timings[i] = std::chrono::duration<double, std::milli>(now - start).count();
+                timings[i] += std::chrono::duration<double, std::milli>(now - start).count();
                 start = now;
             };
             raster = raster && beams && projection_slots != 0u;
@@ -388,25 +403,38 @@ namespace research
                 stream << project(camera, forward, right, up).dispatch(uint32_t(projection_slots));
                 projection_revision = revision;
             }
-            stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams, raster).dispatch(size);
-            finish(0);
-            stream << direct(output, direct_spp, seed, spatial, proposals, oriented, adaptive).dispatch(size);
-            finish(1);
-            if (cache)
+            // Each coverage sample is a complete independently jittered
+            // visibility/lighting evaluation. Never reuse a previous frame.
+            // Cache refresh remains bounded: only the first coverage pass
+            // may publish requests and run the update shader.
+            uint32_t count = coverage_mode;
+            for (uint32_t k = 0u; k < count; ++k)
             {
-                bool reset = !initialized || previous_environment != environment || previous_spatial != spatial;
-                stream << clear(reset).dispatch(capacity);
-                initialized = true; previous_environment = environment; previous_spatial = spatial;
+                uint32_t local_seed = seed ^ (k * 0x9e3779b9u);
+                stream << visibility(output, camera, forward, right, up, fov, local_seed, tile, beams, raster).dispatch(size);
+                finish(0);
+                stream << direct(output, direct_spp, local_seed, spatial, proposals, oriented, adaptive).dispatch(size);
+                finish(1);
+                if (cache && k == 0u)
+                {
+                    bool reset = !initialized || previous_environment != environment || previous_spatial != spatial;
+                    stream << clear(reset).dispatch(capacity);
+                    initialized = true; previous_environment = environment; previous_spatial = spatial;
+                }
+                else if (!cache) initialized = false;
+                // Later coverage passes use exact indirect transport; they
+                // neither overwrite request owners nor increase update work.
+                stream << indirect(output, indirect_spp, local_seed, environment, spatial,
+                    cache && k == 0u, update_cursor, report && k == 0u).dispatch(size);
+                finish(2);
+                if (cache && k == 0u)
+                {
+                    stream << update(update_cursor, local_seed, environment, spatial).dispatch(update_budget);
+                    update_cursor = (update_cursor + update_budget) & (capacity - 1u);
+                }
+                if (count > 1u) stream << coverage_resolve(output, k, count).dispatch(size);
+                finish(3);
             }
-            else initialized = false;
-            stream << indirect(output, indirect_spp, seed, environment, spatial, cache, update_cursor, report).dispatch(size);
-            finish(2);
-            if (cache)
-            {
-                stream << update(update_cursor, seed, environment, spatial).dispatch(update_budget);
-                update_cursor = (update_cursor + update_budget) & (capacity - 1u);
-            }
-            finish(3);
             if (report)
             {
                 std::vector<luisa::uint2> readback(size_t(size.x) * size.y);
