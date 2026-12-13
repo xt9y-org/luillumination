@@ -13,7 +13,8 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth, samples_per_frame;
-        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time, fast_raw;
+        bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time, fast_raw, primary_beams;
+        uint32_t group_limit;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -28,6 +29,8 @@ namespace research
         virtual size_t working_bytes() const { return 0; }
         virtual std::array<double, 4> pass_times() const { return {}; }
         virtual uint32_t sample_groups() const { return 1u; }
+        virtual double cache_time() const { return 0.; }
+        virtual uint32_t cache_tile_size() const { return 0u; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -50,10 +53,19 @@ namespace research
         lcompute::Device &gpu;
         SoftwareScene &scene;
         PathBuffers buffers;
-        using Fast = decltype(fast_path_shader(std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>()));
+        using Fast = decltype(fast_path_shader(std::declval<lcompute::Device &>(),
+            std::declval<SoftwareScene &>(), std::declval<lcompute::Buffer<uint32_t> &>(), false));
+        using Cache = decltype(primary_cache_shader(std::declval<lcompute::Device &>(),
+            std::declval<SoftwareScene &>(), std::declval<lcompute::Buffer<uint32_t> &>()));
         using ResolveFast = decltype(resolve_fast_path_shader(std::declval<lcompute::Device &>()));
-        Fast fast;
+        Fast fast, fast_profile;
         ResolveFast resolve_fast;
+        Cache build_cache;
+        lcompute::Buffer<uint32_t> primary_cache;
+        uint32_t tile_size = 4u, tile_width = 0u, tile_height = 0u;
+        uint64_t cache_revision = std::numeric_limits<uint64_t>::max();
+        double cache_ms = 0.;
+        bool fast_profile_ready = false;
         lcompute::Buffer<luisa::float4> partial;
         size_t partial_capacity = 0;
         uint32_t active_groups = 1u;
@@ -72,18 +84,35 @@ namespace research
     public:
         RealtimePathTracer(lcompute::Device &device, SoftwareScene &geometry, luisa::uint2 resolution)
             : gpu(device), scene(geometry), buffers(gpu),
-              fast(fast_path_shader(gpu, scene)), resolve_fast(resolve_fast_path_shader(gpu)),
-              pixels(size_t(resolution.x) * resolution.y) {}
+              pixels(size_t(resolution.x) * resolution.y)
+        {
+            constexpr size_t cache_budget = 32u * 1024u * 1024u;
+            for (;;)
+            {
+                tile_width = (resolution.x + tile_size - 1u) / tile_size;
+                tile_height = (resolution.y + tile_size - 1u) / tile_size;
+                if (size_t(tile_width) * tile_height * primary_stride * sizeof(uint32_t) <= cache_budget)
+                    break;
+                tile_size *= 2u;
+            }
+            primary_cache = gpu.create_buffer<uint32_t>(size_t(tile_width) * tile_height * primary_stride);
+            build_cache = primary_cache_shader(gpu, scene, primary_cache);
+            fast = fast_path_shader(gpu, scene, primary_cache, false);
+            resolve_fast = resolve_fast_path_shader(gpu);
+        }
 
         const char *name() const override { return "Path tracing"; }
         uint32_t samples() const override { return spp; }
         std::array<uint64_t, 4> ray_counts() const override { return counts; }
         std::array<double, 4> pass_times() const override { return times; }
         uint32_t sample_groups() const override { return active_groups; }
+        double cache_time() const override { return cache_ms; }
+        uint32_t cache_tile_size() const override { return tile_size; }
         size_t working_bytes() const override
         {
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
                 buffers.counter_capacity * sizeof(luisa::uint4) + partial_capacity * sizeof(luisa::float4) +
+                size_t(tile_width) * tile_height * primary_stride * sizeof(uint32_t) +
                 (queued ? queued->working_bytes() : 0u);
         }
 
@@ -94,7 +123,9 @@ namespace research
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
             bool denoise = frame.denoise && !frame.wavefront;
+            size_t counter_count = pixels;
             if (frame.profile_rays) buffers.allocate_counters(gpu, pixels);
+            cache_ms = 0.;
             // Allocate and compile optional modes once, on explicit activation.
             if (denoise && !guides_ready)
             {
@@ -116,12 +147,12 @@ namespace research
             };
             active_groups = 1u;
             bool use_fast = frame.fast_raw && frame.max_depth == 3u && !frame.wavefront &&
-                !denoise && !frame.adaptive && !frame.profile_rays && !frame.solid_angle && !frame.environment_nee;
+                !denoise && !frame.adaptive && !frame.solid_angle && !frame.environment_nee;
             if (use_fast)
             {
                 constexpr size_t budget = 32u * 1024u * 1024u;
-                for (uint32_t group : {4u, 2u})
-                    if (spp >= group * 2u && spp % group == 0u &&
+                for (uint32_t group : {16u, 8u, 4u, 2u})
+                    if (group <= frame.group_limit && spp >= group && spp % group == 0u &&
                         pixels * group * sizeof(luisa::float4) <= budget)
                     { active_groups = group; break; }
                 size_t needed = active_groups == 1u ? 1u : pixels * active_groups;
@@ -131,9 +162,36 @@ namespace research
                     partial_capacity = needed;
                 }
                 auto size = output.size();
-                stream << fast(output, partial, frame.position, frame.forward, frame.right,
+                if (frame.primary_beams && cache_revision != frame.revision)
+                {
+                    if (frame.profile_time) stream.synchronize();
+                    auto start = std::chrono::steady_clock::now();
+                    stream << build_cache(frame.position, frame.forward, frame.right, frame.up,
+                        frame.tan_half_fov, size.x, size.y, tile_size).dispatch(tile_width, tile_height);
+                    cache_revision = frame.revision;
+                    if (frame.profile_time)
+                    {
+                        stream.synchronize();
+                        auto end = std::chrono::steady_clock::now();
+                        cache_ms = std::chrono::duration<double, std::milli>(end - start).count();
+                        pass_start = end;
+                    }
+                }
+                if (frame.profile_rays)
+                {
+                    counter_count = pixels * active_groups;
+                    buffers.allocate_counters(gpu, counter_count);
+                    if (!fast_profile_ready)
+                    {
+                        fast_profile = fast_path_shader(gpu, scene, primary_cache, true);
+                        fast_profile_ready = true;
+                    }
+                }
+                auto &kernel = frame.profile_rays ? fast_profile : fast;
+                stream << kernel(output, partial, frame.position, frame.forward, frame.right,
                     frame.up, frame.tan_half_fov, spp, active_groups, seed,
-                    frame.environment, frame.hierarchical_lights).dispatch(size.x * active_groups, size.y);
+                    frame.environment, frame.hierarchical_lights, tile_size,
+                    frame.primary_beams, buffers.counters).dispatch(size.x * active_groups, size.y);
                 if (active_groups > 1u)
                     stream << resolve_fast(output, partial, active_groups).dispatch(size);
             }
@@ -179,8 +237,9 @@ namespace research
             counts = {};
             if (frame.profile_rays)
             {
-                readback.resize(pixels);
-                stream << buffers.counters.copy_to(readback.data()) << lcompute::synchronize();
+                // Copy only the live range, even if an earlier mode grew the buffer.
+                readback.resize(counter_count);
+                stream << buffers.counters.view(0u, counter_count).copy_to(readback.data()) << lcompute::synchronize();
                 for (const auto &v : readback)
                 {
                     counts[0] += v.x; counts[1] += v.y;
