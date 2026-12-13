@@ -181,7 +181,7 @@ namespace research
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, F3, float, float>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, float, U, float, float, U, U>;
+            float, float, float, U, float, float, U, U, U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -190,6 +190,8 @@ namespace research
         LightView _sun_view{};
         static constexpr U SHADOW_SIZE = 2048u;
         B4 _atlas, _scratch, _source, _metadata, _lut;
+        lcompute::Buffer<U> _mesh_probes;
+        lcompute::Shader1D<U, U, U> _assign;
         S1 _clear, _build_lut;
         lcompute::Shader1D<U, U, U> _filter;
         lcompute::Shader1D<U> _downsample;
@@ -210,7 +212,7 @@ namespace research
         std::array<Probe, probes::COUNT> _probes{};
         Probe _pending{};
         U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
-        U _capture_serial = 0u, _remove_serial = 0u;
+        U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false, _shadows_ready = false;
         float _capture_env = .3f, _capture_sun = 2.f;
         bool _capture_raster = false;
@@ -255,38 +257,20 @@ namespace research
             return safe_radiance(x + (y - x) * (mip - cast<float>(a)), make_float3(0.f));
         }
 
-        auto environment_reflection(lcompute::Float3 p, lcompute::Float3 r,
-            lcompute::Float roughness, lcompute::Float environment, lcompute::Bool corrected)
+        auto environment_reflection(lcompute::UInt triangle, lcompute::Float3 p,
+            lcompute::Float3 r, lcompute::Float roughness, lcompute::Float environment,
+            lcompute::Bool corrected)
         {
             using namespace lcompute;
             using namespace probes;
-            Float3 total = make_float3(0.f);
-            Float weights = 0.f, coverage = 0.f;
-            for (auto i : dynamic_range(COUNT))
-            {
-                auto meta = _metadata->read(i * 3u);
-                if_(meta.w > .5f, [&] {
-                    auto lo = _metadata->read(i * 3u + 1u).xyz();
-                    auto hi = _metadata->read(i * 3u + 2u).xyz();
-                    auto half = max((hi - lo) * .5f, make_float3(1e-5f));
-                    auto q = abs(p - (lo + hi) * .5f) / half;
-                    Float edge = max(q.x, max(q.y, q.z));
-                    if_(edge < 1.15f, [&] {
-                        // Keep surfaces on the actual proxy walls fully covered.
-                        // Fade beyond the box, not inside the room.
-                        Float w = clamp((1.15f - edge) / .15f, 0.f, 1.f);
-                        w = w * w * (3.f - 2.f * w);
-                        Float priority = 1.f / max(half.x * half.y * half.z, 1e-6f);
-                        Float weight = w * priority;
-                        total += lookup(i, p, r, roughness, corrected) * weight;
-                        weights += weight;
-                        coverage = max(coverage, w);
-                    });
-                });
-            }
+            // Each source mesh is explicitly associated with one cubemap.
+            // Neither camera distance nor a proxy overlap changes the association.
+            UInt mesh = min(cast<U>(_scene.triangles->read(triangle * 5u).w),
+                max(_scene.mesh_count, 1u) - 1u);
+            UInt slot = min(_mesh_probes->read(mesh), COUNT - 1u);
             Float3 result = make_float3(environment);
-            if_(weights > 1e-30f, [&] {
-                result = result * (1.f - coverage) + total / weights * coverage;
+            if_(_metadata->read(slot * 3u).w > .5f, [&] {
+                result = lookup(slot, p, r, roughness, corrected);
             });
             return result;
         }
@@ -295,6 +279,10 @@ namespace research
         {
             using namespace lcompute;
             using namespace probes;
+            _assign = _gpu.compile<1>([&](UInt slot, UInt mesh, UInt all_meshes) {
+                UInt target = ite(all_meshes != 0u, dispatch_id().x, mesh);
+                _mesh_probes->write(target, slot);
+            });
             _clear = _gpu.compile<1>([&] {
                 _metadata->write(dispatch_id().x * 3u, make_float4(0.f));
             });
@@ -512,14 +500,14 @@ namespace research
                 make_float3(0.f));
         }
 
-        auto shade(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
+        auto shade(lcompute::UInt triangle, lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
             lcompute::Float3 color, lcompute::Float3 emission, lcompute::Float metal,
             lcompute::Float environment, lcompute::Float mirror, lcompute::Float rough,
             lcompute::Float sun, lcompute::UInt mode, lcompute::Bool corrected)
         {
             using namespace lcompute;
             auto r = normalize(d - 2.f * dot(d, n) * n);
-            auto reflected = environment_reflection(p, r, rough, environment, corrected);
+            auto reflected = environment_reflection(triangle, p, r, rough, environment, corrected);
             Float3 f0 = make_float3(.04f) * (1.f - metal) + color * metal;
             f0 += (make_float3(.98f) - f0) * mirror;
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
@@ -757,7 +745,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
-                Float mirror, UInt mode, Float sun, Float roughness, UInt corrected, UInt selected) {
+                Float mirror, UInt mode, Float sun, Float roughness, UInt corrected, UInt selected, UInt override_roughness) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
@@ -801,8 +789,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto albedo = base_color(_scene, id, p);
                         auto mat = _scene.triangles->read(id * 5u + 4u);
                         if_(mode == 2u, [&] { rgb = albedo; }).else_([&] {
-                            rgb = shade(p, n, d, albedo, mat.xyz(), color.w, environment,
-                                mirror, roughness, sun, mode, corrected != 0u);
+                            Float rough = ite(override_roughness != 0u, roughness, mat.w);
+                            rgb = shade(id, p, n, d, albedo, mat.xyz(), color.w, environment,
+                                mirror, clamp(rough, 0.f, 1.f), sun, mode, corrected != 0u);
                         });
                     });
                 });
@@ -836,7 +825,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (!_initialized)
             {
-                stream << _clear().dispatch(COUNT) << _build_lut().dispatch(64u * 64u);
+                stream << _clear().dispatch(COUNT) << _build_lut().dispatch(64u * 64u)
+                    << _assign(0u, 0u, 1u).dispatch(std::max(_scene.mesh_count, 1u));
                 _initialized = true;
                 // One stationary, scene-centred capture. Camera movement never
                 // invalidates it. Additional local captures are explicitly placed.
@@ -855,6 +845,18 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_baking && _active == selected) _baking = false;
                 _probes[selected].ready = false;
                 stream << _remove(selected).dispatch(1u);
+            }
+            if (frame.assignment_serial != _assignment_serial)
+            {
+                _assignment_serial = frame.assignment_serial;
+                U mesh = std::min(frame.mesh_id, std::max(_scene.mesh_count, 1u) - 1u);
+                stream << _assign(selected, mesh, U(frame.assign_all))
+                    .dispatch(frame.assign_all ? std::max(_scene.mesh_count, 1u) : 1u);
+            }
+            if (frame.rebake_serial != _rebake_serial)
+            {
+                _rebake_serial = frame.rebake_serial;
+                if (_probes[selected].ready) begin(selected, _probes[selected].origin, lo, hi, frame);
             }
             if (frame.capture_serial != _capture_serial)
             {
@@ -914,6 +916,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _scratch = gpu.create_buffer<F4>(TEXELS);
             _source = gpu.create_buffer<F4>(TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
+            _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
             _sun_view = light_view(luisa::make_float3(-.45f, -.82f, -.35f));
             init_raster(resolution);
@@ -949,7 +952,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
                 frame.tan_half_fov, frame.environment, frame.reflectivity, frame.reflection_mode,
                 frame.sun, frame.reflection_roughness, U(frame.parallax),
-                std::min(frame.reflection_slot, probes::COUNT - 1u)).dispatch(output.size());
+                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override)).dispatch(output.size());
             return true;
         }
     };
