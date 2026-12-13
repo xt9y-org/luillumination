@@ -264,6 +264,10 @@ namespace renderer
             ImGui::Text("SAH build + upload: %.1f ms", SOFTWARE_GEOMETRY->build_ms);
             ImGui::Text("Triangle storage: %s | compact BVH8: %u nodes",
                 SOFTWARE_GEOMETRY->packed_vertices ? "lossless indexed" : "flat", SOFTWARE_GEOMETRY->compact_count);
+            if (SOFTWARE_GEOMETRY->instance_bvh.ready)
+                ImGui::Text("Instance BVH: %u BLAS / %u instances | %.1f MiB extra",
+                    SOFTWARE_GEOMETRY->instance_bvh.mesh_count, SOFTWARE_GEOMETRY->instance_bvh.instance_count,
+                    SOFTWARE_GEOMETRY->instance_bvh.bytes / 1048576.0);
             ImGui::Text("Voxel grid: %s | empty-space skip: %s",
                 SOFTWARE_GEOMETRY->voxel_ready ? "ready" : "BVH fallback",
                 SOFTWARE_GEOMETRY->distance_skip ? "on" : "off");
@@ -740,7 +744,7 @@ namespace init
             std::copy(geometry.hi.begin(), geometry.hi.end(), info.bounds_max);
 
             ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry);
-            ::renderer::SOFTWARE_GEOMETRY = new research::SoftwareScene(GPU, STREAM, geometry);
+            ::renderer::SOFTWARE_GEOMETRY = new research::SoftwareScene(GPU, STREAM, geometry, &data);
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
