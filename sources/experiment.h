@@ -32,6 +32,7 @@ namespace research
         bool deferred_adaptive = false, packet_shadows = false, persistent_wavefront = false;
         uint32_t deferred_coverage = 1u;
         bool far_cones = false;
+        uint64_t cache_epoch = 0u;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -213,7 +214,7 @@ namespace research
                     frame.tan_half_fov, seed, frame.environment, frame.hierarchical_lights, tile_size,
                     frame.primary_beams, std::clamp(std::min(frame.deferred_direct, frame.samples_per_frame), 1u, 16u), spp,
                     frame.radiance_cache, frame.profile_time, frame.raster_primary, frame.revision, frame.profile_rays,
-                    std::clamp(frame.direct_proposals, 1u, 4u), frame.normal_lights, frame.deferred_adaptive);
+                    std::clamp(frame.direct_proposals, 1u, 4u), frame.normal_lights, frame.deferred_adaptive, frame.cache_epoch);
                 times = deferred->timings;
                 cache_counts = deferred->hit_miss;
                 counts = {};
