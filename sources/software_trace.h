@@ -42,7 +42,6 @@ namespace research
         lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false, bool voxel = false)
     {
         using namespace lcompute;
-        auto &tris = scene.vertices;
         auto &boxes = scene.boxes;
         auto &children = scene.children;
         auto &parents = scene.parents;
@@ -82,9 +81,10 @@ namespace research
 
         auto test_triangle = [&](UInt i) {
             if_(profile, [&] { triangle_tests += 1u; });
-            auto a = project(tris->read(i * 3u).xyz() - origin);
-            auto b = project(tris->read(i * 3u + 1u).xyz() - origin);
-            auto c = project(tris->read(i * 3u + 2u).xyz() - origin);
+            auto vertices = scene.triangle(i);
+            auto a = project(vertices.a - origin);
+            auto b = project(vertices.b - origin);
+            auto c = project(vertices.c - origin);
             Float u = edge_difference(c.x, b.y, c.y, b.x);
             Float v = edge_difference(a.x, c.y, a.y, c.x);
             Float w = edge_difference(b.x, a.y, b.y, a.x);
