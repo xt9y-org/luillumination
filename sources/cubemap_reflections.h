@@ -20,7 +20,7 @@ namespace research
         static constexpr uint32_t COUNT = 4u;
         static constexpr uint32_t CAPTURE_TEXELS = 6u * SIDE * SIDE;
         static constexpr uint32_t DIFFUSE_SIDE=16u, DIFFUSE_TEXELS=6u*DIFFUSE_SIDE*DIFFUSE_SIDE;
-        static constexpr uint32_t SHADOW_MAPS=6u+6u*GpuScene::direct_samples;
+        static constexpr uint32_t SKY_MAPS=12u,SHADOW_MAPS=SKY_MAPS+6u*GpuScene::direct_samples;
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
 
@@ -245,13 +245,14 @@ namespace research
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         B4 _atlas,_scratch,_source,_metadata,_lut;
-        B4 _geometry_atlas,_geometry_scratch,_radiance_atlas,_bounce_atlas,_diffuse_atlas;
+        B4 _geometry_atlas,_geometry_scratch,_radiance_atlas,_bounce_atlas,_diffuse_atlas,_diffuse_low;
         lcompute::Buffer<U> _id_atlas,_id_scratch,_light_valid,_gi_valid,_lit_valid,_shadow_ready;
         lcompute::Buffer<float> _shadow_depth;
         lcompute::Shader1D<U,U> _copy_shadow;
         lcompute::Shader1D<U,F3,float> _relight;
         lcompute::Shader1D<U,F3,U,U> _feedback_pass;
-        lcompute::Shader1D<U,U> _convolve;
+        lcompute::Shader1D<U,U> _convolve,_reduce_diffuse;
+        lcompute::Shader1D<U> _copy_direct;
         lcompute::Shader1D<U,float> _specular_source;
         lcompute::Shader1D<U> _publish_geometry,_publish,_mark_light,_mark_gi,_mark_lit;
         S1 _mark_shadows;
@@ -573,21 +574,45 @@ namespace research
                 _radiance_atlas->write(index,make_float4(rgb,1.f));
             });
             _mark_light=_gpu.compile<1>([&](UInt slot){_light_valid->write(slot,1u);});
-            // Cosine convolution is a baseline/fallback, not a local shadow.
-            // Sample deterministic cosine directions, never GGX mips.
-            _convolve=_gpu.compile<1>([&](UInt slot,UInt feedback){
-                UInt i=dispatch_id().x;
-                UInt face=i/(DIFFUSE_SIDE*DIFFUSE_SIDE),j=i%(DIFFUSE_SIDE*DIFFUSE_SIDE);
+            // Integrate every captured texel into a solid-angle weighted
+            // low-resolution source, then perform Lambertian convolution.
+            // No sparse nearest-neighbor sampling of tiny bright emitters.
+            _reduce_diffuse=_gpu.compile<1>([&](UInt slot,UInt feedback){
+                UInt i=dispatch_id().x,face=i/(DIFFUSE_SIDE*DIFFUSE_SIDE),j=i%(DIFFUSE_SIDE*DIFFUSE_SIDE);
+                constexpr U step=SIDE/DIFFUSE_SIDE;
+                UInt x=(j%DIFFUSE_SIDE)*step,y=(j/DIFFUSE_SIDE)*step;
+                Float3 sum=make_float3(0.f);Float weights=0.f;
+                for(auto k:dynamic_range(step*step)){
+                    UInt sx=x+k%step,sy=y+k/step;
+                    Float u=(cast<float>(sx)+.5f)*2.f/float(SIDE)-1.f;
+                    Float v=(cast<float>(sy)+.5f)*2.f/float(SIDE)-1.f;
+                    Float q=1.f+u*u+v*v,w=1.f/(q*sqrt(q));
+                    UInt raw=slot*CAPTURE_TEXELS+face*SIDE*SIDE+sy*SIDE+sx;
+                    Float3 rgb=make_float3(0.f);
+                    if_(feedback!=0u,[&]{rgb=_bounce_atlas->read(raw).xyz();})
+                        .else_([&]{rgb=_radiance_atlas->read(raw).xyz();});
+                    sum+=rgb*w;weights+=w;
+                }
+                _diffuse_low->write(i,make_float4(sum/max(weights,1e-8f),weights));
+            });
+            _convolve=_gpu.compile<1>([&](UInt slot,UInt unused){
+                UInt i=dispatch_id().x,face=i/(DIFFUSE_SIDE*DIFFUSE_SIDE),j=i%(DIFFUSE_SIDE*DIFFUSE_SIDE);
                 auto n=direction(face,(cast<float>(j%DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f,
                     (cast<float>(j/DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f);
-                Float3 sum=make_float3(0.f);
-                for(auto k:dynamic_range(64u)){
-                    auto w=cosine_direction(n,k,64u);
-                    UInt raw=slot*CAPTURE_TEXELS+raw_index(w);
-                    if_(feedback!=0u,[&]{sum+=_bounce_atlas->read(raw).xyz();})
-                        .else_([&]{sum+=_radiance_atlas->read(raw).xyz();});
+                Float3 sum=make_float3(0.f);Float weights=0.f;
+                for(auto k:dynamic_range(DIFFUSE_TEXELS)){
+                    UInt f=k/(DIFFUSE_SIDE*DIFFUSE_SIDE),q=k%(DIFFUSE_SIDE*DIFFUSE_SIDE);
+                    auto d=direction(f,(cast<float>(q%DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f,
+                        (cast<float>(q/DIFFUSE_SIDE)+.5f)*2.f/float(DIFFUSE_SIDE)-1.f);
+                    auto v=_diffuse_low->read(k);
+                    Float w=max(dot(n,d),0.f)*v.w;
+                    sum+=v.xyz()*w;weights+=w;
                 }
-                _diffuse_atlas->write(slot*DIFFUSE_TEXELS+i,make_float4(sum/64.f,1.f));
+                _diffuse_atlas->write(slot*DIFFUSE_TEXELS+i,make_float4(sum/max(weights,1e-8f),1.f));
+            });
+            _copy_direct=_gpu.compile<1>([&](UInt slot){
+                UInt i=slot*CAPTURE_TEXELS+dispatch_id().x;
+                _bounce_atlas->write(i,_radiance_atlas->read(i));
             });
             // Jacobi feedback reads a frozen direct field, never its output.
             // The first pass is just a copy; optional second bounce is local.
@@ -600,7 +625,7 @@ namespace research
                     auto g=_geometry_atlas->read(index);
                     auto p=center+raw_direction(i)*g.w;
                     auto gn=geometric_normal(id,g.xyz());
-                    auto [incident,known]=gather_cube(slot,p,g.xyz(),gn,4u,true);
+                    auto [incident,known]=gather_cube(slot,p,g.xyz(),gn,4u,true,UInt(COUNT),true);
                     rgb=base+diffuse_color(id,p)*incident;
                 });
                 _bounce_atlas->write(index,make_float4(safe_radiance(rgb,make_float3(0.f)),1.f));
@@ -631,6 +656,24 @@ namespace research
                 {{0,0,1},{1,0,0},{0,1,0}},{{0,0,-1},{-1,0,0},{0,1,0}}
             };
             return luisa::make_float3(basis[face][axis][0],basis[face][axis][1],basis[face][axis][2]);
+        }
+        // Twelve equal-solid-angle icosahedral directions, with a stable
+        // orthographic basis. Axis-only sky sampling misses oblique light.
+        static F3 sky_axis(U index,U axis)
+        {
+            constexpr float a=.5257311121f,b=.8506508084f;
+            static constexpr float dirs[12][3]={
+                {0,a,b},{0,a,-b},{0,-a,b},{0,-a,-b},
+                {a,b,0},{a,-b,0},{-a,b,0},{-a,-b,0},
+                {b,0,a},{b,0,-a},{-b,0,a},{-b,0,-a}
+            };
+            auto f=luisa::make_float3(dirs[index][0],dirs[index][1],dirs[index][2]);
+            F3 r=luisa::make_float3(f.z,0.f,-f.x);
+            if(std::abs(f.y)>.8f)r=luisa::make_float3(0.f,f.z,-f.y);
+            float len=std::sqrt(r.x*r.x+r.y*r.y+r.z*r.z);
+            r=r*(1.f/std::max(len,1e-6f));
+            auto u=luisa::make_float3(f.y*r.z-f.z*r.y,f.z*r.x-f.x*r.z,f.x*r.y-f.y*r.x);
+            return axis==0u?f:axis==1u?r:u;
         }
         static lcompute::Float3 constant(F3 p)
         {return lcompute::make_float3(p.x,p.y,p.z);}
@@ -680,7 +723,7 @@ namespace research
         // Independent source-space visibility. The sky is the original
         // uniform environment integrated with six directional shadow maps.
         // No directional sun or artificial ambient source is introduced.
-        lcompute::Float shadow_tap(lcompute::UInt map,lcompute::Float2 uv,lcompute::Float depth,lcompute::Float bias)
+        lcompute::Float shadow_tap(lcompute::UInt map,lcompute::Float2 uv,lcompute::Float depth,lcompute::Float bias,lcompute::Float2 slopes)
         {
             using namespace lcompute;using namespace probes;
             auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
@@ -691,7 +734,9 @@ namespace research
                 UInt i=cast<U>(clamp(y,0,int(SIDE-1u)))*SIDE+cast<U>(clamp(x,0,int(SIDE-1u)));
                 Float d=_shadow_depth->read(map*SIDE*SIDE+i);
                 Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-                value+=ite(depth<=d+bias,1.f,0.f)*w;
+                auto delta=make_float2(cast<float>(x),cast<float>(y))-pixel;
+                Float expected=depth+dot(delta,slopes);
+                value+=ite(expected<=d+bias,1.f,0.f)*w;
             }
             return value;
         }
@@ -704,7 +749,19 @@ namespace research
             if_(len>ray_bias(),[&]{
                 if(_static_raster){
                     auto [face,uv]=coordinates(v/len);
-                    visibility=shadow_tap(6u+index*6u+face,uv,len,max(ray_bias()*4.f,len*.002f));
+                    auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
+                    auto cell=floor(pixel),frac=pixel-cell;
+                    for(U k=0;k<4u;++k){
+                        Int x=cast<int>(cell.x)+int(k&1u),y=cast<int>(cell.y)+int(k>>1u);
+                        UInt ix=cast<U>(clamp(x,0,int(SIDE-1u))),iy=cast<U>(clamp(y,0,int(SIDE-1u)));
+                        auto ray=direction(face,(cast<float>(ix)+.5f)*2.f/float(SIDE)-1.f,
+                            (cast<float>(iy)+.5f)*2.f/float(SIDE)-1.f);
+                        Float den=dot(ray,gn),expected=len;
+                        if_(abs(den)>.02f,[&]{expected=max(0.f,dot(v,gn)/den);});
+                        Float stored=_shadow_depth->read((SKY_MAPS+index*6u+face)*SIDE*SIDE+iy*SIDE+ix);
+                        Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
+                        visibility+=ite(expected<=stored+max(ray_bias()*4.f,len*.001f),1.f,0.f)*w;
+                    }
                 }else{
                     auto delta=source-(p+gn*ray_bias());
                     visibility=ite(blocked(_scene,p+gn*ray_bias(),normalize(delta),max(length(delta)-ray_bias(),0.f)),0.f,1.f);
@@ -719,8 +776,8 @@ namespace research
             auto gn=geometric_normal(id,n);
             if_(_shadow_ready->read(0u)!=0u,[&]{
                 Float sky=0.f,weight=0.f;
-                for(U k=0;k<6u;++k){
-                    auto f=constant(face_axis(k,0)),r=constant(face_axis(k,1)),u=constant(face_axis(k,2));
+                for(U k=0;k<SKY_MAPS;++k){
+                    auto f=constant(sky_axis(k,0)),r=constant(sky_axis(k,1)),u=constant(sky_axis(k,2));
                     auto l=-f;
                     Float w=max(dot(n,l),0.f);
                     weight+=w;
@@ -729,7 +786,12 @@ namespace research
                         if(_static_raster){
                             auto v=p-constant(scene_center())+f*(2.f*scene_radius());
                             auto uv=make_float2(dot(v,r),-dot(v,u))/scene_radius();
-                            vis=shadow_tap(UInt(k),uv,dot(v,f),max(ray_bias()*4.f,scene_radius()*.001f));
+                            Float2 slopes=make_float2(0.f);
+                            Float den=dot(gn,f);
+                            if_(abs(den)>.05f,[&]{
+                                slopes=make_float2(-dot(gn,r),dot(gn,u))*(2.f*scene_radius()/float(SIDE))/den;
+                            });
+                            vis=shadow_tap(UInt(k),uv,dot(v,f),max(ray_bias()*4.f,scene_radius()*.0005f),slopes);
                         }else vis=ite(blocked(_scene,p+gn*ray_bias(),l,1e30f),0.f,1.f);
                         sky+=w*vis;
                     });
@@ -832,7 +894,7 @@ namespace research
                     // representation remains unknown if any segment was hidden.
                     if_((k==6u)&free&!uncertain&(g.w<=0.f),[&]{known=1.f;});
                 });
-                if_(known>.5f,[&]{break_();});
+                if_((known>.5f)|uncertain,[&]{break_();});
             }
             return {rgb,known};
         }
@@ -842,23 +904,41 @@ namespace research
             return sample(_diffuse_atlas,slot*DIFFUSE_TEXELS,UInt(DIFFUSE_SIDE),UInt(DIFFUSE_SIDE),n).xyz();
         }
         std::pair<lcompute::Float3,lcompute::Float> gather_cube(lcompute::UInt slot,lcompute::Float3 p,
-            lcompute::Float3 n,lcompute::Float3 gn,U count,bool first)
+            lcompute::Float3 n,lcompute::Float3 gn,U count,bool first,lcompute::UInt secondary,
+            lcompute::Bool use_fallback)
         {
-            using namespace lcompute;
+            using namespace lcompute;using namespace probes;
             Float3 sum=make_float3(0.f);
             Float known_count=0.f,unknown=0.f;
+            Bool retried=false;
             for(auto i:dynamic_range(count)){
                 auto d=cosine_direction(n,i,count);
                 if_(dot(gn,d)>0.f,[&]{
                     auto [rgb,known]=query(slot,p+gn*ray_bias(),d,first);
+                    // At most one extra query per pixel. Choose one answer,
+                    // never sum overlapping observations of the same ray.
+                    if(!first){
+                        if_((known<.5f)&(secondary<COUNT)&!retried,[&]{
+                            auto [other,valid]=query(secondary,p+gn*ray_bias(),d,false);
+                            rgb=ite(valid>.5f,other,rgb);known=max(known,valid);retried=true;
+                        });
+                    }
                     sum+=rgb*known;
-                    known_count+=known;
-                    unknown+=1.f-known;
+                    known_count+=known;unknown+=1.f-known;
                 });
             }
-            // Unknown is not an occluder. Use the same probe's cosine
-            // convolution only for unresolved directions, not as added ambient.
-            sum+=baseline(slot,n)*unknown;
+            if_(use_fallback&(unknown>0.f),[&]{
+                auto low=baseline(slot,n);
+                if(!first){
+                    if_(secondary<COUNT,[&]{
+                        Float a=length(p-_metadata->read(slot*3u).xyz());
+                        Float b=length(p-_metadata->read(secondary*3u).xyz());
+                        low=(low/max(a,.1f)+baseline(secondary,n)/max(b,.1f))/
+                            (1.f/max(a,.1f)+1.f/max(b,.1f));
+                    });
+                }
+                sum+=low*unknown;
+            });
             return {sum/float(count),known_count/float(count)};
         }
         lcompute::UInt assigned_slot(lcompute::UInt id)
@@ -867,23 +947,30 @@ namespace research
             return min(_mesh_probes->read(min(cast<U>(_scene.triangles->read(id*5u).w),
                 std::max(_scene.mesh_count,1u)-1u)),COUNT-1u);
         }
-        lcompute::UInt choose_probe(lcompute::UInt assigned,lcompute::Float3 p,lcompute::Float3 n)
+        std::pair<lcompute::UInt,lcompute::UInt> choose_probes(lcompute::UInt assigned,
+            lcompute::Float3 p,lcompute::Float3 n)
         {
             using namespace lcompute;using namespace probes;
-            UInt best=COUNT;Float best_score=-1.f;
+            UInt best=COUNT,second=COUNT;Float best_score=-1.f,second_score=-1.f;
             for(auto k:dynamic_range(COUNT)){
                 if_(_gi_valid->read(k)!=0u,[&]{
                     auto delta=p-_metadata->read(k*3u).xyz();
                     Float len=length(delta);
                     auto g=_geometry_atlas->read(k*CAPTURE_TEXELS+raw_index(delta/max(len,1e-6f)));
                     Float tol=max(ray_bias()*4.f,len*.015f);
-                    Float compatible=ite((g.w<=0.f)|(len<=g.w+tol),1.f,.05f);
-                    Float score=compatible/(1.f+len/scene_radius());
+                    Bool compatible=(g.w<=0.f)|(len<=g.w+tol);
+                    // Hidden receivers can use low-frequency IBL, but are
+                    // ranked below compatible observations.
+                    Float score=ite(compatible,1.f,.025f)/(1.f+len/scene_radius());
                     if_(k==assigned,[&]{score*=1.02f;});
-                    if_(score>best_score,[&]{best=k;best_score=score;});
+                    if_(score>best_score,[&]{
+                        second=best;second_score=best_score;best=k;best_score=score;
+                    }).else_([&]{
+                        if_(score>second_score,[&]{second=k;second_score=score;});
+                    });
                 });
             }
-            return best;
+            return {best,second};
         }
         lcompute::Float3 gi_shade(lcompute::UInt id,lcompute::Float3 p,lcompute::Float3 n,
             lcompute::Float3 d,lcompute::Float environment,lcompute::Float intensity,
@@ -891,12 +978,12 @@ namespace research
         {
             using namespace lcompute;using namespace probes;
             auto assigned=assigned_slot(id);
-            auto slot=choose_probe(assigned,p,n);
+            auto [slot,secondary]=choose_probes(assigned,p,n);
             auto gn=geometric_normal(id,n);
             Float3 indirect=make_float3(0.f);Float coverage=0.f;
             if_(slot<COUNT,[&]{
                 if_(mode==9u,[&]{indirect=baseline(slot,n);}).else_([&]{
-                    auto [rgb,known]=gather_cube(slot,p,n,gn,diagnostic?12u:4u,false);
+                    auto [rgb,known]=gather_cube(slot,p,n,gn,diagnostic?12u:4u,false,secondary,mode!=12u);
                     indirect=rgb;coverage=known;
                 });
             });
@@ -919,7 +1006,13 @@ namespace research
                 result=emission+(direct+diffuse)*(1.f-weight)+specular*weight;
             });
             if_(mode==13u,[&]{result=make_float3(1.f-coverage,coverage,0.f);});
-            if_(mode==14u,[&]{result=make_float3(1.f-coverage,0.f,coverage);});
+            if_(mode==14u,[&]{
+                result=make_float3(0.f);
+                if_(slot==0u,[&]{result=make_float3(.9f,.2f,.2f);});
+                if_(slot==1u,[&]{result=make_float3(.2f,.9f,.2f);});
+                if_(slot==2u,[&]{result=make_float3(.2f,.4f,.9f);});
+                if_(slot==3u,[&]{result=make_float3(.9f,.8f,.2f);});
+            });
             return safe_radiance(result,make_float3(0.f));
         }
 
@@ -1370,16 +1463,18 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(frame.bake_paused)return;
             if(!_shadows_built){
                 mark(Shadow);
-                U total=6u+6u*_scene.direct_count;
+                U total=SKY_MAPS+6u*_scene.direct_count;
                 if(_static_raster&&_shadow_face<total){
-                    U map=_shadow_face++,face=map%6u;
-                    auto f=face_axis(face,0),r=face_axis(face,1),u=face_axis(face,2);
-                    if(map<6u){
+                    U map=_shadow_face++;
+                    if(map<SKY_MAPS){
+                        auto f=sky_axis(map,0),r=sky_axis(map,1),u=sky_axis(map,2);
                         auto eye=scene_center()-f*(2.f*scene_radius());
                         draw(stream,_cube_visibility,_cube_depth,eye,f,r,u,scene_radius(),.0001f,SIDE,SIDE,4.f*scene_radius());
                         stream<<_copy_shadow(map,0u).dispatch(SIDE*SIDE);
                     }else{
-                        auto eye=_scene.direct[(map-6u)/6u].position;
+                        U face=(map-SKY_MAPS)%6u;
+                        auto f=face_axis(face,0),r=face_axis(face,1),u=face_axis(face,2);
+                        auto eye=_scene.direct[(map-SKY_MAPS)/6u].position;
                         draw(stream,_cube_visibility,_cube_depth,eye,f,r,u,1.f,.0001f,SIDE,SIDE);
                         stream<<_copy_shadow(map,1u).dispatch(SIDE*SIDE);
                     }
@@ -1405,13 +1500,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto p=_baking?_pending.origin:(_probes[selected].ready?_probes[selected].origin:frame.initial_probe);
                 U target=_baking?_active:selected;
                 bool recapture=_baking?_geometry_dirty&&!_probes[target].ready:!_probes[target].ready;
-                begin(target,p,lo,hi,frame,recapture);
+                auto bounds_min=_baking?_pending.lo:(_probes[target].ready?_probes[target].lo:lo);
+                auto bounds_max=_baking?_pending.hi:(_probes[target].ready?_probes[target].hi:hi);
+                begin(target,p,bounds_min,bounds_max,frame,recapture);
                 _needs_refresh[target]=false;_gi_ready.fill(false);
                 mark(Setup);stream<<_invalidate_lighting().dispatch(COUNT);return;
             }
             if(frame.capture_serial!=_capture_serial){
                 _capture_serial=frame.capture_serial;_auto_attempted[selected]=true;
-                begin(selected,frame.position,lo,hi,frame);_gi_ready[selected]=false;
+                begin(selected,frame.position,lo,hi,frame);_gi_ready[selected]=false;_probes[selected].ready=false;
                 mark(Setup);stream<<_remove(selected).dispatch(1u);return;
             }
             if(frame.rebake_serial!=_rebake_serial){
@@ -1459,8 +1556,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 ++_stage;return;
             }
             if(_stage==2u){
-                mark(Diffuse);stream<<_convolve(_active,0u).dispatch(DIFFUSE_TEXELS);
+                mark(Diffuse);stream<<_reduce_diffuse(_active,0u).dispatch(DIFFUSE_TEXELS)<<_convolve(_active,0u).dispatch(DIFFUSE_TEXELS);
                 ++_stage;return;
+            }
+            if(_stage==3u&&_gi_bounces==1u){
+                mark(FeedbackBake);stream<<_copy_direct(_active).dispatch(CAPTURE_TEXELS);++_stage;return;
             }
             if(_stage==3u){
                 U count=batch(FeedbackBake,CAPTURE_TEXELS-_offset,_gi_bounces>1u?8192u:65536u);
@@ -1472,7 +1572,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if(_stage==4u){
                 mark(PublishGI);
-                if(_gi_bounces>1u)stream<<_convolve(_active,1u).dispatch(DIFFUSE_TEXELS);
+                if(_gi_bounces>1u)stream<<_reduce_diffuse(_active,1u).dispatch(DIFFUSE_TEXELS)<<_convolve(_active,1u).dispatch(DIFFUSE_TEXELS);
                 stream<<_mark_gi(_active).dispatch(1u);
                 _gi_ready[_active]=true;++_stage;return;
             }
@@ -1512,6 +1612,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _shadow_depth=gpu.create_buffer<float>(SHADOW_MAPS*SIDE*SIDE);
             _bounce_atlas=gpu.create_buffer<F4>(COUNT*CAPTURE_TEXELS);
             _diffuse_atlas=gpu.create_buffer<F4>(COUNT*DIFFUSE_TEXELS);
+            _diffuse_low=gpu.create_buffer<F4>(DIFFUSE_TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
             _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
@@ -1537,7 +1638,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         float bake_progress() const override
         {
             using namespace probes;
-            if(!_shadows_built)return float(_shadow_face)/float(6u+6u*_scene.direct_count);
+            if(!_shadows_built)return float(_shadow_face)/float(SKY_MAPS+6u*_scene.direct_count);
             if(!_baking)return 1.f;
             if(_face<6u)return float(_face)/6.f;
             if(_stage==3u)return float(_offset)/float(CAPTURE_TEXELS);
