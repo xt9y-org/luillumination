@@ -181,10 +181,12 @@ namespace research
                 !denoise && !frame.adaptive && !frame.solid_angle && !frame.environment_nee;
             if (use_deferred)
             {
-                if (!deferred || deferred->compact() != frame.compact_bvh || deferred->voxel() != frame.voxel_dda)
+                if (!deferred || deferred->compact() != frame.compact_bvh || deferred->voxel() != frame.voxel_dda ||
+                    deferred->cache_enabled() != frame.radiance_cache || deferred->raster_enabled() != frame.raster_primary)
                 {
                     if (deferred) stream.synchronize();
-                    deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache, frame.compact_bvh, frame.voxel_dda);
+                    deferred = std::make_unique<DeferredPath>(gpu, scene, output.size(), primary_cache, frame.compact_bvh, frame.voxel_dda,
+                        frame.radiance_cache, frame.raster_primary);
                 }
                 spp = std::clamp(frame.deferred_indirect, 1u, 16u);
                 if (frame.primary_beams && cache_revision != frame.revision)
