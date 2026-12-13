@@ -2351,6 +2351,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
                 return;
             }
+            // Intermediate cross-probe sweeps only need matching bounce
+            // histories. Keep the previously published receiver and reflection
+            // textures intact; rebuild them once on the final sweep.
+            if(_gi_stage==4u&&_refresh&&_gi_ready[_active]&&_refresh_passes>1u){
+                mark(PublishGI);
+                for(U j=_gi_bounces;j<4u;++j)stream<<_gi_store_history(j).dispatch(GI_NODES);
+                stream<<_gi_publish_history(_active).dispatch(4u*GI_NODES);
+                _baking=false;return;
+            }
             if (_gi_stage == 4u && _receiver_offset < RECEIVERS)
             {
                 U count=batch(ReceiverGather,RECEIVERS-_receiver_offset,8u);
