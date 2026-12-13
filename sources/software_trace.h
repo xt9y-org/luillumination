@@ -39,7 +39,7 @@ namespace research
         lcompute::UInt &box_tests, lcompute::UInt &triangle_tests,
         lcompute::UInt candidate = 0xffffffffu,
         lcompute::Buffer<uint32_t> *primary_cache = nullptr,
-        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false)
+        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false)
     {
         using namespace lcompute;
         auto &tris = scene.vertices;
@@ -137,6 +137,88 @@ namespace research
                     group = SoftwareScene::invalid;
                 });
             });
+        }
+        if (compact)
+        {
+            // Retain pending hit masks instead of returning to a node and
+            // repeating its slab tests. Overflow restarts the proven BVH4
+            // traversal with the closest distance already found.
+            ArrayVar<uint32_t, 16> stack;
+            UInt sp = 0u, node = group, mask = 0u;
+            Bool enter = true, overflow = false;
+            const auto shifts = make_uint4(0u, 8u, 16u, 24u);
+            auto lane_mask = [](Bool4 v) { return select(make_uint4(0u), make_uint4(1u), v); };
+            loop([&] {
+                if_(node == SoftwareScene::invalid, [&] { break_(); });
+                if (any_hit) if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                auto meta = scene.compact_nodes->read(node * 5u + 1u);
+                if_(enter, [&] {
+                    auto header = scene.compact_nodes->read(node * 5u);
+                    Float3 base = make_float3(as<float>(header.x), as<float>(header.y), as<float>(header.z));
+                    mask = 0u;
+                    for (uint32_t half = 0u; half < 2u; ++half)
+                    {
+                        UInt word = half == 0u ? meta.z : meta.w;
+                        UInt4 codes = (make_uint4(word) >> shifts) & make_uint4(255u);
+                        UInt4 valid = lane_mask(codes != make_uint4(0u));
+                        if_(profile, [&] { box_tests += valid.x + valid.y + valid.z + valid.w; });
+                        Float4 near_t = make_float4(0.f), end_t = make_float4(best);
+                        for (uint32_t a = 0u; a < 3u; ++a)
+                        {
+                            auto q = scene.compact_nodes->read(node * 5u + 2u + a);
+                            UInt low = half == 0u ? q.x : q.y;
+                            UInt high = half == 0u ? q.z : q.w;
+                            Float scale = as<float>(((header.w >> (a * 8u)) & 255u) << 23u);
+                            auto lo = make_float4(base[a]) + cast<float4>((make_uint4(low) >> shifts) & make_uint4(255u)) * scale;
+                            auto hi = make_float4(base[a]) + cast<float4>((make_uint4(high) >> shifts) & make_uint4(255u)) * scale;
+                            if_(parallel[a], [&] {
+                                valid &= lane_mask(lo <= make_float4(origin[a])) & lane_mask(hi >= make_float4(origin[a]));
+                            }).else_([&] {
+                                auto t0 = (lo - origin[a]) * safe_inverse[a];
+                                auto t1 = (hi - origin[a]) * safe_inverse[a];
+                                near_t = max(near_t, min(t0, t1));
+                                end_t = min(end_t, max(t0, t1));
+                            });
+                        }
+                        valid &= lane_mask(near_t <= end_t);
+                        UInt bits = valid.x | (valid.y << 1u) | (valid.z << 2u) | (valid.w << 3u);
+                        mask |= bits << (half * 4u);
+                    }
+                    enter = false;
+                });
+                if_(mask == 0u, [&] {
+                    if_(sp == 0u, [&] { node = SoftwareScene::invalid; })
+                        .else_([&] {
+                            sp -= 1u;
+                            UInt entry = stack[sp];
+                            node = entry >> 8u; mask = entry & 255u;
+                        });
+                }).else_([&] {
+                    UInt slot = 0u;
+                    loop([&] {
+                        if_((mask & (1u << slot)) != 0u, [&] { break_(); });
+                        slot += 1u;
+                    });
+                    mask &= ~(1u << slot);
+                    UInt word = select(meta.z, meta.w, slot >= 4u);
+                    UInt code = (word >> ((slot & 3u) * 8u)) & 255u;
+                    if_((code & 128u) != 0u, [&] {
+                        if_(mask != 0u, [&] {
+                            if_(sp == 16u, [&] { overflow = true; })
+                                .else_([&] {
+                                    stack[sp] = (node << 8u) | mask;
+                                    sp += 1u;
+                                });
+                        });
+                        node = meta.x + (code & 127u) - 1u;
+                        enter = true;
+                    }).else_([&] {
+                        test_leaf(scene.compact_leaves->read(meta.y + code - 1u));
+                    });
+                });
+                if_(overflow, [&] { break_(); });
+            });
+            if_(!overflow, [&] { group = SoftwareScene::invalid; });
         }
         UInt trail0 = 0u, trail1 = 0u, trail2 = 0u;
         loop([&] {
