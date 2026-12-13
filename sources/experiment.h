@@ -30,10 +30,17 @@ namespace research
         uint32_t gi_bounces = 3u;
         float bake_budget_ms = 3.f;
         bool bake_paused = false, profile_stages = false;
+        bool auto_coverage = true;
+        uint32_t coverage_count = 0u;
+        std::array<luisa::float3,3> coverage_origins{};
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
     // The host supplies the common scene and camera. Never read the reference.
+    struct EnergyStats {
+        double direct_mean{}, indirect_mean{}, direct_peak{}, indirect_peak{};
+        uint32_t samples{},invalid{};
+    };
     class Experiment
     {
     public:
@@ -44,6 +51,9 @@ namespace research
         virtual bool raster_probes() const { return false; }
         virtual bool baking() const { return false; }
         virtual uint32_t ready_gi() const { return 0u; }
+        virtual float bake_progress() const { return 1.f; }
+        virtual uint32_t active_probe() const { return 0u; }
+        virtual bool measure_energy(lcompute::Stream &, uint32_t, EnergyStats &) { return false; }
         virtual const char *bake_stage() const { return "Idle"; }
         virtual uint32_t timing_count() const { return 0u; }
         virtual const char *timing_name(uint32_t) const { return ""; }
