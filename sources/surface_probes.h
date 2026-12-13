@@ -67,6 +67,64 @@ namespace research
         return result;
     }
 
+    // Fresh within-frame resampled importance sampling, not ReSTIR:
+    // four independent proposals, exactly one selected visibility query.
+    // Conditional on the proposals the estimator is their unbiased mean.
+    static lcompute::Float3 probe_primary_direct(SoftwareScene &scene,
+        lcompute::Float3 point, lcompute::Float3 normal, lcompute::UInt sample,
+        lcompute::UInt seed, lcompute::Bool spatial)
+    {
+        using namespace lcompute;
+        Float3 result = make_float3(0.f);
+        if (scene.light_count)
+        {
+            Float3 target = make_float3(0.f), selected = make_float3(0.f);
+            Float total = 0.f, chosen = 0.f;
+            const auto lum = make_float3(.2126f, .7152f, .0722f);
+            Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
+            for (auto k : dynamic_range(4u))
+            {
+                UInt proposal_seed = sample_hash(seed ^ ((k + 1u) * 0x9e3779b9u));
+                auto rng = [&](UInt dim) {
+                    return sample_dimension(scene.directions, sample, dim, proposal_seed);
+                };
+                auto [id, pdf] = select_light(scene, point, rng(0u), rng(1u), spatial);
+                auto a = scene.vertices->read(id * 3u).xyz();
+                auto b = scene.vertices->read(id * 3u + 1u).xyz();
+                auto c = scene.vertices->read(id * 3u + 2u).xyz();
+                Float r = sqrt(rng(2u)), v = rng(3u);
+                Float3 lp = a + (b - a) * (r * (1.f - v)) + (c - a) * (r * v);
+                auto delta = lp - point;
+                Float d2 = dot(delta, delta), dist = sqrt(d2);
+                Float cs = dot(normal, delta) / max(dist, 1e-12f);
+                if_((cs > 0.f) & (dist > 2.f * eps) & (pdf > 0.f), [&] {
+                    auto na = scene.normals->read(id);
+                    Float cl = abs(dot(na.xyz(), delta)) / max(dist, 1e-12f);
+                    if_(cl > 1e-8f, [&] {
+                        auto le = scene.materials->read(scene.material_ids->read(id) * 2u + 1u).xyz();
+                        Float3 value = le * (cs * cl * na.w * .31830988618f /
+                            max(pdf * d2, 1e-30f));
+                        Float weight = max(dot(value, lum), 0.f);
+                        total += weight;
+                        if_((weight > 0.f) & (rng(4u) * total < weight), [&] {
+                            chosen = weight; selected = value; target = lp;
+                        });
+                    });
+                });
+            }
+            if_(chosen > 0.f, [&] {
+                auto o = offset_ray(point, normal);
+                auto d = target - o;
+                Float limit = max(1.f - eps / max(length(d), 1e-12f), 0.f);
+                auto [t, hit] = probe_trace(scene, o, d, limit, true);
+                if_(hit == SoftwareScene::invalid, [&] {
+                    result = selected * (total / (4.f * chosen));
+                });
+            });
+        }
+        return result;
+    }
+
     // Estimate indirect diffuse light for one receiver. First secondary hit
     // emission is omitted because primary direct NEE already covers it.
     // Sky escape remains here. The next emitter hit competes with secondary NEE.
@@ -164,7 +222,7 @@ namespace research
                     if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
                         for (auto i : dynamic_range(spp))
                         {
-                            auto value = probe_direct(scene, p, n, i, 0u, pixel_seed, spatial, false);
+                            auto value = probe_primary_direct(scene, p, n, i, pixel_seed, spatial);
                             sum += value;
                             Float lum = dot(value, make_float3(.2126f, .7152f, .0722f));
                             Float delta = lum - m1;
