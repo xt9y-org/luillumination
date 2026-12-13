@@ -42,6 +42,7 @@ namespace research
         virtual uint32_t sample_groups() const { return 1u; }
         virtual double cache_time() const { return 0.; }
         virtual uint32_t cache_tile_size() const { return 0u; }
+        virtual std::array<uint64_t, 2> radiance_cache_counts() const { return {}; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -96,6 +97,7 @@ namespace research
         size_t pixels;
         std::vector<luisa::uint4> readback;
         std::array<uint64_t, 4> counts{};
+        std::array<uint64_t, 2> cache_counts{};
         std::array<double, 4> times{};
 
     public:
@@ -125,6 +127,7 @@ namespace research
         uint32_t sample_groups() const override { return active_groups; }
         double cache_time() const override { return cache_ms; }
         uint32_t cache_tile_size() const override { return tile_size; }
+        std::array<uint64_t, 2> radiance_cache_counts() const override { return cache_counts; }
         size_t working_bytes() const override
         {
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
@@ -142,14 +145,15 @@ namespace research
             bool use_probes = frame.surface_probes && frame.max_depth == 3u;
             bool use_deferred = frame.deferred && frame.max_depth == 3u && !use_probes &&
                 !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
-                !frame.environment_nee && !frame.profile_rays;
+                !frame.environment_nee;
             bool use_split = !use_deferred && frame.split_path && frame.max_depth == 3u && !use_probes &&
                 !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
                 !frame.environment_nee;
             if (use_split) spp = std::clamp(std::min(frame.split_spp, spp), 1u, 64u);
             bool denoise = frame.denoise && !frame.wavefront && !use_probes;
             size_t counter_count = pixels;
-            if (frame.profile_rays && !use_probes) buffers.allocate_counters(gpu, pixels);
+            if (frame.profile_rays && !use_probes && !use_deferred) buffers.allocate_counters(gpu, pixels);
+            cache_counts = {};
             cache_ms = 0.;
             // Allocate and compile optional modes once, on explicit activation.
             if (denoise && !guides_ready)
@@ -198,8 +202,9 @@ namespace research
                 deferred->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
                     frame.tan_half_fov, seed, frame.environment, frame.hierarchical_lights, tile_size,
                     frame.primary_beams, std::clamp(frame.deferred_direct, 1u, 16u), spp,
-                    frame.radiance_cache, frame.profile_time, frame.raster_primary, frame.revision);
+                    frame.radiance_cache, frame.profile_time, frame.raster_primary, frame.revision, frame.profile_rays);
                 times = deferred->timings;
+                cache_counts = deferred->hit_miss;
                 counts = {};
                 return true;
             }
