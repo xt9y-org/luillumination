@@ -161,7 +161,7 @@ namespace research
                 });
             }).else_([&] {
                 auto base = boxes->read(group * 2u).xyz();
-                auto extent = boxes->read(group * 2u + 1u).xyz();
+                auto scale = boxes->read(group * 2u + 1u).xyz();
                 auto refs = children->read(group * 4u + 3u);
                 // LuisaCompute supports bitwise operations on integer vectors,
                 // but not on Bool4. Keep each active lane as a 0/1 uint.
@@ -175,17 +175,17 @@ namespace research
                 for (uint32_t axis = 0; axis < 3; ++axis)
                 {
                     auto bits = children->read(group * 4u + axis);
-                    Float scale = extent[axis] * (1.f / 65535.f);
-                    Float pad = max(1e-8f, (abs(base[axis]) + abs(extent[axis])) * 4.76837158e-7f);
-                    auto lo = make_float4(base[axis] - pad) + cast<float4>(bits & make_uint4(65535u)) * scale;
-                    auto hi = make_float4(base[axis] + pad) + cast<float4>(bits >> 16u) * scale;
-                    auto t0 = (lo - origin[axis]) * safe_inverse[axis];
-                    auto t1 = (hi - origin[axis]) * safe_inverse[axis];
-                    UInt4 slab_valid = lane_mask(lo <= make_float4(origin[axis])) &
-                        lane_mask(hi >= make_float4(origin[axis]));
-                    valid &= select(make_uint4(1u), slab_valid, make_bool4(parallel[axis]));
-                    near_t = max(near_t, select(min(t0, t1), make_float4(0.f), make_bool4(parallel[axis])));
-                    end_t = min(end_t, select(max(t0, t1), make_float4(best), make_bool4(parallel[axis])));
+                    auto lo = make_float4(base[axis]) + cast<float4>(bits & make_uint4(65535u)) * scale[axis];
+                    auto hi = make_float4(base[axis]) + cast<float4>(bits >> 16u) * scale[axis];
+                    if_(parallel[axis], [&] {
+                        valid &= lane_mask(lo <= make_float4(origin[axis])) &
+                            lane_mask(hi >= make_float4(origin[axis]));
+                    }).else_([&] {
+                        auto t0 = (lo - origin[axis]) * safe_inverse[axis];
+                        auto t1 = (hi - origin[axis]) * safe_inverse[axis];
+                        near_t = max(near_t, min(t0, t1));
+                        end_t = min(end_t, max(t0, t1));
+                    });
                 }
                 valid &= lane_mask(near_t <= end_t);
                 if_(profile, [&] {
