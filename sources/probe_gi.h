@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <chrono>
+#include <atomic>
 #include <luisa/runtime/event.h>
 #include <luisa/backends/ext/native_shader_ext.h>
 
@@ -241,7 +242,7 @@ namespace research
         LightView _sun_view{}, _sky_view{};
         static constexpr U SHADOW_SIZE = 1024u;
         B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut, _sh_partial;
-        S1 _clear, _build_lut;
+        S1 _clear, _build_lut, _fade;
         lcompute::Shader1D<F3, float> _relocate;
         CaptureShader _capture, _raster_capture;
         lcompute::Image<uint32_t> _primary_visibility, _cube_visibility, _sun_map, _sky_map;
@@ -251,7 +252,8 @@ namespace research
         lcompute::Shader1D<U, U, U, U> _filter;
         lcompute::Shader1D<U, U> _expand;
         B4 _bootstrap;
-        lcompute::Shader1D<U, U> _publish;
+        lcompute::Shader1D<U, U, float> _publish;
+        lcompute::Shader1D<U, U> _publish_meta;
         lcompute::Shader1D<U> _project, _reduce_sh;
         MainShader _main, _raster;
         std::array<Slot, probes::PHYSICAL_COUNT> _slots{};
@@ -260,6 +262,8 @@ namespace research
         uint64_t _update_fence = 0u;
         std::chrono::steady_clock::time_point _batch_start{};
         float _batch_ms = 0.f, _work_credit = 1.f;
+        std::atomic<int64_t> _batch_begin_ns{0}, _batch_end_ns{0};
+        U _selection_serial = 0u;
         bool _shadows_ready = false;
         int _active = -1;
         U _stage = 0, _filter_offset = 0, _capture_side = 8u;
@@ -375,6 +379,7 @@ namespace research
                         ite(z == 1, frac.z, 1.f - frac.z);
                     if_((key.w > .5f) & (length(key.xyz() - expected) < step * .01f) &
                         (w > 1e-5f), [&] {
+                        w *= clamp(_metadata->read(slot * 4u + 3u).w, 0.f, 1.f);
                         spatial += w;
                         auto q = _metadata->read(slot * 4u + 1u).xyz() - p;
                         Float facing = clamp(dot(n, q / max(length(q), 1e-6f)) * .5f + .5f,
@@ -408,9 +413,6 @@ namespace research
                         reflected += s / max(w0 + w1, 1e-6f) * blend * attenuation;
                     }
                     remaining -= blend * attenuation;
-                }).else_([&] {
-                    // A populated, fully occluded neighborhood contributes no light.
-                    // Keep the remaining weight for coarser, scene-anchored data.
                 });
             }
             diffuse += make_float3(environment * PI * remaining * .08f);
@@ -424,6 +426,15 @@ namespace research
             using namespace probes;
             _clear = _gpu.compile<1>([&] {
                 _metadata->write(dispatch_id().x * 4u, make_float4(0.f));
+            });
+
+            _fade = _gpu.compile<1>([&] {
+                UInt slot = dispatch_id().x;
+                if_(_metadata->read(slot * 4u).w > .5f, [&] {
+                    Float4 bounds = _metadata->read(slot * 4u + 3u);
+                    bounds.w = min(1.f, bounds.w + .12f);
+                    _metadata->write(slot * 4u + 3u, bounds);
+                });
             });
 
             _build_lut = _gpu.compile<1>([&] {
@@ -551,15 +562,33 @@ namespace research
                 _scratch_sh->write(j, make_float4(sum.xyz() * (4.f * PI * band / max(sum.w, 1e-8f)), 0.f));
             });
 
-            _publish = _gpu.compile<1>([&](UInt slot, UInt side) {
+            _publish = _gpu.compile<1>([&](UInt slot, UInt side, Float blend) {
                 UInt i = dispatch_id().x;
                 _atlas->write(atlas_base(slot) + i, _scratch->read(i));
                 if_(i < 9u, [&] {
-                    _coefficients->write(slot * 9u + i, _scratch_sh->read(i));
+                    Float4 value = _scratch_sh->read(i);
+                    auto key = _scratch_meta->read(0u);
+                    auto old = _metadata->read(slot * 4u);
+                    if_((key.w > .5f) & (old.w > .5f) &
+                        (length(key.xyz() - old.xyz()) < _scratch_meta->read(1u).w * .01f), [&] {
+                        auto previous = _coefficients->read(slot * 9u + i);
+                        value = previous + (value - previous) * blend;
+                    });
+                    _coefficients->write(slot * 9u + i, value);
                 });
-                if_(i == 0u, [&] {
+            });
+
+            // Publish metadata separately: no workgroup can observe a new key
+            // before the radiance and irradiance writes have finished.
+            _publish_meta = _gpu.compile<1>([&](UInt slot, UInt side) {
                     auto key = _scratch_meta->read(0u);
                     auto p = _scratch_meta->read(1u);
+                    auto previous = _metadata->read(slot * 4u);
+                    Float confidence = .12f;
+                    if_((previous.w > .5f) & (key.w > .5f) &
+                        (length(previous.xyz() - key.xyz()) < p.w * .01f), [&] {
+                        confidence = _metadata->read(slot * 4u + 3u).w;
+                    });
                     Float3 lo = p.xyz(), hi = p.xyz();
                     for (U a = 0; a < 3u; ++a)
                     {
@@ -572,8 +601,7 @@ namespace research
                     _metadata->write(slot * 4u, key);
                     _metadata->write(slot * 4u + 1u, p);
                     _metadata->write(slot * 4u + 2u, make_float4(lo, 0.f));
-                    _metadata->write(slot * 4u + 3u, make_float4(hi, 0.f));
-                });
+                    _metadata->write(slot * 4u + 3u, make_float4(hi, confidence));
             });
 
             _main = make_main(nullptr);
@@ -1001,6 +1029,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             int chosen = -1;
             bool quick = false;
             U coarse = coarse_probes();
+            bool global_turn = coarse < CASCADE && (++_selection_serial % 3u == 0u);
             for (U i = 0; i < COUNT; ++i)
             {
                 int current = resident(i);
@@ -1016,7 +1045,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 {
                     // Establish nearby lighting immediately while reserving enough
                     // work for a complete global fallback independent of movement.
-                    if (c == 2u) score -= coarse < 8u ? 5.f : 2.f;
+                    if (c == 2u)
+                    {
+                        score = std::min(score, 20.f) - (coarse < 8u ? 5.f : 2.f);
+                        if (global_turn) score -= 10000.f;
+                    }
                     if (c == 0u) score -= 3.f;
                     score -= 100.f;
                 }
@@ -1127,12 +1160,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             // A complete cube, visibility data, irradiance and all mip levels
             // become visible together. The previous bank remains readable.
-            stream << _publish(i, side).dispatch(8u * side * side - 2u);
+            float blend = _slots[i].quality == 1u ? .8f : .45f;
+            stream << _publish(i, side, blend).dispatch(8u * side * side - 2u)
+                << _publish_meta(i, side).dispatch(1u);
             auto &slot = _slots[i];
             slot.ready = true; slot.published = slot.wanted; slot.stamp = _clock;
             slot.quality = _quick ? 1u : 2u;
             _active = -1; _stage = 0; _filter_offset = 0;
             return .2f;
+        }
+
+        static int64_t now_ns()
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
         }
 
         void update(lcompute::Stream &stream, const Frame &frame)
@@ -1147,10 +1188,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     _work_credit = std::max(.25f, _work_credit * .8f);
                     return;
                 }
-                _batch_ms = std::chrono::duration<float, std::milli>(
-                    std::chrono::steady_clock::now() - _batch_start).count();
+                auto begin = _batch_begin_ns.load(std::memory_order_acquire);
+                auto end = _batch_end_ns.load(std::memory_order_acquire);
+                if (begin > 0 && end > begin)
+                {
+                    _batch_ms = float(end - begin) * 1e-6f;
+                    float ratio = std::clamp(frame.probe_budget_ms / std::max(_batch_ms, .1f), .5f, 1.3f);
+                    _work_credit = std::clamp(_work_credit * (.75f + .25f * ratio), .25f, 4.f);
+                }
+                else
+                {
+                    _batch_ms = std::chrono::duration<float, std::milli>(
+                        std::chrono::steady_clock::now() - _batch_start).count();
+                }
                 _update_fence = 0u;
-                _work_credit = std::min(4.f, _work_credit + .15f);
             }
             shadows(stream);
             if (!_initialized)
@@ -1168,20 +1219,32 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // The budget is an adaptive work estimate, not a blocking GPU timer.
             // Backpressure guarantees at most one outstanding update batch.
             float credit = std::clamp(frame.probe_budget_ms * _work_credit, .25f, 12.f);
-            if (ready_probes() < 12u) credit = std::max(credit, 3.5f);
+            if (ready_probes() < 12u)
+                credit = std::max(credit, std::min(3.5f, frame.probe_budget_ms * 1.2f));
             U operations = 0u;
+            if (!select(frame)) return;
             _batch_start = std::chrono::steady_clock::now();
+            _batch_begin_ns.store(0, std::memory_order_relaxed);
+            _batch_end_ns.store(0, std::memory_order_relaxed);
+            stream << luisa::move_only_function<void()>{[this] {
+                _batch_begin_ns.store(now_ns(), std::memory_order_release);
+            }};
             while (operations < 32u && credit > 0.f && select(frame))
             {
+                bool expensive = !_quick && _stage >= 1u && _stage <= 6u &&
+                    frame.raster_capture && bool(_static_raster);
                 credit -= advance(stream, frame);
                 ++operations;
+                // Full scene raster captures are indivisible. Never schedule
+                // two such draws in one update batch.
+                if (expensive) break;
             }
-            if (operations)
-            {
-                auto signal = _update_event.signal();
-                _update_fence = signal.fence;
-                stream << signal;
-            }
+            stream << luisa::move_only_function<void()>{[this] {
+                _batch_end_ns.store(now_ns(), std::memory_order_release);
+            }};
+            auto signal = _update_event.signal();
+            _update_fence = signal.fence;
+            stream << std::move(signal);
         }
 
     public:
@@ -1238,7 +1301,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
-            if (!frame.geometry_only) update(stream, frame);
+            if (!frame.geometry_only)
+            {
+                update(stream, frame);
+                if (_initialized) stream << _fade().dispatch(probes::PHYSICAL_COUNT);
+            }
             bool raster = frame.raster && _static_raster && _raster;
             if (raster)
             {
