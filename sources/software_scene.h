@@ -37,6 +37,9 @@ namespace research
         lcompute::Buffer<luisa::uint4> children, compact_nodes;
         lcompute::Buffer<uint32_t> compact_leaves;
         uint32_t compact_count = 0u;
+        static constexpr uint32_t voxel_dim = 48u, voxel_capacity = 16u, voxel_stride = voxel_capacity + 1u;
+        lcompute::Buffer<uint32_t> voxel_cells;
+        V voxel_origin{}, voxel_step{};
         lcompute::Buffer<uint32_t> material_ids;
         lcompute::Buffer<luisa::uint2> parents;
         lcompute::Buffer<luisa::uint2> light_alias;
@@ -298,6 +301,42 @@ namespace research
             wide8(wide8, 0u, 0u);
             compact_count = uint32_t(compact.size() / 5u);
 
+            // Conservative bounded triangle grid. A cell with too many
+            // triangles is marked for exact BVH fallback, never truncated.
+            std::vector<uint32_t> voxels(size_t(voxel_dim) * voxel_dim * voxel_dim * voxel_stride, 0u);
+            for (int a = 0; a < 3; ++a)
+            {
+                double pad = std::max(1e-6, (std::abs(double(geometry.lo[a])) +
+                    std::abs(double(geometry.hi[a]))) * 3.814697265625e-6);
+                voxel_origin[a] = std::nextafter(float(double(geometry.lo[a]) - pad), -INFINITY);
+                voxel_step[a] = std::nextafter(float((double(geometry.hi[a]) + pad -
+                    double(voxel_origin[a])) / voxel_dim), INFINITY);
+            }
+            for (uint32_t i = 0u; i < primitives.size(); ++i)
+            {
+                int lo[3], hi[3];
+                for (int a = 0; a < 3; ++a)
+                {
+                    double p = (double(primitives[i].bounds.lo[a]) - voxel_origin[a]) / voxel_step[a];
+                    double q = (double(primitives[i].bounds.hi[a]) - voxel_origin[a]) / voxel_step[a];
+                    // Expand in cell coordinates to include shared boundaries.
+                    lo[a] = std::clamp(int(std::floor(p - 1e-3)), 0, int(voxel_dim) - 1);
+                    hi[a] = std::clamp(int(std::floor(q + 1e-3)), 0, int(voxel_dim) - 1);
+                }
+                for (int z = lo[2]; z <= hi[2]; ++z)
+                    for (int y = lo[1]; y <= hi[1]; ++y)
+                        for (int x = lo[0]; x <= hi[0]; ++x)
+                        {
+                            size_t offset = (size_t(x) + size_t(y) * voxel_dim +
+                                size_t(z) * voxel_dim * voxel_dim) * voxel_stride;
+                            uint32_t count = voxels[offset];
+                            if (count == invalid) continue;
+                            if (count == voxel_capacity) { voxels[offset] = invalid; continue; }
+                            voxels[offset + 1u + count] = i;
+                            voxels[offset] = count + 1u;
+                        }
+            }
+
             // Vose alias table. Store actual per-triangle selection probability
             // independently so that both light sampling and emitter-hit MIS agree.
             light_count = uint32_t(emitters.size());
@@ -422,6 +461,7 @@ namespace research
             children = gpu.create_buffer<luisa::uint4>(c.size());
             compact_nodes = gpu.create_buffer<luisa::uint4>(compact.size());
             compact_leaves = gpu.create_buffer<uint32_t>(leaf_refs.size());
+            voxel_cells = gpu.create_buffer<uint32_t>(voxels.size());
             parents = gpu.create_buffer<luisa::uint2>(p.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
@@ -432,11 +472,12 @@ namespace research
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + spatial.size() * sizeof(luisa::uint4) +
                 emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
-                leaf_refs.size() * sizeof(uint32_t);
+                (leaf_refs.size() + voxels.size()) * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << compact_nodes.copy_from(compact.data()) << compact_leaves.copy_from(leaf_refs.data())
+                << voxel_cells.copy_from(voxels.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
                 << directions.copy_from(sobol_table.data()) << spatial_alias.copy_from(spatial.data())
                 << emitter_indices.copy_from(emitter_map.data())
