@@ -199,7 +199,8 @@ namespace renderer
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
     static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
-    static bool FAST_RAW = true;
+    static bool FAST_RAW = true, PRIMARY_BEAMS = true;
+    static int SAMPLE_GROUP_LIMIT = 4;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -288,6 +289,19 @@ namespace renderer
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Fast raw kernel (3 bounces)", &FAST_RAW))
                 COMPARISON.measured = false;
+            if (FAST_RAW)
+            {
+                if (ImGui::Checkbox("Primary beam cache", &PRIMARY_BEAMS))
+                    COMPARISON.measured = false;
+                const char *group_names[] = {"1", "2", "4", "8", "16"};
+                int group = SAMPLE_GROUP_LIMIT == 16 ? 4 : SAMPLE_GROUP_LIMIT == 8 ? 3 :
+                    SAMPLE_GROUP_LIMIT == 4 ? 2 : SAMPLE_GROUP_LIMIT == 2 ? 1 : 0;
+                if (ImGui::Combo("Sample group limit", &group, group_names, 5))
+                {
+                    SAMPLE_GROUP_LIMIT = 1 << group;
+                    COMPARISON.measured = false;
+                }
+            }
             if (ImGui::Checkbox("Solid-angle emitter sampling", &SOLID_ANGLE))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Environment NEE", &ENVIRONMENT_NEE))
@@ -374,7 +388,8 @@ namespace renderer
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
             static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
-            HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW
+            HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW,
+            PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT)
         };
     }
 
@@ -528,6 +543,9 @@ namespace renderer
                     {
                         auto ms = experiment.algorithm->pass_times();
                         ImGui::Text("Trace %.2f | filter %.2f | compose %.2f ms", ms[0], ms[1], ms[2]);
+                        if (FAST_RAW && PRIMARY_BEAMS)
+                            ImGui::Text("Primary beam rebuild %.2f ms | %u px tiles",
+                                experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
                         if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
                     }
                     if (PROFILE_RAYS && experiment.valid)
