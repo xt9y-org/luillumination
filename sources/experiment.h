@@ -201,7 +201,7 @@ namespace research
                     if (frame.profile_time) stream.synchronize();
                     auto start = std::chrono::steady_clock::now();
                     stream << build_cache(frame.position, frame.forward, frame.right, frame.up,
-                        frame.tan_half_fov, output.size().x, output.size().y, tile_size).dispatch(tile_width, tile_height);
+                        frame.tan_half_fov, output.size().x, output.size().y, tile_size, luisa::make_uint2(0u), tile_width).dispatch(tile_width, tile_height);
                     cache_revision = frame.revision;
                     if (frame.profile_time)
                     {
@@ -251,7 +251,7 @@ namespace research
                     if (frame.profile_time) stream.synchronize();
                     auto start = std::chrono::steady_clock::now();
                     stream << build_cache(frame.position, frame.forward, frame.right, frame.up,
-                        frame.tan_half_fov, size.x, size.y, tile_size).dispatch(tile_width, tile_height);
+                        frame.tan_half_fov, size.x, size.y, tile_size, luisa::make_uint2(0u), tile_width).dispatch(tile_width, tile_height);
                     cache_revision = frame.revision;
                     if (frame.profile_time)
                     {
