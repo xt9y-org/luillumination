@@ -169,9 +169,11 @@ namespace research
         const GpuScene &_scene;
         B4 _atlas,_scratch,_source,_metadata,_lut;
         B4 _geometry_atlas,_geometry_scratch,_direct_atlas,_indirect_atlas;
-        B4 _surface_atlas,_surface_normal,_direct_raw,_indirect_raw;
+        B4 _surface_atlas,_surface_normal,_direct_raw,_indirect_raw,_direct_paths,_indirect_paths;
         lcompute::Buffer<U> _id_atlas,_id_scratch,_surface_ids,_gi_valid,_lit_valid;
-        lcompute::Shader1D<U,F3,U,U,U,float> _bake_paths;
+        lcompute::Shader1D<U,F3,U> _bake_surface;
+        lcompute::Shader1D<U,F3,U,U,float> _bake_paths;
+        S1 _reduce_paths;
         lcompute::Shader1D<U> _filter_surface;
         lcompute::Shader1D<U,float> _specular_source;
         lcompute::Shader1D<U> _publish_geometry,_publish,_mark_gi,_mark_lit;
@@ -203,7 +205,7 @@ namespace research
         std::array<Probe, probes::COUNT> _probes{};
         Probe _pending{};
         U _active=0u,_face=0u,_level=1u,_offset=0u,_source_level=1u;
-        U _gi_bounces=3u,_stage=0u,_sample=0u;
+        U _gi_bounces=3u,_stage=0u;
         bool _geometry_dirty=true;
         std::array<bool,probes::COUNT> _auto_attempted{},_gi_ready{},_needs_refresh{};
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
@@ -212,7 +214,7 @@ namespace research
         bool _capture_materials = false;
         bool _capture_raster = false;
 
-        enum Stage : U { Idle,Setup,Capture,PublishGeometry,PathBake,SurfaceFilter,PublishGI,
+        enum Stage : U { Idle,Setup,Capture,PublishGeometry,SurfaceHits,PathBake,SurfaceFilter,PublishGI,
             LitSource,LitMips,LitGGX,Primary,Fallback,Shade,StageCount };
         struct Feedback {
             std::atomic<bool> pending{false};
@@ -233,7 +235,7 @@ namespace research
         U batch(Stage stage,U remaining,U initial)
         {
             if(!_batch[stage])_batch[stage]=initial;
-            U low=stage==PathBake?32u:2048u,high=stage==PathBake?8192u:65536u;
+            U low=stage==PathBake?1024u:2048u,high=stage==PathBake?16384u:65536u;
             return std::min(remaining,std::clamp(_batch[stage],low,high));
         }
         void record(Stage stage,double ms,U count)
@@ -241,7 +243,7 @@ namespace research
             _timings[stage]=ms;
             if(!count)return;
             double ratio=std::clamp(double(_budget_ms)/std::max(ms,.1),.25,2.0);
-            U low=stage==PathBake?32u:2048u,high=stage==PathBake?8192u:65536u;
+            U low=stage==PathBake?1024u:2048u,high=stage==PathBake?16384u:65536u;
             _batch[stage]=std::clamp(U(double(count)*ratio),low,high);
         }
         void pace_update(lcompute::Stream &stream, const Frame &frame)
@@ -471,48 +473,48 @@ namespace research
             // A cube texel is a real first surface hit. Trace the same
             // diffuse paths, NEE and MIS as the reference from that hit.
             // No ray ever uses cube depth as a substitute for visibility.
-            _bake_paths=_gpu.compile<1>([&](UInt slot,Float3 center,UInt start,UInt spp,UInt depth,Float environment){
+            _bake_surface=_gpu.compile<1>([&](UInt slot,Float3 center,UInt start){
                 UInt i=start+dispatch_id().x;
-                UInt face=i/(CACHE_SIDE*CACHE_SIDE),q=i%(CACHE_SIDE*CACHE_SIDE);
-                constexpr U step=SIDE/CACHE_SIDE;
-                UInt x=(q%CACHE_SIDE)*step+step/2u,y=(q/CACHE_SIDE)*step+step/2u;
-                UInt raw=face*SIDE*SIDE+y*SIDE+x,index=slot*CAPTURE_TEXELS+raw;
-                auto d=raw_direction(raw);
-                UInt id=INVALID;Float t=1e30f;
-                if_(spp==0u,[&]{
-                    auto hit=reference_trace(_scene,center,d,1e30f);
-                    id=hit.second;t=hit.first;
-                }).else_([&]{
-                    id=_surface_ids->read(slot*CACHE_TEXELS+i);
-                    t=_surface_atlas->read(slot*CACHE_TEXELS+i).w;
+                auto d=cache_direction(i);
+                auto hit=reference_trace(_scene,center,d,1e30f);
+                UInt id=hit.second;Float t=hit.first;
+                Float4 p=make_float4(0.f),n=make_float4(0.f);
+                if_(id!=INVALID,[&]{
+                    p=make_float4(center+d*t,t);
+                    n=make_float4(face_normal(id,d),1.f);
                 });
+                UInt index=slot*CACHE_TEXELS+i;
+                _surface_ids->write(index,id);
+                _surface_atlas->write(index,p);
+                _surface_normal->write(index,n);
+            });
+            // Every path is independent. The fixed sample set is reduced
+            // once; no sequential per-SPP full-cube scheduling barriers.
+            _bake_paths=_gpu.compile<1>([&](UInt slot,Float3 center,UInt start,UInt depth,Float environment){
+                UInt job=start+dispatch_id().x,i=job/CACHE_SPP,spp=job%CACHE_SPP;
+                UInt index=slot*CACHE_TEXELS+i;
+                UInt id=_surface_ids->read(index);
                 Float3 direct=make_float3(0.f),indirect=make_float3(0.f);
                 if_(id!=INVALID,[&]{
-                    if_(spp==0u,[&]{
-                        auto p=center+d*t;
-                        auto n=face_normal(id,d);
-                        _surface_atlas->write(slot*CACHE_TEXELS+i,make_float4(p,t));
-                        _surface_normal->write(slot*CACHE_TEXELS+i,make_float4(n,1.f));
-                        _surface_ids->write(slot*CACHE_TEXELS+i,id);
-                    });
+                    Float t=_surface_atlas->read(index).w;
+                    auto d=cache_direction(i);
                     UInt seed=(i+1u)*0x9e3779b9u^(spp+1u)*0x85ebca6bu^(slot+1u)*0xc2b2ae35u;
                     auto light=reference_path(_scene,center,d,t,id,depth,environment,seed,true);
                     direct=safe_radiance(light.direct,make_float3(0.f));
                     indirect=safe_radiance(light.indirect,make_float3(0.f));
-                }).else_([&]{
-                    if_(spp==0u,[&]{
-                        _surface_atlas->write(slot*CACHE_TEXELS+i,make_float4(0.f));
-                        _surface_normal->write(slot*CACHE_TEXELS+i,make_float4(0.f));
-                        _surface_ids->write(slot*CACHE_TEXELS+i,INVALID);
-                    });
                 });
-                if_(spp>0u,[&]{
-                    auto a=_direct_raw->read(i).xyz(),b=_indirect_raw->read(i).xyz();
-                    direct=a+(direct-a)/cast<float>(spp+1u);
-                    indirect=b+(indirect-b)/cast<float>(spp+1u);
-                });
-                _direct_raw->write(i,make_float4(direct,1.f));
-                _indirect_raw->write(i,make_float4(indirect,1.f));
+                _direct_paths->write(job,make_float4(direct,1.f));
+                _indirect_paths->write(job,make_float4(indirect,1.f));
+            });
+            _reduce_paths=_gpu.compile<1>([&]{
+                UInt i=dispatch_id().x;
+                Float3 direct=make_float3(0.f),indirect=make_float3(0.f);
+                for(auto sample:dynamic_range(CACHE_SPP)){
+                    UInt j=i*CACHE_SPP+sample;
+                    direct+=_direct_paths->read(j).xyz();indirect+=_indirect_paths->read(j).xyz();
+                }
+                _direct_raw->write(i,make_float4(direct/float(CACHE_SPP),1.f));
+                _indirect_raw->write(i,make_float4(indirect/float(CACHE_SPP),1.f));
             });
             // Fixed spatial filter, not temporal accumulation. Do not mix
             // different surfaces even when they are adjacent in cube UV.
@@ -576,6 +578,15 @@ namespace research
             UInt j=i%(SIDE*SIDE);
             return direction(i/(SIDE*SIDE),(cast<float>(j%SIDE)+.5f)*2.f/float(SIDE)-1.f,
                 (cast<float>(j/SIDE)+.5f)*2.f/float(SIDE)-1.f);
+        }
+        static lcompute::Float3 cache_direction(lcompute::UInt i)
+        {
+            using namespace lcompute;using namespace probes;
+            // Exact center of the chosen high-resolution capture texel.
+            UInt face=i/(CACHE_SIDE*CACHE_SIDE),q=i%(CACHE_SIDE*CACHE_SIDE);
+            constexpr U step=SIDE/CACHE_SIDE;
+            UInt x=(q%CACHE_SIDE)*step+step/2u,y=(q/CACHE_SIDE)*step+step/2u;
+            return raw_direction(face*SIDE*SIDE+y*SIDE+x);
         }
         static lcompute::UInt raw_index(lcompute::Float3 d)
         {
@@ -1176,7 +1187,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _face=geometry?0u:6u;_stage=0u;_offset=0u;_source_level=1u;_level=1u;
             _capture_env=frame.environment;_capture_light_env=frame.light_environment;
             _capture_materials=frame.material_colors;_capture_raster=frame.raster_capture;
-            _gi_bounces=std::clamp(frame.gi_bounces,2u,8u);_sample=0u;
+            _gi_bounces=std::clamp(frame.gi_bounces,2u,8u);
             _baking=true;
         }
         void update(lcompute::Stream &stream,const Frame &frame)
@@ -1266,23 +1277,32 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 ++_stage;return;
             }
             if(_stage==1u){
-                U count=batch(PathBake,CACHE_TEXELS-_offset,256u);
-                mark(PathBake,count);
-                stream<<_bake_paths(_active,_pending.origin,_offset,_sample,_gi_bounces,_capture_light_env).dispatch(count);
+                U count=batch(SurfaceHits,CACHE_TEXELS-_offset,4096u);
+                mark(SurfaceHits,count);
+                stream<<_bake_surface(_active,_pending.origin,_offset).dispatch(count);
                 _offset+=count;
-                if(_offset==CACHE_TEXELS){_offset=0u;++_sample;if(_sample==CACHE_SPP)++_stage;}
+                if(_offset==CACHE_TEXELS){_offset=0u;++_stage;}
                 return;
             }
             if(_stage==2u){
-                mark(SurfaceFilter);
-                stream<<_filter_surface(_active).dispatch(CACHE_TEXELS);
-                ++_stage;return;
+                constexpr U total=CACHE_TEXELS*CACHE_SPP;
+                U count=batch(PathBake,total-_offset,4096u);
+                mark(PathBake,count);
+                stream<<_bake_paths(_active,_pending.origin,_offset,_gi_bounces,_capture_light_env).dispatch(count);
+                _offset+=count;
+                if(_offset==total){_offset=0u;++_stage;}
+                return;
             }
             if(_stage==3u){
+                mark(SurfaceFilter);
+                stream<<_reduce_paths().dispatch(CACHE_TEXELS)<<_filter_surface(_active).dispatch(CACHE_TEXELS);
+                ++_stage;return;
+            }
+            if(_stage==4u){
                 mark(PublishGI);stream<<_mark_gi(_active).dispatch(1u);
                 _gi_ready[_active]=true;++_cache_revision;++_stage;return;
             }
-            if(_stage==4u){
+            if(_stage==5u){
                 mark(LitSource);stream<<_specular_source(_active,_capture_light_env).dispatch(CAPTURE_TEXELS);
                 ++_stage;return;
             }
@@ -1319,6 +1339,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _surface_normal=gpu.create_buffer<F4>(COUNT*CACHE_TEXELS);
             _surface_ids=gpu.create_buffer<U>(COUNT*CACHE_TEXELS);
             _direct_raw=gpu.create_buffer<F4>(CACHE_TEXELS);_indirect_raw=gpu.create_buffer<F4>(CACHE_TEXELS);
+            _direct_paths=gpu.create_buffer<F4>(CACHE_TEXELS*CACHE_SPP);_indirect_paths=gpu.create_buffer<F4>(CACHE_TEXELS*CACHE_SPP);
             _resolution=resolution;
             _fallback_size=luisa::make_uint2((resolution.x+FALLBACK_SCALE-1u)/FALLBACK_SCALE,
                 (resolution.y+FALLBACK_SCALE-1u)/FALLBACK_SCALE);
@@ -1353,12 +1374,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             if(!_baking)return 1.f;
             if(_face<6u)return float(_face)/6.f;
-            if(_stage==1u)return (float(_sample)+float(_offset)/float(CACHE_TEXELS))/float(CACHE_SPP);
-            if(_stage>=5u&&_level<LEVELS){
+            if(_stage==1u)return float(_offset)/float(CACHE_TEXELS);
+            if(_stage==2u)return float(_offset)/float(CACHE_TEXELS*CACHE_SPP);
+            if(_stage>=6u&&_level<LEVELS){
                 U w=SIDE>>_level;
                 return (float(_level-1u)+float(_offset)/float(6u*w*w))/float(LEVELS-1u);
             }
-            return float(std::min(_stage,5u))/5.f;
+            return float(std::min(_stage,6u))/6.f;
         }
         U active_probe() const override{return _active;}
         U timing_count() const override { return StageCount - 1u; }
@@ -1366,7 +1388,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         double timing_ms(U index) const override { return index + 1u < StageCount ? _timings[index + 1u] : 0.0; }
         static const char *stage_name(Stage stage)
         {
-            static constexpr const char *names[]={"Idle","Setup","Cube visibility","Publish geometry","Reference path samples",
+            static constexpr const char *names[]={"Idle","Setup","Cube visibility","Publish geometry","Exact surface hits","Reference path samples",
                 "Surface-aware filtering","Publish GI","Reflection source","Radiance mips","GGX","Primary raster",
                 "Uncovered receiver paths","Screen shading"};
             return U(stage)<StageCount?names[U(stage)]:"Unknown";
