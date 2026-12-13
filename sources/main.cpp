@@ -9,6 +9,7 @@
 #include <imgui.h>
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -126,8 +127,8 @@ namespace init
         STREAM = GPU.create_stream(lcompute::StreamTag::GRAPHICS);
 
         RESOLUTION = luisa::make_uint2(
-            env_uint("LUILLUMINATION_WIDTH", 640u, 16u, 3840u),
-            env_uint("LUILLUMINATION_HEIGHT", 360u, 16u, 2160u)
+            env_uint("LUILLUMINATION_WIDTH", 1280u, 16u, 3840u),
+            env_uint("LUILLUMINATION_HEIGHT", 720u, 16u, 2160u)
         );
     }
 
@@ -192,26 +193,27 @@ namespace renderer
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
     static bool SELF_CHECK = false;
+    static bool SHOW_REFERENCE = false, MATERIAL_COLORS = false;
     static bool SHOW_NANITE = false;
     static bool RASTER = true;
     static bool RASTER_CAPTURE = false;
     static bool PARALLAX = true;
-    static bool ROUGHNESS_OVERRIDE = false, ASSIGN_ALL = false;
+    static bool ROUGHNESS_OVERRIDE = true, ASSIGN_ALL = false;
     static int REFLECTION_MESH = 0;
     static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
     static int REFLECTION_MODE = 0, REFLECTION_SLOT = 0;
-    static float REFLECTION_ROUGHNESS = .15f;
+    static float REFLECTION_ROUGHNESS = 0.f;
     static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
     static float BOX_MIN[4][3]{}, BOX_MAX[4][3]{};
     static bool BOX_INITIALIZED = false;
     static bool RASTER_FRAME = false;
-    static float REFLECTIVITY = .75f;
+    static float REFLECTIVITY = .8f;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
     static float EXPOSURE = 0.0f;
     static float ERROR_GAIN = 2.0f;
-    static float ENVIRONMENT = .3f;
-    static float SUN = 2.f;
+    static float ENVIRONMENT = .025f;
+    static luisa::float3 INITIAL_PROBE{};
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -246,40 +248,20 @@ namespace renderer
 
     static void controls()
     {
-        ImGui::SetNextWindowPos({5, 345}, ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize({400, 370}, ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Research controls"))
+        auto display = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos({5, 5}, ImGuiCond_Once);
+        ImGui::SetNextWindowSize({350, std::max(200.f, display.y - 10.f)}, ImGuiCond_Once);
+        if (ImGui::Begin("Reflection controls"))
         {
             ImGui::TextWrapped("%s", init::MODEL_PATH);
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
-                GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
+            ImGui::TextUnformatted("Unlit geometry + cubemap reflections");
+            ImGui::TextUnformatted("No direct lighting, shadows or GI");
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
-            ImGui::Text("Reference: %u SPP | revision %llu",
-                REFERENCE.spp, (unsigned long long)REVISION);
-
-            if (UNSUPPORTED)
-                ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
-
-            ImGui::Checkbox("Pause reference", &REFERENCE.paused);
-            if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
-            {
-                CHECK_SPP = 0;
-                EXPERIMENTS[0]->valid = false;
-                COMPARISON.measured = false;
-            }
-
-            ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
-            ImGui::SliderInt("SPP per frame", &REFERENCE.per_frame, 1, 16);
-
-            bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
-            changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
-            ImGui::SliderFloat("Sun intensity", &SUN, 0.f, 8.f);
-            changed |= ImGui::Button("Reset reference and experiment");
-            if (changed) reset();
-
+            ImGui::Checkbox("Use imported material colors", &MATERIAL_COLORS);
+            ImGui::SliderFloat("Background", &ENVIRONMENT, 0.f, 1.f);
             if (ImGui::SliderFloat("Scene reflectivity", &REFLECTIVITY, 0.f, 1.f))
                 COMPARISON.measured = false;
             ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
@@ -288,7 +270,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "PBR composite\0Reflections only\0Unlit materials\0Cubemap faces\0");
+                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -318,7 +300,17 @@ namespace renderer
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
-            ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
+            if (ImGui::CollapsingHeader("Reference tools"))
+            {
+                ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
+                ImGui::Checkbox("Pause reference", &REFERENCE.paused);
+                ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
+                ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
+                ImGui::SliderInt("SPP per frame", &REFERENCE.per_frame, 1, 16);
+                ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
+                ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
+                if (ImGui::Button("Reset reference")) reset();
+            }
             ImGui::Checkbox("Nanite geometry preview", &SHOW_NANITE);
 
             if (ImGui::SliderFloat("Nanite LOD", &LOD, .5f, 16.f) && init::NANITE && init::NANITE->renderer)
@@ -359,11 +351,11 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER, RASTER_CAPTURE, SUN, REFLECTION_ROUGHNESS, PARALLAX,
+            REFLECTIVITY, RASTER, RASTER_CAPTURE, MATERIAL_COLORS, REFLECTION_ROUGHNESS, PARALLAX,
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE
         };
     }
 
@@ -387,7 +379,7 @@ namespace renderer
     static void path_trace(
         lcompute::Image<float> &image, uint32_t &spp, uint32_t seed, double &milliseconds)
     {
-        if (REFERENCE.paused || spp >= static_cast<uint32_t>(REFERENCE.target))
+        if (!SHOW_REFERENCE || REFERENCE.paused || spp >= static_cast<uint32_t>(REFERENCE.target))
             return;
 
         auto input = frame(seed);
@@ -511,14 +503,23 @@ namespace renderer
 
         for (size_t i = 0; i < EXPERIMENTS.size(); ++i)
         {
-            if (i == 0 && !SELF_CHECK) continue;
+            if (i == 0 && (!SHOW_REFERENCE || !SELF_CHECK)) continue;
 
             auto &experiment = *EXPERIMENTS[i];
             auto &shader = experiment.shader;
 
-            ImGui::SetNextWindowPos(i == 1 ? ImVec2(630, 5) : ImVec2(430, 355),
-                ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize({620, 335}, ImGuiCond_FirstUseEver);
+            auto display = ImGui::GetIO().DisplaySize;
+            if (i == 1)
+            {
+                ImGui::SetNextWindowPos({360, 5}, ImGuiCond_Once);
+                ImGui::SetNextWindowSize({std::max(320.f, display.x - 365.f),
+                    std::max(200.f, display.y - 10.f)}, ImGuiCond_Once);
+            }
+            else
+            {
+                ImGui::SetNextWindowPos({430, 355}, ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize({620, 335}, ImGuiCond_FirstUseEver);
+            }
 
             bool opened = ImGui::Begin(shader.name);
             CAMERA_HOVERED |= ImGui::IsWindowHovered();
@@ -625,6 +626,33 @@ namespace init
         }
 
         ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
+        auto &camera = *::renderer::CAMERA;
+        auto &geometry = *::renderer::GEOMETRY;
+        ::renderer::INITIAL_PROBE = (geometry.scene_min + geometry.scene_max) * .5f;
+        std::string path = MODEL_PATH;
+        std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
+            return char(std::tolower(c));
+        });
+        const auto start = luisa::make_float3(10.481f, 1.821f, -.126f);
+        bool inside = true;
+        for (int a = 0; a < 3; ++a)
+            inside &= start[a] > geometry.scene_min[a] && start[a] < geometry.scene_max[a];
+        if (path.find("sponza") != std::string::npos && inside)
+        {
+            camera.pos = start;
+            camera.yaw = -1.556f;
+            camera.pitch = .09f;
+            ::renderer::INITIAL_PROBE.y = start.y;
+            ::renderer::INITIAL_PROBE.z = start.z;
+        }
+        // Initialize before the first controls frame, not after user edits.
+        for (int slot = 0; slot < 4; ++slot)
+            for (int a = 0; a < 3; ++a)
+            {
+                ::renderer::BOX_MIN[slot][a] = geometry.scene_min[a] - geometry.extent * .025f;
+                ::renderer::BOX_MAX[slot][a] = geometry.scene_max[a] + geometry.extent * .025f;
+            }
+        ::renderer::BOX_INITIALIZED = true;
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
     }
 
@@ -671,7 +699,12 @@ namespace init
 
             experiment->shader = shader<lcompute::Image<float>, float>(
                 experiment->name.c_str(), [](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
-                    research::display(image, source, exposure);
+                    // The reflection test is an unlit display, matching the geometry preview.
+                    using namespace lcompute;
+                    auto xy = dispatch_id().xy();
+                    auto rgb = research::safe_radiance(source.read(xy).xyz(), make_float3(0.f));
+                    image.write(xy, make_float4(clamp(rgb * exp2(exposure),
+                        make_float3(0.f), make_float3(1.f)), 1.f));
                 }
             );
 
@@ -769,9 +802,9 @@ namespace renderer
     static void imgui()
     {
         CAMERA_HOVERED = false;
-        reference();
+        if (SHOW_REFERENCE) reference();
         experiments();
-        error();
+        if (SHOW_REFERENCE) error();
         nanite();
         if (RASTER_FRAME && FRAME % 4u == 0u)
             model::check(nanite_service(init::NANITE->renderer));
