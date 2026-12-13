@@ -663,7 +663,7 @@ namespace research
                     UInt root = quadrant + 1u, node = root, visits = 0u;
                     loop([&] {
                         if_((node >= GI_FACE_NODES) | (visits >= budget), [&] { break_(); });
-                        ++visits;
+                        visits += 1u;
                         UInt local = face * GI_FACE_NODES + node;
                         UInt index = local;
                         if (!scratch) index = source_slot * GI_NODES + local;
@@ -713,7 +713,7 @@ namespace research
                             });
                             loop([&] {
                                 if_(node == root, [&] { node = GI_FACE_NODES; break_(); });
-                                if_((node & 3u) != 0u, [&] { ++node; break_(); });
+                                if_((node & 3u) != 0u, [&] { node += 1u; break_(); });
                                 node = (node - 1u) / 4u;
                             });
                         });
