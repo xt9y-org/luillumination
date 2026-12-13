@@ -57,7 +57,9 @@ namespace research
         lcompute::Buffer<uint32_t> compact_leaves;
         uint32_t compact_count = 0u;
         static constexpr uint32_t voxel_dim = 48u, voxel_capacity = 16u, voxel_stride = voxel_capacity + 1u;
-        lcompute::Buffer<uint32_t> voxel_cells;
+        static constexpr uint32_t brick_size = 4u, brick_dim = voxel_dim / brick_size;
+        lcompute::Buffer<uint32_t> voxel_cells, brick_distance;
+        bool distance_skip = true;
         V voxel_origin{}, voxel_step{};
         bool voxel_ready = true;
         lcompute::Buffer<uint32_t> material_ids;
@@ -429,6 +431,50 @@ namespace research
                         }
             }
 
+            // Exact Chebyshev distance to the nearest occupied brick.
+            // Overflow cells count as occupied. A radius (distance - 1)
+            // cube of bricks is empty by construction, including diagonals.
+            const char *skip_option = std::getenv("LUILLUMINATION_VOXEL_SKIP");
+            distance_skip = !(skip_option && skip_option[0] == '0');
+            std::vector<uint32_t> distances(voxel_ready && distance_skip ?
+                brick_dim * brick_dim * brick_dim : 1u, brick_dim);
+            if (voxel_ready && distance_skip)
+            {
+                std::vector<uint32_t> queue;
+                queue.reserve(distances.size());
+                for (uint32_t z = 0u; z < voxel_dim; ++z)
+                    for (uint32_t y = 0u; y < voxel_dim; ++y)
+                        for (uint32_t x = 0u; x < voxel_dim; ++x)
+                        {
+                            size_t cell = (x + y * voxel_dim + z * voxel_dim * voxel_dim) * voxel_stride;
+                            if (!voxels[cell]) continue;
+                            uint32_t brick = x / brick_size + (y / brick_size) * brick_dim +
+                                (z / brick_size) * brick_dim * brick_dim;
+                            if (distances[brick] != 0u)
+                            {
+                                distances[brick] = 0u;
+                                queue.push_back(brick);
+                            }
+                        }
+                for (size_t head = 0u; head < queue.size(); ++head)
+                {
+                    uint32_t b = queue[head], next = distances[b] + 1u;
+                    int x = int(b % brick_dim), y = int((b / brick_dim) % brick_dim);
+                    int z = int(b / (brick_dim * brick_dim));
+                    for (int dz = -1; dz <= 1; ++dz)
+                        for (int dy = -1; dy <= 1; ++dy)
+                            for (int dx = -1; dx <= 1; ++dx)
+                            {
+                                int xx = x + dx, yy = y + dy, zz = z + dz;
+                                if (xx < 0 || yy < 0 || zz < 0 ||
+                                    xx >= int(brick_dim) || yy >= int(brick_dim) || zz >= int(brick_dim)) continue;
+                                uint32_t n = uint32_t(xx + yy * int(brick_dim) + zz * int(brick_dim * brick_dim));
+                                if (distances[n] <= next) continue;
+                                distances[n] = next; queue.push_back(n);
+                            }
+                }
+            }
+
             // Vose alias table. Store actual per-triangle selection probability
             // independently so that both light sampling and emitter-hit MIS agree.
             light_count = uint32_t(emitters.size());
@@ -628,6 +674,7 @@ namespace research
             compact_nodes = gpu.create_buffer<luisa::uint4>(compact.size());
             compact_leaves = gpu.create_buffer<uint32_t>(leaf_refs.size());
             voxel_cells = gpu.create_buffer<uint32_t>(voxels.size());
+            brick_distance = gpu.create_buffer<uint32_t>(distances.size());
             parents = gpu.create_buffer<luisa::uint2>(p.size());
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
@@ -639,13 +686,13 @@ namespace research
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + (spatial.size() + oriented.size()) * sizeof(luisa::uint4) +
                 emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
-                (leaf_refs.size() + voxels.size() + indices.size() + blocks.size()) * sizeof(uint32_t);
+                (leaf_refs.size() + voxels.size() + distances.size() + indices.size() + blocks.size()) * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << vertex_indices.copy_from(indices.data())
                 << vertex_blocks.copy_from(blocks.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << compact_nodes.copy_from(compact.data()) << compact_leaves.copy_from(leaf_refs.data())
-                << voxel_cells.copy_from(voxels.data())
+                << voxel_cells.copy_from(voxels.data()) << brick_distance.copy_from(distances.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
                 << directions.copy_from(sobol_table.data()) << spatial_alias.copy_from(spatial.data())
                 << normal_alias.copy_from(oriented.data())
