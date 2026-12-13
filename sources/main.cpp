@@ -202,13 +202,15 @@ namespace renderer
     static bool ROUGHNESS_OVERRIDE = true, ASSIGN_ALL = false;
     static int REFLECTION_MESH = 0;
     static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
-    static int REFLECTION_MODE = 0, REFLECTION_SLOT = 0;
-    static float REFLECTION_ROUGHNESS = 0.f;
+    static int REFLECTION_MODE = 8, REFLECTION_SLOT = 0;
+    static int GI_BOUNCES = 3;
+    static float GI_INTENSITY = 1.f;
+    static float REFLECTION_ROUGHNESS = .35f;
     static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
     static float BOX_MIN[4][3]{}, BOX_MAX[4][3]{};
     static bool BOX_INITIALIZED = false;
     static bool RASTER_FRAME = false;
-    static float REFLECTIVITY = .8f;
+    static float REFLECTIVITY = .08f;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
     static float EXPOSURE = 0.0f;
@@ -259,8 +261,10 @@ namespace renderer
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Unlit geometry + cubemap reflections");
-            ImGui::TextUnformatted("Direct radiance capture | no diffuse GI");
+            ImGui::TextUnformatted("Cubemap light transport");
+            ImGui::TextUnformatted("Static captures | no screen accumulation");
+            ImGui::SliderFloat("Diffuse GI intensity", &GI_INTENSITY, 0.f, 2.f);
+            ImGui::SliderInt("Diffuse bounces", &GI_BOUNCES, 1, 4);
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
@@ -274,7 +278,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0");
+                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0Cubemap GI + lit reflections\0Diffuse cone GI only\0Area gathering GI only (slow)\0Transport radiance faces\0Cached area GI only\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -299,7 +303,8 @@ namespace renderer
                 auto p = reflection.probe_position(uint32_t(REFLECTION_SLOT));
                 ImGui::Text("Capture origin: %.2f %.2f %.2f", p.x, p.y, p.z);
                 ImGui::Text("Cubemaps: %u / %u | 256 x 256 x 6", reflection.ready_probes(), reflection.capacity_probes());
-                ImGui::TextUnformatted(reflection.baking() ? "Capturing / GGX / direct radiance..." : "Static captures ready");
+                ImGui::Text("GI ready: %u / %u", reflection.ready_gi(), reflection.ready_probes());
+                ImGui::TextUnformatted(reflection.baking() ? "Baking capture / transport / GGX..." : "Static captures ready");
             }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
@@ -359,7 +364,7 @@ namespace renderer
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES)
         };
     }
 
