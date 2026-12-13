@@ -33,6 +33,7 @@ namespace research
         bool auto_coverage = true;
         uint32_t coverage_count = 0u;
         std::array<luisa::float3,3> coverage_origins{};
+        bool trace_uncovered=true;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
