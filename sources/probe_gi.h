@@ -248,7 +248,6 @@ namespace research
         lcompute::Image<uint32_t> _primary_visibility, _cube_visibility, _sun_map, _sky_map;
         lcompute::DepthBuffer _primary_depth, _cube_depth, _sun_depth, _sky_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
-        lcompute::Shader2D<lcompute::Image<uint32_t>> _clear_visibility;
         lcompute::Shader1D<U, U, U, U> _filter;
         lcompute::Shader1D<U, U> _expand;
         B4 _bootstrap;
@@ -767,7 +766,7 @@ void main() {
     if (index < 3u) {
         const vec2 corners[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
         triangle_id = 0xffffffffu;
-        camera_z = uintBitsToFloat(0x7f800000u);
+        camera_z = 1e30;
         gl_Position = vec4(corners[index], camera.forward.w > 0.0 ? 0.999999 : 0.00000000001, 1.0);
         return;
     }
@@ -821,9 +820,6 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 luisa::make_uint2(probes::SIDE), 1u, false, true);
             _primary_depth = _gpu.create_depth_buffer(DepthFormat::D32, resolution);
             _cube_depth = _gpu.create_depth_buffer(DepthFormat::D32, luisa::make_uint2(probes::SIDE));
-            _clear_visibility = _gpu.compile<2>([](ImageUInt image) {
-                image.write(dispatch_id().xy(), make_uint4(probes::INVALID, 0x7f800000u, 0u, 0u));
-            });
             auto shadow_size = luisa::make_uint2(SHADOW_SIZE);
             _sun_map = _gpu.create_image<uint32_t>(PixelStorage::INT2, shadow_size, 1u, false, true);
             _sky_map = _gpu.create_image<uint32_t>(PixelStorage::INT2, shadow_size, 1u, false, true);
@@ -844,8 +840,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 {right.x, right.y, right.z, tan_fov * float(width) / float(height)},
                 {up.x, up.y, up.z, tan_fov}
             };
-            stream << depth.clear(ortho_range > 0.f ? 1.f : 0.f)
-                << _clear_visibility(visibility).dispatch(visibility.size());
+            stream << depth.clear(ortho_range > 0.f ? 1.f : 0.f);
             auto launcher = _static_raster->launcher();
             auto bindings = _static_raster->bindings();
             for (U i = 0; i < bindings.size(); ++i)
