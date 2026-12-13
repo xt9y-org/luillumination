@@ -266,10 +266,9 @@ namespace research
                 std::max(_scene.mesh_count, 1u) - 1u);
             UInt slot = min(_mesh_probes->read(mesh), COUNT - 1u);
             Float3 result = make_float3(environment);
-            if_(_metadata->read(slot * 3u).w > .5f, [&] {
-                result = lookup(slot, p, r, roughness, corrected);
-            });
-            return result;
+            Bool ready = _metadata->read(slot * 3u).w > .5f;
+            if_(ready, [&] { result = lookup(slot, p, r, roughness, corrected); });
+            return std::pair{result, ready};
         }
 
         void compile()
@@ -410,7 +409,7 @@ namespace research
         {
             using namespace lcompute;
             auto r = normalize(d - 2.f * dot(d, n) * n);
-            auto reflected = environment_reflection(triangle, p, r, rough, environment, corrected);
+            auto [reflected, ready] = environment_reflection(triangle, p, r, rough, environment, corrected);
             Float3 f0 = make_float3(1.f);
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
             // The split-sum lookup is a continuous 2D function of NdotV
@@ -430,7 +429,8 @@ namespace research
             // A diagnostic mix, not a lit PBR material: zero means unlit
             // geometry, one means the filtered mirror response.
             auto specular = reflected * clamp(f0 * lut.x + lut.y, make_float3(0.f), make_float3(1.f));
-            auto rgb = color * (1.f - mirror) + specular * mirror;
+            Float weight = ite(ready, mirror, 0.f);
+            auto rgb = color * (1.f - weight) + specular * weight;
             return safe_radiance(ite(mode == 1u, reflected, rgb), color);
         }
 
@@ -732,7 +732,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream << _clear().dispatch(COUNT) << _build_lut().dispatch(64u * 64u)
                     << _assign(0u, 0u, 1u).dispatch(std::max(_scene.mesh_count, 1u));
                 _initialized = true;
-                // One stationary, scene-centred capture. Camera movement never
+                // One stationary, preconfigured interior capture. Camera movement never
                 // invalidates it. Additional local captures are explicitly placed.
                 begin(0u, frame.initial_probe, lo, hi, frame);
             }
