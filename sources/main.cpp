@@ -194,38 +194,10 @@ namespace renderer
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
     static bool SELF_CHECK = false;
-    static bool SHOW_REFERENCE = false, MATERIAL_COLORS = false;
-    static bool SHOW_NANITE = false;
-    static bool RASTER = true;
-    static bool RASTER_CAPTURE = true;
-    static bool BAKE_PAUSED = false;
-    static float BAKE_BUDGET = 3.f;
-    static bool PARALLAX = true;
-    static bool ROUGHNESS_OVERRIDE = true, ASSIGN_ALL = false;
-    static int REFLECTION_MESH = 0;
-    static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
-    static int REFLECTION_MODE = 8, REFLECTION_SLOT = 0;
-    static int GI_BOUNCES = 3;
-    static float GI_INTENSITY = 1.f;
-    static float REFLECTION_ROUGHNESS = .35f;
-    static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
-    static float BOX_MIN[4][3]{}, BOX_MAX[4][3]{};
-    static bool BOX_INITIALIZED = false;
-    static bool RASTER_FRAME = false;
-    static float REFLECTIVITY = 0.f;
-    static bool CAMERA_HOVERED = false;
-    static bool PROFILE = false;
-    static float EXPOSURE = 0.0f;
-    static float ERROR_GAIN = 2.0f;
-    static float ENVIRONMENT = .025f;
-    static float LIGHT_ENVIRONMENT = .3f;
-    static luisa::float3 INITIAL_PROBE{};
-    static bool AUTO_COVERAGE=true,TRACE_UNCOVERED=true;
-    static uint32_t COVERAGE_COUNT=0u;
-    static std::array<luisa::float3,3> COVERAGE_ORIGINS{};
-    static research::EnergyStats ENERGY_STATS{};
-    static bool ENERGY_VALID=false;
-    static bool AUTO_COMPARE=false;
+    static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
+    static bool RASTER = true, RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
+    static int SKY_SAMPLES = 4, LIGHT_SAMPLES = 4, VIEW_MODE = 0;
+    static float EXPOSURE = 0.f, ERROR_GAIN = 2.f, ENVIRONMENT = .3f;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -263,94 +235,27 @@ namespace renderer
         auto display = ImGui::GetIO().DisplaySize;
         ImGui::SetNextWindowPos({5, 5}, ImGuiCond_Once);
         ImGui::SetNextWindowSize({350, std::max(200.f, display.y - 10.f)}, ImGuiCond_Once);
-        if (ImGui::Begin("Reflection controls"))
+        if (ImGui::Begin("Direct lighting controls"))
         {
             ImGui::TextWrapped("%s", init::MODEL_PATH);
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Path-traced cubemap surface lighting");
-            ImGui::TextUnformatted("64 x 64 x 6 | 16 SPP per lighting cube");
-            ImGui::TextUnformatted("Exact BVH paths | no screen accumulation");
-            ImGui::SliderFloat("Diffuse GI intensity", &GI_INTENSITY, 0.f, 2.f);
-            if(ImGui::SliderInt("Path depth (includes primary hit)", &GI_BOUNCES, 2, 8)) reset();
-            ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
-            ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
-            ImGui::Checkbox("Automatic stationary coverage", &AUTO_COVERAGE);
-            ImGui::Checkbox("Trace uncovered receivers (slower)", &TRACE_UNCOVERED);
-            ImGui::Text("Coverage-selected probes: %u", COVERAGE_COUNT);
+            ImGui::TextUnformatted("Direct lighting only");
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
-            if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
-            ImGui::Checkbox("Use imported material colors", &MATERIAL_COLORS);
-            ImGui::SliderFloat("Background", &ENVIRONMENT, 0.f, 1.f);
-            if (ImGui::SliderFloat("Scene reflectivity", &REFLECTIVITY, 0.f, 1.f))
-                COMPARISON.measured = false;
-            ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
-            ImGui::Checkbox("Rasterized cubemap capture", &RASTER_CAPTURE);
-            ImGui::Checkbox("Parallax correction", &PARALLAX);
-            ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
-            ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
-            ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + filtered reflections\0Reflections only\0Unlit geometry\0Filtered radiance cube\0Cubemap radial depth\0Cubemap geometric normals\0Direct radiance cube\0Direct lighting only\0Path-traced cubemap GI + reflections\0Indirect lighting (cube only)\0Indirect lighting (cache + fallback)\0Total radiance cube\0Cubemap lighting only (no fallback)\0Receiver coverage\0Cubemap coverage only\0Cubemap material albedo\0Cubemap mesh IDs\0");
-            ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
-            ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
-            if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
-            if (ImGui::Button("Assign all meshes to selected cubemap")) { ASSIGN_ALL = true; ++ASSIGNMENT_SERIAL; }
-            ImGui::DragFloat3("Proxy box min", BOX_MIN[REFLECTION_SLOT], .1f);
-            ImGui::DragFloat3("Proxy box max", BOX_MAX[REFLECTION_SLOT], .1f);
-            if (ImGui::Button("Reset proxy to scene bounds"))
-            {
-                for (int a = 0; a < 3; ++a)
-                {
-                    BOX_MIN[REFLECTION_SLOT][a] = GEOMETRY->scene_min[a] - GEOMETRY->extent * .025f;
-                    BOX_MAX[REFLECTION_SLOT][a] = GEOMETRY->scene_max[a] + GEOMETRY->extent * .025f;
-                }
-            }
-            if (ImGui::Button("Capture at camera")) ++CAPTURE_SERIAL;
-            if (ImGui::Button("Rebake selected cubemap")) ++REBAKE_SERIAL;
-            ImGui::SameLine();
-            if (ImGui::Button("Remove cubemap")) ++REMOVE_SERIAL;
-            if (EXPERIMENTS.size() > 1)
-            {
-                auto &reflection = *EXPERIMENTS[1]->algorithm;
-                auto p = reflection.probe_position(uint32_t(REFLECTION_SLOT));
-                ImGui::Text("Capture origin: %.2f %.2f %.2f", p.x, p.y, p.z);
-                ImGui::Text("Cubemaps: %u / %u | 256 x 256 x 6", reflection.ready_probes(), reflection.capacity_probes());
-                ImGui::Text("GI ready: %u / %u", reflection.ready_gi(), reflection.ready_probes());
-                ImGui::Text("Stage: %s | slot %u", reflection.bake_stage(),reflection.active_probe());
-                if(reflection.baking()) ImGui::ProgressBar(std::clamp(reflection.bake_progress(),0.f,1.f),ImVec2(-1,0));
-                if(ImGui::Button("Measure selected cube radiance"))
-                    ENERGY_VALID=reflection.measure_energy(init::STREAM,uint32_t(REFLECTION_SLOT),ENERGY_STATS);
-                if(ENERGY_VALID){
-                    ImGui::Text("Samples %u | invalid %u",ENERGY_STATS.samples,ENERGY_STATS.invalid);
-                    ImGui::Text("Direct irradiance / pi mean / peak %.4g / %.4g",ENERGY_STATS.direct_mean,ENERGY_STATS.direct_peak);
-                    ImGui::Text("Indirect irradiance / pi mean / peak %.4g / %.4g",ENERGY_STATS.indirect_mean,ENERGY_STATS.indirect_peak);
-                    ImGui::Text("Total irradiance / pi peak %.4g",ENERGY_STATS.transport_peak);
-                }
-                ImGui::TextUnformatted(reflection.baking() ? "Baking fixed path samples" : "Static captures ready");
-                if (ImGui::CollapsingHeader("Stage timings"))
-                {
-                    ImGui::TextUnformatted(PROFILE ? "Isolated CPU + GPU (synchronized)" : "Bake completion latency (incl. queue)");
-                    for (uint32_t i = 0; i < reflection.timing_count(); ++i)
-                    {
-                        double ms = reflection.timing_ms(i);
-                        if (ms > 0.0) ImGui::Text("%s: %.3f ms", reflection.timing_name(i), ms);
-                    }
-                }
-            }
+            if(ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f)) reset();
+            if(ImGui::SliderInt("Sky visibility samples",&SKY_SAMPLES,0,32)) reset();
+            if(ImGui::SliderInt("Area light samples",&LIGHT_SAMPLES,0,32)) reset();
+            ImGui::Checkbox("Rasterized primary visibility",&RASTER);
+            if(ImGui::Combo("View",&VIEW_MODE,"Direct lighting\0Albedo\0Geometric normals\0"))
+                COMPARISON.measured=false;
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             if (ImGui::CollapsingHeader("Reference tools"))
             {
-                if(ImGui::Button("Configure diffuse reference comparison")){
-                    SHOW_REFERENCE=true; REFERENCE.paused=false; REFLECTION_MODE=8; REFLECTIVITY=0.f;
-                    GI_INTENSITY=1.f; REFERENCE.depth=GI_BOUNCES; AUTO_COMPARE=true;
-                    COMPARISON.selected=EXPERIMENTS.size()>1?1:0; reset();
-                }
-                ImGui::Checkbox("Automatic energy comparison at target SPP", &AUTO_COMPARE);
-                if(AUTO_COMPARE&&COMPARISON.measured)ImGui::Text("Reference-relative energy bias: %.2f%%",COMPARISON.metrics.relative_bias*100.0);
+                ImGui::TextWrapped("Independent path-traced reference; not part of the direct renderer.");
                 ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
                 ImGui::Checkbox("Pause reference", &REFERENCE.paused);
                 ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
@@ -383,16 +288,6 @@ namespace renderer
 
     static research::Frame frame(uint32_t seed)
     {
-        if (!BOX_INITIALIZED)
-        {
-            for (int slot = 0; slot < 4; ++slot)
-                for (int a = 0; a < 3; ++a)
-                {
-                    BOX_MIN[slot][a] = GEOMETRY->scene_min[a] - GEOMETRY->extent * .025f;
-                    BOX_MAX[slot][a] = GEOMETRY->scene_max[a] + GEOMETRY->extent * .025f;
-                }
-            BOX_INITIALIZED = true;
-        }
         auto forward = CAMERA->forward();
         auto right = CAMERA->right();
 
@@ -400,11 +295,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER, RASTER_CAPTURE, MATERIAL_COLORS, REFLECTION_ROUGHNESS, PARALLAX,
-            uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
-            luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
-            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE, AUTO_COVERAGE, COVERAGE_COUNT, COVERAGE_ORIGINS, TRACE_UNCOVERED
+            RASTER, uint32_t(SKY_SAMPLES), uint32_t(LIGHT_SAMPLES), uint32_t(VIEW_MODE)
         };
     }
 
@@ -439,7 +330,7 @@ namespace renderer
             {
                 init::STREAM << init::PATH_SHADER(
                     image, input.position, input.forward, input.right, input.up,
-                    input.tan_half_fov, spp, input.seed, input.max_depth, input.light_environment
+                    input.tan_half_fov, spp, input.seed, input.max_depth, input.environment
                 ).dispatch(init::RESOLUTION);
 
                 ++spp;
@@ -546,7 +437,7 @@ namespace renderer
             ImGui::SetNextWindowPos({630, 5}, ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize({645, 335}, ImGuiCond_FirstUseEver);
             if (ImGui::Begin("Realtime | Experiment"))
-                ImGui::TextUnformatted("No reflection experiment available.");
+                ImGui::TextUnformatted("No experiment available.");
             ImGui::End();
         }
 
@@ -580,7 +471,7 @@ namespace renderer
 
                 if (experiment.valid)
                 {
-                    uint32_t display_mode=uint32_t(REFLECTION_MODE);
+                    uint32_t display_mode=uint32_t(VIEW_MODE);
                     init::STREAM << shader.dispatch(experiment.image, EXPOSURE, display_mode);
                     image(shader);
                 }
@@ -607,12 +498,6 @@ namespace renderer
     static void error()
     {
         auto &shader = init::ERROR_SHADER;
-        if(AUTO_COMPARE&&!COMPARISON.measured&&REFERENCE.spp>=uint32_t(REFERENCE.target)&&
-            COMPARISON.selected>0&&REFLECTION_MODE==8&&REFLECTIVITY<=.0001f&&std::abs(GI_INTENSITY-1.f)<=.0001f){
-            auto &candidate=*EXPERIMENTS[COMPARISON.selected];
-            if(candidate.valid&&candidate.algorithm&&candidate.algorithm->ready_gi()>0u&&!candidate.algorithm->baking())compare(candidate);
-        }
-
         ImGui::SetNextWindowPos({410, 345}, ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize({865, 370}, ImGuiCond_FirstUseEver);
 
@@ -633,8 +518,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (COMPARISON.selected != 0 && (REFLECTION_MODE != 8 || REFLECTIVITY > .0001f || std::abs(GI_INTENSITY-1.f)>.0001f || !experiment.algorithm || experiment.algorithm->ready_gi()==0u))
-                ImGui::TextWrapped("Use the complete GI mode, zero reflectivity, GI intensity 1 and a ready bake for the diffuse reference comparison.");
+            if (COMPARISON.selected != 0 && VIEW_MODE != 0)
+                ImGui::TextWrapped("Select direct lighting for radiance comparison.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
@@ -659,171 +544,6 @@ namespace renderer
 
 namespace init
 {
-    // Fit the startup room proxy once from the original geometry. A missing
-    // wall falls back to the scene bounds; this never runs during rendering.
-    static float proxy_distance(const research::Geometry &geometry, research::V origin, int axis, float sign)
-    {
-        research::V direction{};
-        direction[axis] = sign;
-        float best = std::numeric_limits<float>::infinity();
-        uint32_t node = 0u;
-        while (node < geometry.nodes.size())
-        {
-            const auto &n = geometry.nodes[node];
-            bool intersects = true;
-            for (int a = 0; a < 3; ++a)
-                if (a != axis)
-                    intersects &= origin[a] >= n.lo[a] && origin[a] <= n.hi[a];
-            float near_t = (n.lo[axis] - origin[axis]) * sign;
-            float far_t = (n.hi[axis] - origin[axis]) * sign;
-            if (near_t > far_t) std::swap(near_t, far_t);
-            if (!intersects || far_t <= 0.f || near_t > best)
-            {
-                node = n.escape;
-                continue;
-            }
-            if (!n.count) { ++node; continue; }
-            for (uint32_t i = n.first; i < n.first + n.count; ++i)
-            {
-                const auto &t = geometry.triangles[i];
-                auto e1 = research::sub(t.b, t.a), e2 = research::sub(t.c, t.a);
-                auto q = research::cross(direction, e2);
-                float det = research::dot(e1, q);
-                if (std::abs(det) < 1e-12f) continue;
-                auto d = research::sub(origin, t.a);
-                auto h = research::cross(d, e1);
-                float u = research::dot(d, q) / det;
-                float v = research::dot(direction, h) / det;
-                float distance = research::dot(e2, h) / det;
-                if (u >= 0.f && v >= 0.f && u + v <= 1.f && distance > .0001f)
-                    best = std::min(best, distance);
-            }
-            node = n.escape;
-        }
-        return best;
-    }
-
-    // Coverage planning is independent of the model name. Score stationary
-    // positions by newly visible area-weighted representative surface points.
-    static bool coverage_visible(const research::Geometry &g,research::V o,research::V target)
-    {
-        auto d=research::sub(target,o);
-        float len=std::sqrt(research::dot(d,d));
-        if(len<.01f)return false;
-        d=research::scale(d,1.f/len);
-        float far=std::max(0.f,len-std::max(.003f,len*.0002f));
-        uint32_t node=0u;
-        while(node<g.nodes.size()){
-            const auto &n=g.nodes[node];float lo=0.f,hi=far;bool hit=true;
-            for(int a=0;a<3;++a){
-                if(std::abs(d[a])<1e-12f){hit&=o[a]>=n.lo[a]&&o[a]<=n.hi[a];continue;}
-                float t0=(n.lo[a]-o[a])/d[a],t1=(n.hi[a]-o[a])/d[a];
-                lo=std::max(lo,std::min(t0,t1));hi=std::min(hi,std::max(t0,t1));
-            }
-            if(!hit||hi<lo){node=n.escape;continue;}
-            if(!n.count){++node;continue;}
-            for(uint32_t i=n.first;i<n.first+n.count;++i){
-                const auto &t=g.triangles[i];auto e1=research::sub(t.b,t.a),e2=research::sub(t.c,t.a);
-                auto q=research::cross(d,e2);float det=research::dot(e1,q);
-                if(std::abs(det)<1e-12f)continue;
-                auto delta=research::sub(o,t.a),h=research::cross(delta,e1);
-                float u=research::dot(delta,q)/det,v=research::dot(d,h)/det,t0=research::dot(e2,h)/det;
-                if(u>=0.f&&v>=0.f&&u+v<=1.f&&t0>.0001f&&t0<far)return false;
-            }
-            node=n.escape;
-        }
-        return true;
-    }
-
-    static void plan_coverage(const research::Geometry &g,float extent)
-    {
-        using research::V;
-        constexpr size_t N=192u;
-        struct Target{V p,n;};
-        std::vector<Target> targets;
-        double area=0.0;
-        auto triangle_area=[](const research::Triangle &t){
-            auto n=research::cross(research::sub(t.b,t.a),research::sub(t.c,t.a));
-            return .5*std::sqrt(double(research::dot(n,n)));
-        };
-        for(const auto &t:g.triangles)area+=triangle_area(t);
-        if(!(area>0.0))return;
-        double prefix=0.0;
-        for(const auto &t:g.triangles){
-            prefix+=triangle_area(t);
-            while(targets.size()<N&&prefix>=area*(double(targets.size())+.5)/double(N)){
-                auto n=research::cross(research::sub(t.b,t.a),research::sub(t.c,t.a));
-                float l=std::sqrt(research::dot(n,n));
-                if(l<=1e-12f)break;
-                // Sample distinct barycentric points even when a large
-                // triangle spans several area strata.
-                unsigned k=unsigned(targets.size())+1u;
-                auto radical=[](unsigned v,unsigned base){float r=0.f,f=1.f/float(base);while(v){r+=float(v%base)*f;v/=base;f/=float(base);}return r;};
-                float u=std::sqrt(radical(k,2u)),v=radical(k,3u);
-                auto point=research::add(t.a,research::add(research::scale(research::sub(t.b,t.a),u*(1.f-v)),research::scale(research::sub(t.c,t.a),u*v)));
-                targets.push_back({point,research::scale(n,1.f/l)});
-            }
-        }
-        if(targets.empty())return;
-        auto p=::renderer::INITIAL_PROBE;
-        V origin{p.x,p.y,p.z};
-        std::vector<V> candidates;
-        auto extent3=research::sub(g.hi,g.lo);
-        float clearance=std::max(.03f,extent*.003f);
-        // Sample multiple heights and both sides of the scene; reject
-        // positions inside walls and positions exposed on too many axes.
-        for(int z=0;z<3;++z)for(int y=0;y<4;++y)for(int x=0;x<5;++x){
-            V q{g.lo[0]+extent3[0]*(float(x)+.5f)/5.f,
-                g.lo[1]+extent3[1]*(float(y)+.5f)/4.f,
-                g.lo[2]+extent3[2]*(float(z)+.5f)/3.f};
-            int closed=0;bool clear=true;
-            for(int a=0;a<3;++a)for(float sign:{-1.f,1.f}){
-                float d=proxy_distance(g,q,a,sign);
-                clear&=d>clearance;closed+=std::isfinite(d);
-            }
-            if(clear&&closed>=4&&proxy_distance(g,q,1,-1.f)<extent*.4f)candidates.push_back(q);
-        }
-        // Target-derived candidates help narrow corridors missed by the grid.
-        for(size_t i=0;i<targets.size();i+=8){
-            for(float sign:{-1.f,1.f}){
-                auto q=research::add(targets[i].p,research::scale(targets[i].n,sign*std::max(.2f,extent*.025f)));
-                bool inside=true;
-                for(int a=0;a<3;++a)inside&=q[a]>g.lo[a]+clearance&&q[a]<g.hi[a]-clearance;
-                if(!inside||!coverage_visible(g,q,targets[i].p))continue;
-                int closed=0;bool clear=true;
-                for(int a=0;a<3;++a)for(float side:{-1.f,1.f}){
-                    float d=proxy_distance(g,q,a,side);clear&=d>clearance;closed+=std::isfinite(d);
-                }
-                if(clear&&closed>=4)candidates.push_back(q);
-            }
-        }
-        // A visible target gets a quality score, not just a hit bit: oblique,
-        // distant captures cover less useful angular area than nearby ones.
-        auto score=[&](V q,const Target &t){
-            auto delta=research::sub(q,t.p);float dist=std::sqrt(research::dot(delta,delta));
-            if(dist<clearance||!coverage_visible(g,q,t.p))return 0.f;
-            float facing=std::abs(research::dot(t.n,delta))/dist;
-            return std::clamp(facing*extent/std::max(dist*3.f,clearance),0.f,1.f);
-        };
-        std::vector<float> covered(targets.size());
-        for(size_t j=0;j<targets.size();++j)covered[j]=score(origin,targets[j]);
-        std::vector<std::vector<float>> values(candidates.size(),std::vector<float>(targets.size()));
-        for(size_t i=0;i<candidates.size();++i)for(size_t j=0;j<targets.size();++j)values[i][j]=score(candidates[i],targets[j]);
-        ::renderer::COVERAGE_COUNT=0u;
-        for(unsigned slot=0;slot<3u;++slot){
-            size_t best=candidates.size();float gain=.25f;
-            for(size_t i=0;i<candidates.size();++i){
-                float sum=0.f;
-                for(size_t j=0;j<targets.size();++j)sum+=std::max(0.f,values[i][j]-covered[j]);
-                if(sum>gain){best=i;gain=sum;}
-            }
-            if(best==candidates.size())break;
-            auto q=candidates[best];
-            ::renderer::COVERAGE_ORIGINS[::renderer::COVERAGE_COUNT++]=luisa::make_float3(q[0],q[1],q[2]);
-            for(size_t j=0;j<targets.size();++j)covered[j]=std::max(covered[j],values[best][j]);
-        }
-    }
-
     static void renderer()
     {
         ::renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
@@ -846,7 +566,6 @@ namespace init
             ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
             auto &camera = *::renderer::CAMERA;
             auto &geometry = *::renderer::GEOMETRY;
-            ::renderer::INITIAL_PROBE = (geometry.scene_min + geometry.scene_max) * .5f;
             std::string path = MODEL_PATH;
             std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
                 return char(std::tolower(c));
@@ -860,36 +579,7 @@ namespace init
                 camera.pos = start;
                 camera.yaw = -1.556f;
                 camera.pitch = .09f;
-                ::renderer::INITIAL_PROBE.y = start.y;
-                ::renderer::INITIAL_PROBE.z = start.z;
             }
-            // Initialize before the first controls frame, not after user edits.
-            for (int slot = 0; slot < 4; ++slot)
-                for (int a = 0; a < 3; ++a)
-                {
-                    ::renderer::BOX_MIN[slot][a] = geometry.scene_min[a] - geometry.extent * .025f;
-                    ::renderer::BOX_MAX[slot][a] = geometry.scene_max[a] + geometry.extent * .025f;
-                }
-            if (path.find("sponza") != std::string::npos && inside)
-            {
-                auto p = ::renderer::INITIAL_PROBE;
-                research::V origin{p.x, p.y, p.z};
-                float padding = std::max(.002f, geometry.extent * .0005f);
-                for (int axis = 0; axis < 3; ++axis)
-                {
-                    float negative = proxy_distance(cpu_geometry, origin, axis, -1.f);
-                    float positive = proxy_distance(cpu_geometry, origin, axis, 1.f);
-                    // Reject a nearby ornament or a wall that excludes the test camera.
-                    if (std::isfinite(negative) && negative > padding * 5.f &&
-                        start[axis] >= p[axis] - negative - padding)
-                        ::renderer::BOX_MIN[0][axis] = p[axis] - negative - padding;
-                    if (std::isfinite(positive) && positive > padding * 5.f &&
-                        start[axis] <= p[axis] + positive + padding)
-                        ::renderer::BOX_MAX[0][axis] = p[axis] + positive + padding;
-                }
-            }
-            plan_coverage(cpu_geometry,geometry.extent);
-            ::renderer::BOX_INITIALIZED = true;
         }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
     }
@@ -939,9 +629,7 @@ namespace init
                 experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
                     if (index == 0) { research::display(image, source, exposure); return; }
                     using namespace lcompute;
-                    // Preserve exact unlit, depth and normal diagnostics. All
-                    // physical radiance modes use the same HDR display as reference.
-                    if_((mode==1u)|(mode==3u)|((mode>=6u)&(mode<=12u)),[&]{research::display(image,source,exposure);}).else_([&]{
+                    if_(mode==0u,[&]{research::display(image,source,exposure);}).else_([&]{
                         auto xy=dispatch_id().xy();
                         auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
                         image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
