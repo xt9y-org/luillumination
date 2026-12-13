@@ -189,9 +189,10 @@ namespace research
         struct LightView { F3 eye, forward, right, up; float span, range; };
         LightView _sun_view{};
         static constexpr U SHADOW_SIZE = 2048u;
-        B4 _atlas, _scratch, _metadata, _lut;
+        B4 _atlas, _scratch, _source, _metadata, _lut;
         S1 _clear, _build_lut;
         lcompute::Shader1D<U, U, U> _filter;
+        lcompute::Shader1D<U> _downsample;
         lcompute::Shader1D<U> _publish;
         lcompute::Shader1D<U, F3, F3, F3> _publish_meta;
         lcompute::Shader1D<U, F3, F3> _box;
@@ -208,7 +209,7 @@ namespace research
         };
         std::array<Probe, probes::COUNT> _probes{};
         Probe _pending{};
-        U _active = 0u, _face = 0u, _level = 1u, _offset = 0u;
+        U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
         U _capture_serial = 0u, _remove_serial = 0u;
         bool _initialized = false, _baking = false, _shadows_ready = false;
         float _capture_env = .3f, _capture_sun = 2.f;
@@ -321,6 +322,31 @@ namespace research
                 _lut->write(i, make_float4(a / 128.f, b / 128.f, 0.f, 0.f));
             });
 
+            // Ordinary radiance mip chain used only while baking. The GGX
+            // result has its own chain, so it never samples partially filtered data.
+            _downsample = _gpu.compile<1>([&](UInt level) {
+                UInt width = SIDE >> level, previous = width * 2u;
+                UInt i = dispatch_id().x;
+                UInt face = i / (width * width), pixel = i % (width * width);
+                UInt x = (pixel % width) * 2u, y = (pixel / width) * 2u;
+                Float3 sum = make_float3(0.f);
+                Float weight = 0.f;
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt sx = x + (j & 1u), sy = y + (j >> 1u);
+                    Float u = (cast<float>(sx) + .5f) * 2.f / cast<float>(previous) - 1.f;
+                    Float v = (cast<float>(sy) + .5f) * 2.f / cast<float>(previous) - 1.f;
+                    Float q = 1.f + u*u + v*v;
+                    Float w = 1.f / (q * sqrt(q));
+                    auto color = _source->read(offset(UInt(SIDE), previous) +
+                        face * previous * previous + sy * previous + sx).xyz();
+                    sum += color * w;
+                    weight += w;
+                }
+                _source->write(offset(UInt(SIDE), width) + i,
+                    make_float4(sum / max(weight, 1e-8f), 1.f));
+            });
+
             _filter = _gpu.compile<1>([&](UInt level, UInt start, UInt samples) {
                 UInt width = SIDE >> level;
                 UInt i = start + dispatch_id().x;
@@ -337,7 +363,21 @@ namespace research
                     auto l = normalize(2.f * dot(n, h) * h - n);
                     Float nl = max(dot(n, l), 0.f);
                     if_(nl > 0.f, [&] {
-                        sum += sample(_scratch, UInt(0u), UInt(SIDE), UInt(SIDE), l).xyz() * nl;
+                        // Filtered importance sampling: match source texel
+                        // solid angle to the solid angle represented by the GGX sample.
+                        Float nh = max(dot(n, h), 0.f);
+                        Float a = max(rough * rough, .001f);
+                        Float a2 = a*a;
+                        Float q = nh*nh*(a2 - 1.f) + 1.f;
+                        Float pdf = a2 / max(4.f * PI * q*q, 1e-10f);
+                        Float omega = 1.f / max(cast<float>(samples) * pdf, 1e-8f);
+                        constexpr float texel_omega = 4.f * PI / float(6u * SIDE * SIDE);
+                        Float mip = clamp(.5f * log2(max(omega / texel_omega, 1.f)),
+                            0.f, float(LEVELS - 1u));
+                        UInt a_mip = cast<U>(floor(mip)), b_mip = min(a_mip + 1u, LEVELS - 1u);
+                        auto c0 = sample(_source, UInt(0u), UInt(SIDE), SIDE >> a_mip, l).xyz();
+                        auto c1 = sample(_source, UInt(0u), UInt(SIDE), SIDE >> b_mip, l).xyz();
+                        sum += (c0 + (c1 - c0) * (mip - cast<float>(a_mip))) * nl;
                         weight += nl;
                     });
                 }
@@ -686,6 +726,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         emission.xyz(), material.w, emission.w, environment, sun);
                 });
                 _scratch->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
+                _source->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
             });
         }
 
@@ -773,7 +814,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             _active = slot;
             _pending = {p, lo, hi, false};
-            _face = 0u; _level = 1u; _offset = 0u;
+            _face = 0u; _source_level = 1u; _level = 1u; _offset = 0u;
             _capture_env = frame.environment;
             _capture_sun = frame.sun;
             _capture_raster = frame.raster_capture;
@@ -841,6 +882,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 ++_face;
                 return;
             }
+            if (_source_level < LEVELS)
+            {
+                U w = SIDE >> _source_level;
+                stream << _downsample(_source_level).dispatch(6u * w * w);
+                ++_source_level;
+                return;
+            }
             if (_level < LEVELS)
             {
                 U w = SIDE >> _level, total = 6u * w * w;
@@ -864,6 +912,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             _atlas = gpu.create_buffer<F4>(COUNT * TEXELS);
             _scratch = gpu.create_buffer<F4>(TEXELS);
+            _source = gpu.create_buffer<F4>(TEXELS);
             _metadata = gpu.create_buffer<F4>(COUNT * 3u);
             _lut = gpu.create_buffer<F4>(64u * 64u);
             _sun_view = light_view(luisa::make_float3(-.45f, -.82f, -.35f));
