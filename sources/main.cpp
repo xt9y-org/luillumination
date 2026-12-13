@@ -323,6 +323,8 @@ namespace renderer
                     ImGui::Text("Samples %u | invalid %u",ENERGY_STATS.samples,ENERGY_STATS.invalid);
                     ImGui::Text("Direct mean / peak %.4g / %.4g",ENERGY_STATS.direct_mean,ENERGY_STATS.direct_peak);
                     ImGui::Text("GI mean / peak %.4g / %.4g",ENERGY_STATS.indirect_mean,ENERGY_STATS.indirect_peak);
+                    ImGui::Text("Transport peak / bound %.4g / %.4g",ENERGY_STATS.transport_peak,ENERGY_STATS.transport_bound);
+                    ImGui::Text("Bound violations: %u",ENERGY_STATS.bound_violations);
                 }
                 ImGui::TextUnformatted(reflection.baking() ? "Baking (unlit preview until GI ready)" : "Static captures ready");
                 if (ImGui::CollapsingHeader("Stage timings"))
