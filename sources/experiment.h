@@ -39,6 +39,8 @@ namespace research
     // The host supplies the common scene and camera. Never read the reference.
     struct EnergyStats {
         double direct_mean{}, indirect_mean{}, direct_peak{}, indirect_peak{};
+        double transport_peak{}, transport_bound{};
+        uint32_t bound_violations{};
         uint32_t samples{},invalid{};
     };
     class Experiment
