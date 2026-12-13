@@ -23,12 +23,6 @@ namespace research
         luisa::float3 box_min{}, box_max{};
     };
 
-    struct Visibility {
-        lcompute::Buffer<uint32_t> *depth{}, *id{}, *table{};
-        lcompute::Buffer<luisa::uint4> *clusters{}, *info{}, *pool{};
-        lcompute::Buffer<luisa::float4> *transforms{}, *colors{};
-    };
-
     // Each experiment owns its history and writes a complete linear HDR image.
     // The host supplies the common scene and camera. Never read the reference.
     class Experiment
@@ -36,8 +30,6 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
-        virtual void set_visibility(const Visibility &) {}
-        virtual void set_capture(nanite_renderer *, const Visibility &) {}
         virtual uint32_t ready_probes() const { return 0u; }
         virtual uint32_t capacity_probes() const { return 0u; }
         virtual bool raster_probes() const { return false; }
@@ -51,7 +43,7 @@ namespace research
 
 }
 
-#include "sources/probe_gi.h"
+#include "sources/cubemap_reflections.h"
 
 namespace research
 {
