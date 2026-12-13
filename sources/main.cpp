@@ -584,7 +584,9 @@ namespace init
         config.sky_directions = env_uint("LUILLUMINATION_PHOTON_SKY_DIRECTIONS", 2u, 1u, 8u);
         config.live = env_uint("LUILLUMINATION_PHOTON_LIVE", 0u, 0u, 1u) != 0u;
         config.spatial_filter = env_uint("LUILLUMINATION_PHOTON_SPATIAL_FILTER", 1u, 0u, 1u) != 0u;
-        config.filter_radius = env_uint("LUILLUMINATION_PHOTON_FILTER_RADIUS", 4u, 1u, 6u);
+        config.filter_radius = env_uint("LUILLUMINATION_PHOTON_FILTER_RADIUS", 2u, 1u, 6u);
+        config.control_variates = env_uint("LUILLUMINATION_PHOTON_CONTROL_VARIATES", 1u, 0u, 1u) != 0u;
+        config.control_samples = env_uint("LUILLUMINATION_PHOTON_CONTROL_SAMPLES", 16u, 4u, 64u);
 
         std::vector<std::unique_ptr<research::Experiment>> algorithms;
         try
