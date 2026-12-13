@@ -26,6 +26,8 @@ namespace research
         bool assign_all = false;
         luisa::float3 initial_probe{};
         float light_environment = .3f;
+        float gi_intensity = 1.f;
+        uint32_t gi_bounces = 3u;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
@@ -39,6 +41,7 @@ namespace research
         virtual uint32_t capacity_probes() const { return 0u; }
         virtual bool raster_probes() const { return false; }
         virtual bool baking() const { return false; }
+        virtual uint32_t ready_gi() const { return 0u; }
         virtual luisa::float3 probe_position(uint32_t) const { return {}; }
 
         virtual bool render(
