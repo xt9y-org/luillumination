@@ -4,6 +4,14 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <utility>
+#include <cstdio>
+#include <filesystem>
+#include <unordered_map>
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "third-party/LuisaCompute/src/ext/stb/stb/stb_image.h"
+#undef STB_IMAGE_IMPLEMENTATION
+#undef STB_IMAGE_STATIC
 
 namespace research
 {
@@ -11,7 +19,10 @@ namespace research
 
     struct GpuScene {
         lcompute::Buffer<luisa::float4> triangles, bounds, materials;
-        lcompute::Buffer<luisa::uint4> nodes;
+        lcompute::Buffer<luisa::uint4> nodes, texture_info;
+        lcompute::Buffer<luisa::float4> triangle_uv;
+        lcompute::Buffer<uint32_t> texture_pixels;
+        uint32_t texture_count = 0u;
         lcompute::Buffer<uint32_t> lights;
         uint32_t node_count{}, light_count{}, material_count{};
         float extent{};
@@ -21,12 +32,90 @@ namespace research
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
             std::vector<luisa::float4> t, b;
-            std::vector<luisa::uint4> n;
+            std::vector<luisa::uint4> n, texture_desc;
+            std::vector<luisa::float4> uv;
+            std::vector<uint32_t> pixels;
+            std::vector<uint32_t> material_textures(geometry.materials.size(), UINT32_MAX);
+            std::unordered_map<std::string, uint32_t> loaded_textures;
 
             auto pack = [](V v, float w = 0.f) {
                 return luisa::make_float4(v[0], v[1], v[2], w);
             };
 
+            constexpr size_t pixel_budget = 32u * 1024u * 1024u;
+            for (size_t i = 0; i < geometry.materials.size(); ++i)
+            {
+                const auto &mat = geometry.materials[i];
+                if (mat.albedo_path.empty()) continue;
+                std::string key = mat.albedo_path + (mat.albedo_srgb ? "|srgb" : "|linear");
+                if (auto found = loaded_textures.find(key); found != loaded_textures.end())
+                {
+                    material_textures[i] = found->second;
+                    continue;
+                }
+                int w = 0, h = 0, channels = 0;
+                // The stdio path also supports native Windows Unicode filenames.
+                FILE *file = nullptr;
+#ifdef _WIN32
+                auto native = std::filesystem::u8path(mat.albedo_path).wstring();
+                file = _wfopen(native.c_str(), L"rb");
+#else
+                file = std::fopen(mat.albedo_path.c_str(), "rb");
+#endif
+                unsigned char *image = file ? stbi_load_from_file(file, &w, &h, &channels, 4) : nullptr;
+                if (file) std::fclose(file);
+                if (!image || w <= 0 || h <= 0)
+                {
+                    if (image) stbi_image_free(image);
+                    std::fprintf(stderr, "[materials] could not decode %s\n", mat.albedo_path.c_str());
+                    loaded_textures.emplace(std::move(key), UINT32_MAX);
+                    continue;
+                }
+                unsigned int scale = 1u;
+                while (std::max(w, h) / int(scale) > 1024) scale *= 2u;
+                unsigned int width = std::max(1u, unsigned(w) / scale);
+                unsigned int height = std::max(1u, unsigned(h) / scale);
+                while (pixels.size() + size_t(width) * height > pixel_budget && (width > 1u || height > 1u))
+                {
+                    scale *= 2u;
+                    width = std::max(1u, unsigned(w) / scale);
+                    height = std::max(1u, unsigned(h) / scale);
+                }
+                if (pixels.size() + size_t(width) * height > pixel_budget)
+                {
+                    stbi_image_free(image);
+                    loaded_textures.emplace(std::move(key), UINT32_MAX);
+                    continue;
+                }
+                uint32_t id = uint32_t(texture_desc.size());
+                texture_desc.push_back(luisa::make_uint4(uint32_t(pixels.size()), width, height,
+                    uint32_t(mat.albedo_srgb)));
+                for (uint32_t y = 0; y < height; ++y)
+                    for (uint32_t x = 0; x < width; ++x)
+                    {
+                        // Box-filter the source when limiting resolution.
+                        uint64_t rgb[3]{}, count = 0;
+                        uint32_t x0 = uint32_t(uint64_t(x) * unsigned(w) / width);
+                        uint32_t x1 = uint32_t(uint64_t(x + 1u) * unsigned(w) / width);
+                        uint32_t y0 = uint32_t(uint64_t(y) * unsigned(h) / height);
+                        uint32_t y1 = uint32_t(uint64_t(y + 1u) * unsigned(h) / height);
+                        for (uint32_t sy = y0; sy < y1; ++sy)
+                            for (uint32_t sx = x0; sx < x1; ++sx)
+                            {
+                                auto *p = image + (size_t(sy) * unsigned(w) + sx) * 4u;
+                                for (int c = 0; c < 3; ++c) rgb[c] += p[c];
+                                ++count;
+                            }
+                        count = std::max<uint64_t>(1u, count);
+                        pixels.push_back(uint32_t(rgb[0] / count) |
+                            (uint32_t(rgb[1] / count) << 8u) | (uint32_t(rgb[2] / count) << 16u));
+                    }
+                stbi_image_free(image);
+                material_textures[i] = id;
+                loaded_textures.emplace(std::move(key), id);
+            }
+            texture_count = uint32_t(texture_desc.size());
+            if (texture_count) uv.reserve(geometry.triangles.size() * 2u);
             t.reserve(geometry.triangles.size() * 5);
 
             for (const auto &triangle : geometry.triangles)
@@ -36,6 +125,15 @@ namespace research
                 t.push_back(pack(sub(triangle.c, triangle.a)));
                 t.push_back(pack(triangle.color, triangle.metallic));
                 t.push_back(pack(triangle.emission, triangle.roughness));
+                if (texture_count)
+                {
+                    uint32_t tex = triangle.material_id < material_textures.size() ?
+                        material_textures[triangle.material_id] : UINT32_MAX;
+                    uv.push_back(luisa::make_float4(triangle.uv[0], triangle.uv[1],
+                        triangle.uv[2], triangle.uv[3]));
+                    uv.push_back(luisa::make_float4(triangle.uv[4], triangle.uv[5],
+                        tex == UINT32_MAX ? -1.f : float(tex), 0.f));
+                }
             }
 
             for (const auto &node : geometry.nodes)
@@ -65,20 +163,100 @@ namespace research
             auto light_ids = geometry.lights;
             if (light_ids.empty()) light_ids.push_back(0);
 
+            if (uv.empty()) uv.resize(2u);
+            if (pixels.empty()) pixels.push_back(0u);
+            if (texture_desc.empty()) texture_desc.resize(1u);
+            triangle_uv = gpu.create_buffer<luisa::float4>(uv.size());
+            texture_info = gpu.create_buffer<luisa::uint4>(texture_desc.size());
+            texture_pixels = gpu.create_buffer<uint32_t>(pixels.size());
+            std::fprintf(stderr, "[materials] %u diffuse textures, %.1f MiB texels\n",
+                texture_count, double(pixels.size() * sizeof(uint32_t)) / 1048576.0);
             triangles = gpu.create_buffer<luisa::float4>(t.size());
             bounds = gpu.create_buffer<luisa::float4>(b.size());
             nodes = gpu.create_buffer<luisa::uint4>(n.size());
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
-                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]);
+                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
+                uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
 
             stream << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
-                << materials.copy_from(m.data())
+                << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
+                << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
                 << lcompute::synchronize();
         }
     };
+
+    static auto finite_scalar(lcompute::Float x)
+    {
+        using namespace lcompute;
+        return (as<uint32_t>(x) & 0x7f800000u) != 0x7f800000u;
+    }
+
+    static auto finite_rgb(lcompute::Float3 x)
+    {
+        return finite_scalar(x.x) & finite_scalar(x.y) & finite_scalar(x.z);
+    }
+
+    static auto safe_radiance(lcompute::Float3 rgb, lcompute::Float3 fallback)
+    {
+        using namespace lcompute;
+        Float3 value = fallback;
+        if_(finite_rgb(rgb), [&] { value = clamp(rgb, make_float3(0.f), make_float3(65504.f)); });
+        return value;
+    }
+
+    static auto base_color(const GpuScene &scene, lcompute::UInt id, lcompute::Float3 p)
+    {
+        using namespace lcompute;
+        Float3 color = scene.triangles->read(id * 5u + 3u).xyz();
+        if (scene.texture_count)
+        {
+            auto uv0 = scene.triangle_uv->read(id * 2u);
+            auto uv1 = scene.triangle_uv->read(id * 2u + 1u);
+            if_((uv1.z >= 0.f) & (uv1.z < float(scene.texture_count)), [&] {
+                auto a = scene.triangles->read(id * 5u).xyz();
+                auto e1 = scene.triangles->read(id * 5u + 1u).xyz();
+                auto e2 = scene.triangles->read(id * 5u + 2u).xyz();
+                auto delta = p - a;
+                auto n = cross(e1, e2);
+                Float denom = dot(n, n);
+                if_(denom > 1e-20f, [&] {
+                    Float b = clamp(dot(cross(delta, e2), n) / denom, 0.f, 1.f);
+                    Float c = clamp(dot(cross(e1, delta), n) / denom, 0.f, 1.f - b);
+                    auto uv = uv0.xy() * (1.f - b - c) + uv0.zw() * b + uv1.xy() * c;
+                    auto desc = scene.texture_info->read(cast<uint32_t>(uv1.z));
+                    Float2 wrap = make_float2(uv.x, 1.f - uv.y);
+                    wrap -= floor(wrap);
+                    Float2 texel = wrap * make_float2(cast<float>(desc.y), cast<float>(desc.z)) - .5f;
+                    Float2 cell = floor(texel), frac = texel - cell;
+                    Int x = cast<int>(cell.x), y = cast<int>(cell.y);
+                    Float3 rgb = make_float3(0.f);
+                    for (uint32_t k = 0; k < 4u; ++k)
+                    {
+                        Int width = cast<int>(desc.y), height = cast<int>(desc.z);
+                        UInt ix = cast<uint32_t>(((x + int(k & 1u)) % width + width) % width);
+                        UInt iy = cast<uint32_t>(((y + int(k >> 1u)) % height + height) % height);
+                        UInt packed = scene.texture_pixels->read(desc.x + iy * desc.y + ix);
+                        Float3 tex = make_float3(cast<float>(packed & 255u),
+                            cast<float>((packed >> 8u) & 255u), cast<float>((packed >> 16u) & 255u)) / 255.f;
+                        if_(desc.w != 0u, [&] {
+                            for (uint32_t channel = 0; channel < 3u; ++channel)
+                            {
+                                Float v = tex[channel];
+                                tex[channel] = ite(v <= .04045f, v / 12.92f, pow((v + .055f) / 1.055f, 2.4f));
+                            }
+                        });
+                        Float w = (k & 1u ? frac.x : 1.f - frac.x) * (k & 2u ? frac.y : 1.f - frac.y);
+                        rgb += tex * w;
+                    }
+                    color = rgb;
+                });
+            });
+        }
+        return color;
+    }
 
     // Stackless exact-triangle traversal. Node escape indices are pre-order subtree ends.
     static auto reference_shader(lcompute::Device &gpu, GpuScene &scene)
@@ -204,7 +382,7 @@ namespace research
 
                 auto e1 = tris->read(id * 5u + 1u).xyz();
                 auto e2 = tris->read(id * 5u + 2u).xyz();
-                auto color = tris->read(id * 5u + 3u).xyz();
+                auto color = base_color(scene, id, origin + dir * t);
                 auto emission = tris->read(id * 5u + 4u).xyz();
 
                 Float3 point = origin + dir * t;
@@ -319,7 +497,7 @@ namespace research
     {
         using namespace lcompute;
         auto xy = dispatch_id().xy();
-        Float3 rgb = max(source.read(xy).xyz() * exp2(exposure), make_float3(0.f));
+        Float3 rgb = safe_radiance(source.read(xy).xyz(), make_float3(0.f)) * exp2(exposure);
         rgb = rgb / (1.f + rgb);
 
         output.write(xy, make_float4(pow(rgb, make_float3(1.f / 2.2f)), 1.f));
