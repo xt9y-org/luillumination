@@ -15,13 +15,18 @@ namespace research
         return gpu.compile<2>([&](ImageFloat output, BufferFloat4 partial,
             Float3 camera, Float3 forward, Float3 right, Float3 up, Float tan_fov,
             UInt spp, UInt groups, UInt seed, Float environment, Bool spatial,
-            UInt stage, UInt tile, Bool beams, BufferUInt4 counters, UInt proposals, Bool oriented) {
+            UInt stage, UInt tile, Bool beams, BufferUInt4 counters, UInt proposals, Bool oriented,
+            UInt2 full_size, UInt2 region_origin) {
             set_block_size(8u, 8u, 1u);
             auto launch = dispatch_id().xy();
-            UInt width = dispatch_size().x / groups, height = dispatch_size().y;
-            UInt group = launch.x / width;
-            auto xy = make_uint2(launch.x % width, launch.y);
+            UInt local_width = dispatch_size().x / groups, local_height = dispatch_size().y;
+            UInt group = launch.x / local_width;
+            auto local = make_uint2(launch.x % local_width, launch.y);
+            auto xy = local + region_origin;
+            UInt width = full_size.x, height = full_size.y;
             UInt pixel = xy.y * width + xy.x;
+            UInt local_pixel = local.y * local_width + local.x;
+            UInt stride = local_width * local_height;
             UInt count = spp / groups;
             UInt pixel_seed = sample_hash(pixel) ^ seed;
             UInt camera_seed = sample_hash(pixel_seed ^ 0x7f4a7c15u);
@@ -69,11 +74,11 @@ namespace research
                 });
             }
 
-            if (profile) counters.write(group * width * height + pixel,
+            if (profile) counters.write(group * stride + local_pixel,
                 make_uint4(stats.paths, stats.shadows, stats.boxes, stats.triangles));
             auto value = make_float4(sum / cast<float>(count), 1.f);
             if_(groups == 1u, [&] { output.write(xy, value); })
-                .else_([&] { partial.write(group * width * height + pixel, value); });
+                .else_([&] { partial.write(group * stride + local_pixel, value); });
         });
     }
 }
