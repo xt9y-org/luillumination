@@ -4,26 +4,17 @@
 
 namespace research
 {
-    static lcompute::Float light_importance(SoftwareScene &scene, lcompute::UInt node, lcompute::Float3 point)
+    static lcompute::UInt light_grid_offset(SoftwareScene &scene, lcompute::Float3 point)
     {
         using namespace lcompute;
-        auto sphere = scene.light_bounds->read(node * 2u);
-        Float power = scene.light_bounds->read(node * 2u + 1u).x;
-        Float distance = max(length(point - sphere.xyz()) - sphere.w, max(.25f * sphere.w, 1e-4f));
-        return power / max(distance * distance, 1e-20f);
-    }
-
-    static lcompute::Float light_left_probability(SoftwareScene &scene,
-        lcompute::UInt left, lcompute::UInt right, lcompute::Float3 point)
-    {
-        using namespace lcompute;
-        Float l = light_importance(scene, left, point), r = light_importance(scene, right, point);
-        Float lp = scene.light_bounds->read(left * 2u + 1u).x;
-        Float rp = scene.light_bounds->read(right * 2u + 1u).x;
-        Float spatial = l / max(l + r, 1e-30f);
-        Float power = lp / max(lp + rp, 1e-30f);
-        // Keep support for distant lights and avoid zero-probability branches.
-        return clamp(.95f * spatial + .05f * power, 1e-5f, 1.f - 1e-5f);
+        const auto &lo = scene.light_grid_min;
+        const auto &scale = scene.light_grid_scale;
+        auto p = clamp((point - make_float3(lo[0], lo[1], lo[2])) *
+            make_float3(scale[0], scale[1], scale[2]), make_float3(0.f),
+            make_float3(float(scene.light_grid_dim) - .0001f));
+        auto x = cast<uint32_t>(p.x), y = cast<uint32_t>(p.y), z = cast<uint32_t>(p.z);
+        uint32_t d = scene.light_grid_dim;
+        return (x + y * d + z * d * d) * scene.light_count;
     }
 
     static auto select_light(SoftwareScene &scene, lcompute::Float3 point,
@@ -34,8 +25,8 @@ namespace research
         Float probability = 0.f;
         if (scene.light_count > 0u)
         {
+            UInt column = min(cast<uint32_t>(u * float(scene.light_count)), scene.light_count - 1u);
             auto alias = [&] {
-                UInt column = min(cast<uint32_t>(u * float(scene.light_count)), scene.light_count - 1u);
                 auto entry = scene.light_alias->read(column * 2u);
                 id = entry.x;
                 if_(v >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
@@ -43,30 +34,16 @@ namespace research
                 });
                 probability = scene.light_probability->read(id);
             };
-            if (scene.light_count > 1u)
+            if (scene.light_grid_dim > 1u)
             {
                 if_(hierarchical, [&] {
-                    UInt node = 0u;
-                    Float remap = u;
-                    probability = 1.f;
-                    loop([&] {
-                        auto meta = scene.light_nodes->read(node);
-                        if_(meta.w != SoftwareScene::invalid, [&] {
-                            id = meta.w;
-                            break_();
-                        });
-                        Float p = light_left_probability(scene, meta.y, meta.z, point);
-                        if_(remap < p, [&] {
-                            probability *= p;
-                            remap /= p;
-                            node = meta.y;
-                        }).else_([&] {
-                            probability *= 1.f - p;
-                            remap = (remap - p) / (1.f - p);
-                            node = meta.z;
-                        });
-                        remap = clamp(remap, 0.f, .99999994f);
+                    UInt offset = light_grid_offset(scene, point);
+                    auto entry = scene.spatial_alias->read(offset + column);
+                    if_(v >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
+                        entry = scene.spatial_alias->read(offset + entry.x);
                     });
+                    id = entry.w;
+                    probability = as<float>(entry.z);
                 }).else_(alias);
             }
             else alias();
@@ -79,22 +56,13 @@ namespace research
     {
         using namespace lcompute;
         Float pdf = scene.light_probability->read(triangle);
-        if (scene.light_count > 1u)
+        if (scene.light_grid_dim > 1u)
         {
             if_(hierarchical, [&] {
-                UInt node = scene.light_leaves->read(triangle);
+                UInt column = scene.emitter_indices->read(triangle);
                 pdf = 0.f;
-                if_(node != SoftwareScene::invalid, [&] {
-                    pdf = 1.f;
-                    loop([&] {
-                        UInt parent = scene.light_nodes->read(node).x;
-                        if_(parent == SoftwareScene::invalid, [&] { break_(); });
-                        auto meta = scene.light_nodes->read(parent);
-                        Float p = light_left_probability(scene, meta.y, meta.z, point);
-                        if_(node == meta.y, [&] { pdf *= p; })
-                            .else_([&] { pdf *= 1.f - p; });
-                        node = parent;
-                    });
+                if_(column != SoftwareScene::invalid, [&] {
+                    pdf = as<float>(scene.spatial_alias->read(light_grid_offset(scene, point) + column).z);
                 });
             });
         }
