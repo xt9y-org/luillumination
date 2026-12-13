@@ -29,7 +29,7 @@ namespace research
         uint32_t direct_proposals = 4u;
         bool normal_lights = false;
         bool fused_wavefront = false, dense_wavefront = false;
-        bool deferred_adaptive = false;
+        bool deferred_adaptive = false, packet_shadows = false;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -308,11 +308,12 @@ namespace research
             {
                 if (!queued || queued->compact() != frame.compact_bvh ||
                     queued->voxel() != frame.voxel_dda || queued->fused() != (frame.fused_wavefront || frame.dense_wavefront) ||
-                    queued->dense() != frame.dense_wavefront)
+                    queued->dense() != frame.dense_wavefront || queued->packet() !=
+                        (frame.packet_shadows && !frame.fused_wavefront && !frame.dense_wavefront && !frame.compact_bvh && !frame.voxel_dda))
                 {
                     if (queued) stream.synchronize();
                     queued = std::make_unique<PathWavefront>(gpu, scene,
-                        frame.compact_bvh, frame.voxel_dda, frame.fused_wavefront, frame.dense_wavefront);
+                        frame.compact_bvh, frame.voxel_dda, frame.fused_wavefront, frame.dense_wavefront, frame.packet_shadows);
                 }
                 queued->render(stream, output, frame.position, frame.forward, frame.right, frame.up,
                     frame.tan_half_fov, spp, seed, frame.max_depth, frame.environment,
