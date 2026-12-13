@@ -207,7 +207,7 @@ namespace renderer
     static int SPLIT_SPP = 16;
     static bool PERFORMANCE_ONLY = false;
     static bool DEFERRED_PATH = false, RADIANCE_CACHE = false, COMPACT_BVH = false, RASTER_PRIMARY = false, VOXEL_DDA = false;
-    static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4;
+    static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4, DEFERRED_COVERAGE = 1;
     static bool NORMAL_LIGHTS = false, DEFERRED_ADAPTIVE = false, PACKET_SHADOWS = false, PERSISTENT_WAVEFRONT = false;
     static int PROBE_SPACING = 4, DIRECT_SPP = 4;
     static bool SHOW_NANITE = false;
@@ -342,6 +342,8 @@ namespace renderer
                     COMPARISON.measured = false;
                 if (ImGui::SliderInt("Deferred indirect SPP", &DEFERRED_INDIRECT, 1, 16))
                     COMPARISON.measured = false;
+                if (ImGui::SliderInt("Primary coverage samples", &DEFERRED_COVERAGE, 1, 4))
+                    COMPARISON.measured = false;
                 if (ImGui::Checkbox("Adaptive direct samples (independent pilot)", &DEFERRED_ADAPTIVE))
                     COMPARISON.measured = false;
                 if (ImGui::SliderInt("Direct light proposals / sample", &DIRECT_PROPOSALS, 1, 4))
@@ -356,7 +358,7 @@ namespace renderer
                     COMPARISON.measured = false;
                 if (ImGui::Checkbox("World-space secondary radiance cache", &RADIANCE_CACHE))
                     COMPARISON.measured = false;
-                ImGui::TextWrapped("One fresh jittered primary hit per pixel. Optional cache reuses secondary lighting across frames, not images.");
+                ImGui::TextWrapped("Independent primary coverage samples; direct and indirect budgets apply to each. Optional cache reuses secondary lighting, not images.");
             }
             if (ImGui::Checkbox("Full-resolution split lighting", &SPLIT_PATH))
             {
@@ -511,7 +513,7 @@ namespace renderer
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
             SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
-            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS, PERSISTENT_WAVEFRONT
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS, PERSISTENT_WAVEFRONT, static_cast<uint32_t>(DEFERRED_COVERAGE)
         };
     }
 
@@ -947,7 +949,7 @@ namespace renderer
         input.reorder = input.solid_angle = input.environment_nee = input.profile_time = false;
         input.fast_raw = input.hierarchical_lights = true;
 
-        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; bool wave = false, sort = false, fused = false, dense = false, deferred_adaptive = false, packet = false, persistent = false; };
+        struct Case { const char *name; bool beams; uint32_t groups; bool rebuild; uint32_t spacing = 0u, spp = 16u, direct = 2u; bool reconstruct = true; bool split = false; uint32_t stage = 3u; bool deferred = false, cache = false, compact = false, raster = false, voxel = false; uint32_t proposals = 4u; bool oriented = false; bool wave = false, sort = false, fused = false, dense = false, deferred_adaptive = false, packet = false, persistent = false; uint32_t coverage = 1u; };
         const Case cases[] = {
             {"full-bvh", false, 4u, false},
             {"beam-1", true, 1u, false},
@@ -991,7 +993,8 @@ namespace renderer
             {"wavefront-packet16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, false, false, false, 4u, false, true, true, false, false, false, true},
             {"wavefront-persistent16", false, 1u, false, 0u, 16u, 2u, false, false, 3u, false, false, true, false, false, 4u, false, true, false, true, false, false, false, true},
             {"deferred-direct16", true, 1u, false, 0u, 16u, 16u, false, false, 3u, true, false, true, false, false, 2u, true},
-            {"deferred-adaptive16", true, 1u, false, 0u, 16u, 16u, false, false, 3u, true, false, true, false, false, 2u, true, false, false, false, false, true}
+            {"deferred-adaptive16", true, 1u, false, 0u, 16u, 16u, false, false, 3u, true, false, true, false, false, 2u, true, false, false, false, false, true},
+            {"deferred-coverage4", true, 1u, false, 0u, 4u, 4u, false, false, 3u, true, false, true, true, false, 2u, true, false, false, false, false, false, false, false, 4u}
         };
         auto size = experiment.image.size();
         std::printf("[path-bench] %ux%u, depth 3, software, %u measured frames/case\n",
@@ -1038,6 +1041,7 @@ namespace renderer
             input.deferred_adaptive = test.deferred_adaptive;
             input.packet_shadows = test.packet;
             input.persistent_wavefront = test.persistent;
+            input.deferred_coverage = test.coverage;
             input.deferred_direct = test.direct;
             input.deferred_indirect = test.spp;
             input.probe_spacing = test.spacing;
