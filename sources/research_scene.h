@@ -73,6 +73,7 @@ namespace research
         std::array<float, 6> uv{};
         uint32_t material_id = UINT32_MAX;
         uint32_t mesh_id = 0u;
+        std::array<uint32_t, 3> normals{};
 
         V center() const
         {
@@ -222,6 +223,30 @@ namespace research
                     }
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
                     if (dot(normal, normal) <= 1e-20f) continue;
+                    // Transform authored corner normals by the inverse transpose.
+                    // Pack 10 bits per axis; preserve hard edges from the importer.
+                    const auto &m = instance.transform;
+                    V x{m[0],m[4],m[8]}, y{m[1],m[5],m[9]}, z{m[2],m[6],m[10]};
+                    V cx = cross(y,z), cy = cross(z,x), cz = cross(x,y);
+                    float det = dot(x,cx);
+                    V geometric = scale(normal, 1.f / std::sqrt(dot(normal,normal)));
+                    for (size_t k = 0; k < 3; ++k)
+                    {
+                        V n = geometric;
+                        if (mesh.normals.size() == mesh.positions.size() && std::abs(det) > 1e-20f)
+                        {
+                            size_t v = size_t(mesh.indices[j+k])*3u;
+                            V q = add(add(scale(cx,mesh.normals[v]),scale(cy,mesh.normals[v+1])),scale(cz,mesh.normals[v+2]));
+                            q = scale(q, det < 0.f ? -1.f : 1.f);
+                            float len = dot(q,q);
+                            if (finite(q) && len > 1e-20f) n = scale(q,1.f/std::sqrt(len));
+                            if (dot(n,geometric)<0.f) n=scale(n,-1.f);
+                        }
+                        uint32_t packed = 0u;
+                        for (size_t a=0;a<3;++a)
+                            packed |= uint32_t(std::lround(std::clamp(n[a]*.5f+.5f,0.f,1.f)*1023.f)) << (10u*a);
+                        t.normals[k]=packed;
+                    }
 
                     if (triangles.size() == limit)
                         throw std::runtime_error(
