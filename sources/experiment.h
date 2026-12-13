@@ -14,10 +14,13 @@ namespace research
         uint32_t frame, seed, max_depth;
         float reflectivity = 0.f;
         bool raster = false;
-        bool raster_capture = true;
-        bool geometry_only = false;
+        bool raster_capture = false;
         float sun = 2.f;
-        float probe_budget_ms = 3.f;
+        float reflection_roughness = .15f;
+        bool parallax = true;
+        uint32_t reflection_mode = 0u, reflection_slot = 0u;
+        uint32_t capture_serial = 0u, remove_serial = 0u;
+        luisa::float3 box_min{}, box_max{};
     };
 
     struct Visibility {
@@ -38,9 +41,8 @@ namespace research
         virtual uint32_t ready_probes() const { return 0u; }
         virtual uint32_t capacity_probes() const { return 0u; }
         virtual bool raster_probes() const { return false; }
-        virtual uint32_t cached_probes() const { return 0u; }
-        virtual uint32_t coarse_probes() const { return 0u; }
-        virtual float probe_batch_ms() const { return 0.f; }
+        virtual bool baking() const { return false; }
+        virtual luisa::float3 probe_position(uint32_t) const { return {}; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -57,7 +59,7 @@ namespace research
         lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
     {
         std::vector<std::unique_ptr<Experiment>> experiments;
-        experiments.push_back(std::make_unique<ProbeGI>(gpu, scene, resolution));
+        experiments.push_back(std::make_unique<CubemapReflections>(gpu, scene, resolution));
         return experiments;
     }
 }
