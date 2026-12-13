@@ -22,6 +22,7 @@ namespace research
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
         virtual const char *status() const { return ""; }
+        virtual bool needs_update(const Frame &) const { return true; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output

@@ -356,12 +356,18 @@ namespace renderer
         {
             auto &experiment = *EXPERIMENTS[i];
 
-            timed(experiment.milliseconds, [&] {
+            auto input = frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u);
+            auto update = [&] {
                 experiment.valid = experiment.algorithm->render(
-                    init::STREAM, frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u),
-                    experiment.image
+                    init::STREAM, input, experiment.image
                 );
-            });
+            };
+
+            // Preserve the last actual rendering measurement while idle.
+            if (experiment.algorithm->needs_update(input))
+                timed(experiment.milliseconds, update);
+            else
+                update();
         }
     }
 
@@ -440,7 +446,7 @@ namespace renderer
             {
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
                 else ImGui::TextUnformatted(experiment.algorithm->status());
-                if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms", experiment.milliseconds);
+                if (PROFILE) ImGui::Text("Last update (CPU+GPU): %.3f ms", experiment.milliseconds);
 
                 if (experiment.valid)
                 {
@@ -575,8 +581,10 @@ namespace init
         config.gather_samples = env_uint("LUILLUMINATION_PHOTON_GATHER_SAMPLES", 3u, 1u, 16u);
         config.light_samples = env_uint("LUILLUMINATION_PHOTON_LIGHT_SAMPLES", 1u, 1u, 8u);
         config.sky_sites = env_uint("LUILLUMINATION_PHOTON_SKY_SITES", 4u, 1u, 16u);
+        config.sky_directions = env_uint("LUILLUMINATION_PHOTON_SKY_DIRECTIONS", 2u, 1u, 8u);
         config.live = env_uint("LUILLUMINATION_PHOTON_LIVE", 0u, 0u, 1u) != 0u;
         config.spatial_filter = env_uint("LUILLUMINATION_PHOTON_SPATIAL_FILTER", 1u, 0u, 1u) != 0u;
+        config.filter_radius = env_uint("LUILLUMINATION_PHOTON_FILTER_RADIUS", 4u, 1u, 6u);
 
         std::vector<std::unique_ptr<research::Experiment>> algorithms;
         try

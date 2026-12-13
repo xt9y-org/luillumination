@@ -20,9 +20,9 @@ namespace research
         UInt hit = 0xffffffffu;
         Float bu = 0.f, bv = 0.f;
         UInt node = 0u;
-        Float3 inverse = make_float3(0.f);
-        for (uint32_t a = 0; a < 3u; ++a)
-            if_(abs(direction[a]) >= 1e-20f, [&] { inverse[a] = 1.f / direction[a]; });
+        // Compute reciprocal and parallel-axis masks once per ray.
+        Bool3 parallel = abs(direction) < make_float3(1e-20f);
+        Float3 inverse = make_float3(1.f) / select(direction, make_float3(1.f), parallel);
 
         loop([&] {
             if_(node >= nn, [&] { break_(); });
@@ -31,22 +31,17 @@ namespace research
             auto lo = boxes->read(node * 2u).xyz();
             auto hi = boxes->read(node * 2u + 1u).xyz();
 
-            Float near_t = 0.f;
-            Float end_t = best;
+            // Vector slabs without divergent per-axis branches in the
+            // hot traversal loop. Parallel rays retain exact containment.
+            Float3 a0 = (lo - origin) * inverse;
+            Float3 a1 = (hi - origin) * inverse;
+            Float3 near_slab = select(min(a0, a1), make_float3(-1e30f), parallel);
+            Float3 far_slab = select(max(a0, a1), make_float3(1e30f), parallel);
+            Float near_t = max(0.f, max(near_slab.x, max(near_slab.y, near_slab.z)));
+            Float end_t = min(best, min(far_slab.x, min(far_slab.y, far_slab.z)));
             Bool valid = true;
-
-            for (uint32_t a = 0; a < 3; ++a)
-            {
-                if_(abs(direction[a]) < 1e-20f, [&] {
-                    valid = valid & (origin[a] >= lo[a]) & (origin[a] <= hi[a]);
-                }).else_([&] {
-                    Float a0 = (lo[a] - origin[a]) * inverse[a];
-                    Float a1 = (hi[a] - origin[a]) * inverse[a];
-
-                    near_t = max(near_t, min(a0, a1));
-                    end_t = min(end_t, max(a0, a1));
-                });
-            }
+            for (uint32_t a = 0; a < 3u; ++a)
+                valid = valid & (!parallel[a] | ((origin[a] >= lo[a]) & (origin[a] <= hi[a])));
 
             if_(valid & (near_t <= end_t), [&] {
                 if_(meta.z == 0u, [&] {
@@ -146,27 +141,33 @@ namespace research
         uint32_t gather_samples = 3;
         uint32_t light_samples = 1;
         uint32_t sky_sites = 4;
+        uint32_t sky_directions = 2;
         bool live = false;
         bool spatial_filter = true;
+        uint32_t filter_radius = 4;
     };
 
     class PhotonMapper final : public Experiment
     {
     private:
         PhotonConfig config;
-        lcompute::Buffer<uint32_t> atlas, layout, hits;
+        lcompute::Buffer<uint32_t> atlas, layout, hits, sky_hits;
         lcompute::Buffer<luisa::float4> resolved;
         lcompute::Buffer<float> inverse_area;
         lcompute::Buffer<uint32_t> subdivisions, neighbors;
-        lcompute::Buffer<luisa::float4> sites, receiver_points, lighting_cache, sky_points, sky_normals;
+        lcompute::Buffer<luisa::float4> sites, receiver_points, receiver_normals;
+        lcompute::Buffer<luisa::float4> lighting_cache, mesh_cache, filtered_lighting, filtered_mesh;
+        lcompute::Buffer<luisa::float4> sky_points, sky_normals;
         lcompute::Buffer<luisa::uint2> light_alias, receivers;
-        lcompute::Shader1D<> clear, resolve;
+        lcompute::Shader1D<> clear;
+        lcompute::Shader1D<float> resolve;
         lcompute::Shader1D<uint32_t, uint32_t> shoot;
         lcompute::Shader1D<uint32_t, uint32_t, float> sky;
         lcompute::Shader2D<luisa::float3, luisa::float3, luisa::float3,
             luisa::float3, float> primary;
-        lcompute::Shader2D<uint32_t, float> gather;
-        lcompute::Shader2D<lcompute::Image<float>, float, luisa::float3> shade;
+        lcompute::Shader2D<uint32_t> gather;
+        lcompute::Shader2D<float, luisa::float3> filter_horizontal;
+        lcompute::Shader2D<lcompute::Image<float>, float, float, luisa::float3> shade;
         uint32_t cell_count = 0, light_count = 0;
         size_t triangle_count = 0;
         float spacing = 0.f;
@@ -212,8 +213,9 @@ namespace research
 
             const uint32_t samples = config.primary_samples;
             const uint32_t sky_samples = config.sky_sites;
+            const uint32_t sky_rays = sky_samples * config.sky_directions;
             const size_t receiver_count = size_t(resolution.x) * resolution.y * samples;
-            receiver_bytes = receiver_count * (sizeof(luisa::uint2) + 2u * sizeof(luisa::float4));
+            receiver_bytes = receiver_count * (sizeof(luisa::uint2) + 6u * sizeof(luisa::float4));
 
             const size_t triangles = geometry.triangles.size();
             triangle_count = triangles;
@@ -225,7 +227,7 @@ namespace research
             // inverse area, geometric neighbors, and area-stratified sky sites.
             constexpr uint32_t neighbor_count = 32u;
             constexpr uint32_t gather_neighbors = 4u;
-            const uint64_t cell_bytes = 28u + 8u + 32u + 16u + neighbor_count * 4u +
+            const uint64_t cell_bytes = 28u + 16u + 32u + 16u + neighbor_count * 4u +
                 uint64_t(sky_samples) * 2u * sizeof(luisa::float4);
             // Bound the extra microtriangle mapping independently of cell count.
             constexpr uint64_t subdivision_bytes = 32u;
@@ -560,6 +562,7 @@ namespace research
 
             atlas = gpu.create_buffer<uint32_t>(size_t(cell_count) * 6u);
             hits = gpu.create_buffer<uint32_t>(size_t(cell_count) * 2u);
+            sky_hits = gpu.create_buffer<uint32_t>(size_t(cell_count) * 2u);
             resolved = gpu.create_buffer<luisa::float4>(size_t(cell_count) * 2u);
             layout = gpu.create_buffer<uint32_t>(map.size());
             inverse_area = gpu.create_buffer<float>(inv_area.size());
@@ -569,6 +572,10 @@ namespace research
             sites = gpu.create_buffer<luisa::float4>(positions.size());
             receiver_points = gpu.create_buffer<luisa::float4>(receiver_count);
             lighting_cache = gpu.create_buffer<luisa::float4>(receiver_count);
+            receiver_normals = gpu.create_buffer<luisa::float4>(receiver_count);
+            mesh_cache = gpu.create_buffer<luisa::float4>(receiver_count);
+            filtered_lighting = gpu.create_buffer<luisa::float4>(receiver_count);
+            filtered_mesh = gpu.create_buffer<luisa::float4>(receiver_count);
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             sky_points = gpu.create_buffer<luisa::float4>(sample_points.size());
             sky_normals = gpu.create_buffer<luisa::float4>(sample_normals.size());
@@ -595,7 +602,10 @@ namespace research
             clear = gpu.compile<1>([&] {
                 UInt i = dispatch_id().x;
                 atlas->write(i, 0u);
-                if_(i < cell_count * 2u, [&] { hits->write(i, 0u); });
+                if_(i < cell_count * 2u, [&] {
+                    hits->write(i, 0u);
+                    sky_hits->write(i, 0u);
+                });
             });
 
             shoot = gpu.compile<1>([&](UInt seed, UInt depth) {
@@ -666,9 +676,10 @@ namespace research
             // If visible, launch the reflected continuation forward.
             sky = gpu.compile<1>([&](UInt seed, UInt depth, Float environment) {
                 UInt i = dispatch_id().x;
-                UInt cell = i / (2u * sky_samples);
-                UInt side = (i / sky_samples) % 2u;
-                UInt slot = i % sky_samples;
+                UInt cell = i / (2u * sky_rays);
+                UInt side = (i / sky_rays) % 2u;
+                UInt ray = i % sky_rays;
+                UInt slot = ray % sky_samples;
                 UInt index = cell * sky_samples + slot;
                 auto record = sky_points->read(index);
                 Float3 n = sky_normals->read(index).xyz();
@@ -678,17 +689,21 @@ namespace research
                 Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
                 Float3 o = p + n * eps;
                 UInt state = (i + 1u) ^ seed;
-                Float3 wi = photon_cosine(n, state);
+                UInt rotation_state = (cell * 2u + side + 1u) ^ seed;
+                Float radial = (cast<float>(ray) + photon_random(state)) / float(sky_rays);
+                Float azimuth = cast<float>(ray) * .61803398875f + photon_random(rotation_state);
+                Float phi = 6.28318530718f * (azimuth - floor(azimuth));
+                Float3 tangent = photon_tangent(n), bitangent = cross(n, tangent);
+                Float3 wi = normalize(sqrt(radial) * (cos(phi) * tangent + sin(phi) * bitangent) +
+                    sqrt(max(0.f, 1.f - radial)) * n);
                 auto [distance, blocker, u, v] = photon_trace(scene, o, wi, 1e30f, true);
                 if_(blocker == 0xffffffffu, [&] {
+                    // A blocked sample is an observed zero, not missing
+                    // flux. Keep the sky integral separate from sparse
+                    // forward photon hits.
+                    sky_hits->atomic(cell * 2u + side).fetch_add(1u);
                     Float3 flux = make_float3(environment * 3.14159265359f /
-                        (inverse_area->read(cell) * float(sky_samples)));
-                    UInt address = (cell * 2u + side) * 3u;
-                    add_flux(address, flux.x);
-                    add_flux(address + 1u, flux.y);
-                    add_flux(address + 2u, flux.z);
-                    hits->atomic(cell * 2u + side).fetch_add(1u);
-
+                        (inverse_area->read(cell) * float(sky_rays)));
                     flux *= tris->read(id * 5u + 3u).xyz();
                     Float3 dir = photon_cosine(n, state);
                     for (auto bounce : dynamic_range(depth - 3u))
@@ -719,13 +734,15 @@ namespace research
             // Resolve one independent photon batch, never prior-frame flux.
             // Expand spatial support only for cells with few recorded hits.
             // This is an explicitly biased reconstruction, not new transport.
-            resolve = gpu.compile<1>([&] {
+            resolve = gpu.compile<1>([&](Float environment) {
                 UInt i = dispatch_id().x;
                 UInt cell = i / 2u, side = i % 2u;
                 UInt address = i * 3u;
                 Float3 flux = make_float3(atlas->read(address).as<float>(),
                     atlas->read(address + 1u).as<float>(), atlas->read(address + 2u).as<float>());
                 Float area = 1.f / inverse_area->read(cell);
+                Float sky_area = area;
+                Float sky_sum = area * cast<float>(sky_hits->read(i));
                 UInt count = hits->read(i);
 
                 if (config.reconstruct)
@@ -747,14 +764,26 @@ namespace research
                                 Float w = t * t;
                                 flux += w * make_float3(atlas->read(a).as<float>(),
                                     atlas->read(a + 1u).as<float>(), atlas->read(a + 2u).as<float>());
-                                area += w / inverse_area->read(j);
+                                Float neighbor_area = 1.f / inverse_area->read(j);
+                                area += w * neighbor_area;
                                 if_(w > .01f, [&] { count += hits->read(j * 2u + side); });
+
+                                // Geometry-only kernel for equal-budget sky
+                                // trials. Zero visibility contributes its
+                                // full area to the normalization.
+                                Float sr = sqrt(dot(delta, delta)) / (1.5f * spacing);
+                                Float st = max(0.f, 1.f - sr);
+                                Float sw = st * st * neighbor_area;
+                                sky_sum += sw * cast<float>(sky_hits->read(j * 2u + side));
+                                sky_area += sw;
                             });
                         }
                     }
                 }
 
-                resolved->write(i, make_float4(flux / max(area, 1e-30f), cast<float>(count)));
+                Float visibility = clamp(sky_sum / max(sky_area * float(sky_rays), 1e-30f), 0.f, 1.f);
+                Float3 irradiance = flux / max(area, 1e-30f) + make_float3(3.14159265359f * environment * visibility);
+                resolved->write(i, make_float4(irradiance, cast<float>(count)));
             });
 
             // Exact primary surface correspondence, cached independently of
@@ -791,7 +820,10 @@ namespace research
                         // avoiding cancellation in camera + direction * t.
                         auto a = tris->read(id * 5u).xyz();
                         Float3 p = a + e1 * u + e2 * v;
-                        receiver_points->write(pixel * samples + sample, make_float4(p, 0.f));
+                        receiver_points->write(pixel * samples + sample, make_float4(p, distance));
+                        Float3 n = normalize(cross(e1, e2));
+                        if_(side != 0u, [&] { n = -n; });
+                        receiver_normals->write(pixel * samples + sample, make_float4(n, 1.f));
                     });
 
                     receivers->write(pixel * samples + sample, make_uint2(id, address));
@@ -800,7 +832,7 @@ namespace research
 
             // Photon-assisted final gather: exact secondary geometry,
             // sky escape or reflected photon flux, plus mesh-light NEE.
-            gather = gpu.compile<2>([&](UInt depth, Float environment) {
+            gather = gpu.compile<2>([&](UInt depth) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 UInt pixel = xy.x + xy.y * size.x;
@@ -809,16 +841,16 @@ namespace research
                     UInt index = pixel * samples + sample;
                     auto receiver = receivers->read(index);
                     UInt id = receiver.x;
-                    Float3 value = make_float3(0.f);
+                    Float3 indirect = make_float3(0.f);
+                    Float3 mesh_hit = make_float3(0.f), mesh_nee = make_float3(0.f);
+                    Float sky_visibility = 0.f;
 
                     if_(id != 0xffffffffu, [&] {
-                        auto e1 = tris->read(id * 5u + 1u).xyz();
-                        auto e2 = tris->read(id * 5u + 2u).xyz();
-                        Float3 n = normalize(cross(e1, e2));
-                        if_(receiver.y % 6u == 3u, [&] { n = -n; });
+                        Float3 n = receiver_normals->read(index).xyz();
                         Float3 point = receiver_points->read(index).xyz();
                         Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
                         Float3 o = point + n * eps;
+                        Float3 tangent = photon_tangent(n), bitangent = cross(n, tangent);
                         UInt rotation_state = (index + 1u) * 0x9e3779b9u ^ 0x85ebca6bu;
                         Float rotation = photon_random(rotation_state);
                         for (auto count : dynamic_range(config.gather_samples))
@@ -833,12 +865,11 @@ namespace research
                                 Float azimuth = cast<float>(count) * .61803398875f + rotation;
                                 Float v = azimuth - floor(azimuth);
                                 Float r = sqrt(u), phi = 6.28318530718f * v;
-                                Float3 t = photon_tangent(n), b = cross(n, t);
-                                Float3 wi = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) +
+                                Float3 wi = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
                                     n * sqrt(max(0.f, 1.f - u)));
                                 auto [distance, blocker, bu, bv] = photon_trace(scene, o, wi, 1e30f);
                                 if_(blocker == 0xffffffffu, [&] {
-                                    value += make_float3(environment);
+                                    sky_visibility += 1.f;
                                 }).else_([&] {
                                     auto se1 = tris->read(blocker * 5u + 1u).xyz();
                                     auto se2 = tris->read(blocker * 5u + 2u).xyz();
@@ -861,7 +892,7 @@ namespace research
                                             // Scale before squaring to avoid overflow.
                                             Float scale = max(max(a, b), 1e-20f);
                                             a /= scale; b /= scale;
-                                            value += le * (a * a / max(a * a + b * b, 1e-30f));
+                                            mesh_hit += le * (a * a / max(a * a + b * b, 1e-30f));
                                         });
                                     }
                                     UInt side = 0u;
@@ -893,17 +924,18 @@ namespace research
                                         irradiance = resolved->read(cell * 2u + side).xyz();
                                         weights = 1.f;
                                     }
-                                    value += rho * irradiance *
+                                    indirect += rho * irradiance *
                                         (.31830988618f / max(weights, 1e-20f));
                                 });
                             });
 
                         }
-                        value /= float(config.gather_samples);
+                        indirect /= float(config.gather_samples);
+                        sky_visibility /= float(config.gather_samples);
+                        mesh_hit /= float(config.gather_samples);
 
                         // Independent light samples, not one shadow
                         // ray for every hemisphere sample.
-                        Float3 mesh_value = make_float3(0.f);
                         for (auto count : dynamic_range(config.light_samples))
                         {
                             UInt state = (index + 1u) ^ ((count + 1u) * 0x85ebca6bu) ^ 0x96a3b117u;
@@ -944,20 +976,114 @@ namespace research
                                             a /= scale; b /= scale;
                                             mis = a * a / max(a * a + b * b, 1e-30f);
                                         });
-                                        mesh_value += emission / max(intensity, 1e-30f) *
+                                        mesh_nee += emission / max(intensity, 1e-30f) *
                                             (float(total_weight) * .31830988618f * cs * cl * mis / d2);
                                     });
                                 });
                             }
                         }
-                        value += mesh_value / float(config.light_samples);
+                        mesh_nee /= float(config.light_samples);
                     });
-                    lighting_cache->write(index, make_float4(value, 0.f));
+                    lighting_cache->write(index, make_float4(indirect, sky_visibility));
+                    mesh_cache->write(index, make_float4(mesh_hit + mesh_nee, 1.f));
                 }
             });
 
-            // No ray queries, photon gathering or reference reads in shading.
-            shade = gpu.compile<2>([&](ImageFloat output, Float environment, Float3 camera) {
+            // Filter independent incident-light estimators before material
+            // evaluation. Sky visibility is Bernoulli-distributed: a bright
+            // sky sample is information, not an outlier to reject. No
+            // radiance-based rejection on sky or direct emitter estimates.
+            auto filter = [&](UInt2 xy, UInt2 size, UInt sample, Float tan_fov,
+                Float3 camera, bool horizontal) {
+                UInt index = (xy.x + xy.y * size.x) * samples + sample;
+                auto receiver = receivers->read(index);
+                auto &source = horizontal ? lighting_cache : filtered_lighting;
+                auto &source_mesh = horizontal ? mesh_cache : filtered_mesh;
+                Float4 center = source->read(index);
+                Float3 center_mesh = source_mesh->read(index).xyz();
+                Float3 indirect = center.xyz(), mesh = center_mesh;
+                Float visibility = center.w;
+
+                if_(receiver.x != 0xffffffffu, [&] {
+                    auto point = receiver_points->read(index);
+                    Float3 p = point.xyz();
+                    auto n = receiver_normals->read(index).xyz();
+                    Float pixel_world = max(1e-5f, 2.f * tan_fov * point.w /
+                        cast<float>(size.y));
+                    Float facing = max(.2f, abs(dot(n, camera - p)) / max(point.w, 1e-5f));
+                    Float radius = float(config.filter_radius);
+                    Float reach = min(spacing * .25f,
+                        pixel_world * (radius + 1.f) / facing);
+                    Float plane = max(1e-5f, min(spacing * .015f, pixel_world * .3f));
+                    Float sky_weight = 1.f, mesh_weight = 1.f, indirect_weight = 1.f;
+
+                    // Separable bounded footprint. Geometry, not brightness,
+                    // decides whether a visibility observation is reusable.
+                    for (auto k : dynamic_range(2u * config.filter_radius + 1u))
+                    {
+                        Int offset = cast<int>(k) - int(config.filter_radius);
+                        if_(offset != 0, [&] {
+                            Int x = cast<int>(xy.x), y = cast<int>(xy.y);
+                            if (horizontal) x += offset;
+                            else y += offset;
+
+                            if_((x >= 0) & (y >= 0) &
+                                (x < cast<int>(size.x)) & (y < cast<int>(size.y)), [&] {
+                                UInt j = (cast<uint32_t>(x) + cast<uint32_t>(y) * size.x) * samples + sample;
+                                auto other = receivers->read(j);
+                                if_(other.x != 0xffffffffu, [&] {
+                                    auto q = receiver_points->read(j);
+                                    auto delta = q.xyz() - p;
+                                    Float d2 = dot(delta, delta);
+                                    if_((d2 < reach * reach) & (abs(dot(n, delta)) < plane), [&] {
+                                        auto on = receiver_normals->read(j).xyz();
+                                        if_((dot(n, on) > .995f) &
+                                            (abs(dot(on, delta)) < plane), [&] {
+                                            Float t = abs(cast<float>(offset)) / (radius + 1.f);
+                                            Float w = (1.f - t * t) * (1.f - d2 / (reach * reach));
+                                            auto v = source->read(j);
+                                            visibility += w * v.w;
+                                            sky_weight += w;
+                                            mesh += w * source_mesh->read(j).xyz();
+                                            mesh_weight += w;
+
+                                            // Reflected photon lighting uses a
+                                            // narrower footprint than direct visibility.
+                                            Float wi = w * max(0.f, 1.f - abs(cast<float>(offset)) / 3.f);
+                                            indirect += wi * v.xyz();
+                                            indirect_weight += wi;
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                    }
+
+                    indirect /= indirect_weight;
+                    mesh /= mesh_weight;
+                    visibility /= sky_weight;
+                });
+
+                return std::pair{make_float4(indirect, clamp(visibility, 0.f, 1.f)), mesh};
+            };
+
+            filter_horizontal = gpu.compile<2>([&](Float tan_fov, Float3 camera) {
+                auto xy = dispatch_id().xy();
+                auto size = dispatch_size().xy();
+                UInt pixel = xy.x + xy.y * size.x;
+                for (auto sample : dynamic_range(samples))
+                {
+                    auto [incident, mesh] = filter(xy, size, sample, tan_fov, camera, true);
+                    UInt index = pixel * samples + sample;
+                    filtered_lighting->write(index, incident);
+                    filtered_mesh->write(index, make_float4(mesh, 1.f));
+                }
+            });
+
+            // Preserve exact primary geometry, albedo and visible emission.
+            // Only incident light is spatially reconstructed.
+            shade = gpu.compile<2>([&](ImageFloat output, Float environment,
+                Float tan_fov, Float3 camera) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 UInt pixel = xy.x + xy.y * size.x;
@@ -965,71 +1091,25 @@ namespace research
 
                 for (auto sample : dynamic_range(samples))
                 {
-                    auto receiver = receivers->read(pixel * samples + sample);
+                    UInt index = pixel * samples + sample;
+                    auto receiver = receivers->read(index);
                     UInt id = receiver.x;
                     Float3 value = make_float3(environment);
 
                     if_(id != 0xffffffffu, [&] {
-                        auto color = tris->read(id * 5u + 3u).xyz();
-                        auto emission = tris->read(id * 5u + 4u).xyz();
-                        UInt index = pixel * samples + sample;
-                        Float3 lighting = lighting_cache->read(index).xyz();
+                        Float4 incident = lighting_cache->read(index);
+                        Float3 mesh = mesh_cache->read(index).xyz();
+
                         if (config.spatial_filter)
                         {
-                            auto e1 = tris->read(id * 5u + 1u).xyz();
-                            auto e2 = tris->read(id * 5u + 2u).xyz();
-                            Float3 n = normalize(cross(e1, e2));
-                            if_(receiver.y % 6u == 3u, [&] { n = -n; });
-                            auto p = receiver_points->read(index).xyz();
-                            Float limit = min(spacing * .0625f, max(1e-5f, .0125f * length(p - camera)));
-                            Float3 sum = lighting;
-                            Float weight = 1.f;
-                            // Same-frame only: pool nearby incident lighting,
-                            // not reflected color. Do not mix across creases
-                            // or depth discontinuities.
-                            for (auto k : dynamic_range(9u))
-                            {
-                                if_(k != 4u, [&] {
-                                    Int dx = cast<int>(k % 3u) - 1;
-                                    Int dy = cast<int>(k / 3u) - 1;
-                                    Int x = cast<int>(xy.x) + dx;
-                                    Int y = cast<int>(xy.y) + dy;
-                                    if_((x >= 0) & (y >= 0) &
-                                        (x < cast<int>(size.x)) & (y < cast<int>(size.y)), [&] {
-                                        UInt j = (cast<uint32_t>(x) + cast<uint32_t>(y) * size.x) * samples + sample;
-                                        auto other = receivers->read(j);
-                                        if_(other.x != 0xffffffffu, [&] {
-                                            auto d = receiver_points->read(j).xyz() - p;
-                                            Float d2 = dot(d, d);
-                                            if_((d2 < limit * limit) &
-                                                (abs(dot(n, d)) < max(1e-5f, .025f * limit)), [&] {
-                                                Float3 on = n;
-                                                if_(other.x != id, [&] {
-                                                    auto a = tris->read(other.x * 5u + 1u).xyz();
-                                                    auto b = tris->read(other.x * 5u + 2u).xyz();
-                                                    on = normalize(cross(a, b));
-                                                    if_(other.y % 6u == 3u, [&] { on = -on; });
-                                                }).else_([&] {
-                                                    if_(other.y % 6u != receiver.y % 6u, [&] { on = -n; });
-                                                });
-                                                if_(dot(n, on) > .995f, [&] {
-                                                    Float3 v = lighting_cache->read(j).xyz();
-                                                    Float l0 = dot(lighting, make_float3(.2126f, .7152f, .0722f));
-                                                    Float l1 = dot(v, make_float3(.2126f, .7152f, .0722f));
-                                                    Float difference = abs(l0 - l1) / max(.025f, max(l0, l1));
-                                                    Float spatial = max(0.f, 1.f - d2 / (limit * limit));
-                                                    Float w = spatial / (1.f + 8.f * difference * difference);
-                                                    sum += w * v;
-                                                    weight += w;
-                                                });
-                                            });
-                                        });
-                                    });
-                                });
-                            }
-                            lighting = sum / weight;
+                            auto [filtered, direct] = filter(xy, size, sample, tan_fov, camera, false);
+                            incident = filtered;
+                            mesh = direct;
                         }
-                        value = emission + color * lighting;
+
+                        auto color = tris->read(id * 5u + 3u).xyz();
+                        auto emission = tris->read(id * 5u + 4u).xyz();
+                        value = emission + color * (incident.xyz() + mesh + environment * incident.w);
                     });
 
                     radiance += value;
@@ -1038,8 +1118,8 @@ namespace research
                 output.write(xy, make_float4(radiance / float(samples), 1.f));
             });
 
-            std::fprintf(stderr, "Photon flux: %u cells, %zu triangles, %.2f MiB total (%.2f MiB receivers), %u mesh paths, %u sky sites/side\n",
-                cell_count, triangles, bytes / 1048576., receiver_bytes / 1048576., config.paths, config.sky_sites);
+            std::fprintf(stderr, "Photon flux: %u cells, %zu triangles, %.2f MiB total (%.2f MiB receivers), %u mesh paths, %u sky trials/side\n",
+                cell_count, triangles, bytes / 1048576., receiver_bytes / 1048576., config.paths, sky_rays);
         }
 
         const char *name() const override
@@ -1050,6 +1130,12 @@ namespace research
         const char *status() const override
         {
             return info;
+        }
+
+        bool needs_update(const Frame &frame) const override
+        {
+            return config.live || !image_valid || !primary_valid ||
+                transport_revision != frame.transport_revision || primary_revision != frame.revision;
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
@@ -1071,11 +1157,11 @@ namespace research
                 }
                 if (frame.environment > 0.f && frame.max_depth > 2u)
                 {
-                    uint32_t count = cell_count * 2u * config.sky_sites;
+                    uint32_t count = cell_count * 2u * config.sky_sites * config.sky_directions;
                     stream << sky(frame.seed ^ 0x85ebca6bu, frame.max_depth, frame.environment).dispatch(count);
                     paths += count;
                 }
-                stream << resolve().dispatch(cell_count * 2u);
+                stream << resolve(frame.environment).dispatch(cell_count * 2u);
                 transport_revision = frame.transport_revision;
             }
 
@@ -1089,14 +1175,16 @@ namespace research
 
             if (camera_changed || transport_changed || !image_valid)
             {
-                stream << gather(frame.max_depth, frame.environment).dispatch(output.size());
-                stream << shade(output, frame.environment, frame.position).dispatch(output.size());
+                stream << gather(frame.max_depth).dispatch(output.size());
+                if (config.spatial_filter)
+                    stream << filter_horizontal(frame.tan_half_fov, frame.position).dispatch(output.size());
+                stream << shade(output, frame.environment, frame.tan_half_fov, frame.position).dispatch(output.size());
                 image_valid = true;
             }
 
             std::snprintf(info, sizeof(info), "%llu source samples | gather %u + %u light spp | %u cells | %.2f MiB | no history%s",
                 (unsigned long long)paths, config.gather_samples, config.light_samples, cell_count,
-                bytes / 1048576., config.live ? " | live rebuild" : (transport_changed ? " | rebuilt" : ""));
+                bytes / 1048576., config.live ? " | live rebuild" : (transport_changed ? " | rebuilt" : (camera_changed ? " | camera update" : " | cached")));
 
             return true;
         }
