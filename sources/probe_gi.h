@@ -210,6 +210,7 @@ namespace research
         using Image = lcompute::Image<float>;
         using B4 = lcompute::Buffer<F4>;
         using S1 = lcompute::Shader1D<>;
+        using CaptureShader = lcompute::Shader1D<U, U, float, float>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3, float, float, float>;
 
         struct Slot {
@@ -224,7 +225,8 @@ namespace research
         B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut;
         S1 _clear, _build_lut;
         lcompute::Shader1D<F3, float> _relocate;
-        lcompute::Shader1D<U, U, float, float> _capture;
+        CaptureShader _capture, _raster_capture;
+        nanite_renderer *_capture_renderer = nullptr;
         lcompute::Shader1D<U, U> _filter, _publish;
         lcompute::Shader1D<U> _project;
         MainShader _main, _raster;
@@ -438,27 +440,7 @@ namespace research
                 _scratch_meta->write(1u, make_float4(p, step));
             });
 
-            _capture = _gpu.compile<1>([&](UInt face, UInt side, Float environment, Float step) {
-                UInt i = dispatch_id().x;
-                Float u = (cast<float>(i % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
-                Float v = (cast<float>(i / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
-                auto d = direction(face, u, v);
-                auto center = _scratch_meta->read(1u).xyz();
-                auto [t, id] = trace(_scene, center, d, 1e30f);
-                Float3 radiance = make_float3(environment);
-                Float depth = min(t, step * 8.f);
-                if_(id != INVALID, [&] {
-                    auto p = center + t * d;
-                    auto n = normal(_scene, id, d);
-                    auto color = _scene.triangles->read(id * 5u + 3u);
-                    auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
-                    auto [irradiance, unused] = indirect(p, n, n, Float(1.f), Float(0.f), false);
-                    // Diffuse-only feedback is energy bounded; emission is injected once.
-                    radiance = emission + clamp(color.xyz(), make_float3(0.f), make_float3(.96f)) *
-                        (1.f - color.w) * irradiance / PI;
-                });
-                _scratch->write(face * side * side + i, make_float4(radiance, depth));
-            });
+            _capture = make_capture(nullptr);
 
             _filter = _gpu.compile<1>([&](UInt level, UInt side) {
                 UInt width = side >> level;
@@ -547,6 +529,127 @@ namespace research
             auto f = f0 + (make_float3(1.f) - f0) * pow(1.f - nv, 5.f);
             auto diffuse = color * (1.f - metal) * (make_float3(1.f) - f) * irradiance / probes::PI;
             return emission + diffuse + radiance * (f0 * lut.x + lut.y);
+        }
+
+        CaptureShader make_capture(const Visibility *visibility_buffer)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            const auto v = visibility_buffer ? *visibility_buffer : Visibility{};
+            return _gpu.compile<1>([&, v](UInt face, UInt side, Float environment, Float step) {
+                UInt i = dispatch_id().x;
+                Float u = (cast<float>(i % side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                Float w = (cast<float>(i / side) + .5f) * (2.f / cast<float>(side)) - 1.f;
+                auto d = direction(face, u, w);
+                auto center = _scratch_meta->read(1u).xyz();
+                Float3 p = center, n = d, color = make_float3(0.f), emission = make_float3(0.f);
+                Float metal = 0.f, depth = step * 8.f;
+                Bool hit = false;
+                if (v.id)
+                {
+                    // Raster capture is exact at the near resolution. Relocated probes
+                    // and missing streamed geometry use the independent exact BVH.
+                    auto key = _scratch_meta->read(0u).xyz();
+                    if_(length(center - key) < step * .0001f, [&] {
+                        UInt x = min((i % side) * SIDE / side + SIDE / side / 2u, SIDE - 1u);
+                        UInt y = min((i / side) * SIDE / side + SIDE / side / 2u, SIDE - 1u);
+                        UInt index = y * SIDE + x;
+                        UInt id = (*v.id)->read(index);
+                        if_(id != INVALID, [&] {
+                            auto cluster = (*v.clusters)->read(id / 128u);
+                            auto info = (*v.info)->read(id / 128u);
+                            UInt slot = (*v.table)->read(cluster.x);
+                            if_(slot != INVALID, [&] {
+                                UInt base = (slot + cluster.y) * 256u;
+                                UInt packed = (*v.pool)->read(base + id % 128u).w;
+                                auto r0 = (*v.transforms)->read(info.y * 3u);
+                                auto r1 = (*v.transforms)->read(info.y * 3u + 1u);
+                                auto r2 = (*v.transforms)->read(info.y * 3u + 2u);
+                                auto vertex = [&](U corner) {
+                                    auto bits = (*v.pool)->read(base + ((packed >> (corner * 8u)) & 255u));
+                                    auto q = make_float3(as<float>(bits.x), as<float>(bits.y), as<float>(bits.z));
+                                    return make_float3(dot(r0.xyz(), q) + r0.w,
+                                        dot(r1.xyz(), q) + r1.w, dot(r2.xyz(), q) + r2.w);
+                                };
+                                auto a = vertex(0u), b = vertex(1u), c = vertex(2u);
+                                // For coarse captures, intersect the actual requested
+                                // direction with the raster triangle plane.
+                                n = normalize(cross(b - a, c - a));
+                                Float den = dot(n, d);
+                                if_(abs(den) > 1e-6f, [&] {
+                                    Float t = dot(n, a - center) / den;
+                                    if_(t > 1e-5f, [&] {
+                                        p = center + t * d;
+                                        auto e0 = b - a, e1 = c - a, e2 = p - a;
+                                        Float aa = dot(e0, e0), ab = dot(e0, e1), bb = dot(e1, e1);
+                                        Float det = aa * bb - ab * ab;
+                                        Float bu = (bb * dot(e0, e2) - ab * dot(e1, e2)) / max(det, 1e-20f);
+                                        Float bv = (aa * dot(e1, e2) - ab * dot(e0, e2)) / max(det, 1e-20f);
+                                        if_((bu >= -.001f) & (bv >= -.001f) & (bu + bv <= 1.001f), [&] {
+                                            depth = min(t, step * 8.f);
+                                            if_(den > 0.f, [&] { n = -n; });
+                                            color = (*v.colors)->read(info.y).xyz();
+                                            if_(info.w < _scene.material_count, [&] {
+                                                emission = _scene.materials->read(info.w * 2u).xyz();
+                                                metal = _scene.materials->read(info.w * 2u + 1u).x;
+                                            });
+                                            hit = true;
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                    });
+                }
+                if_(!hit, [&] {
+                    auto [t, id] = trace(_scene, center, d, 1e30f);
+                    if_(id != INVALID, [&] {
+                        p = center + t * d;
+                        n = normal(_scene, id, d);
+                        auto mat = _scene.triangles->read(id * 5u + 3u);
+                        color = mat.xyz(); metal = mat.w;
+                        emission = _scene.triangles->read(id * 5u + 4u).xyz();
+                        depth = min(t, step * 8.f);
+                        hit = true;
+                    });
+                });
+                Float3 radiance = make_float3(environment);
+                if_(hit, [&] {
+                    auto [irradiance, unused] = indirect(p, n, n, Float(1.f), Float(0.f), false);
+                    radiance = emission + clamp(color, make_float3(0.f), make_float3(.96f)) *
+                        (1.f - metal) * irradiance / PI;
+                });
+                _scratch->write(face * side * side + i, make_float4(radiance, depth));
+            });
+        }
+
+        bool raster_capture(lcompute::Stream &stream, F3 p, U face, U side, float env, float step)
+        {
+            if (!_capture_renderer || !_raster_capture) return false;
+            static constexpr float forward[6][3] = {
+                {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+            };
+            static constexpr float right[6][3] = {
+                {0,0,-1}, {0,0,1}, {1,0,0}, {1,0,0}, {1,0,0}, {-1,0,0}
+            };
+            static constexpr float up[6][3] = {
+                {0,1,0}, {0,1,0}, {0,0,-1}, {0,0,1}, {0,1,0}, {0,1,0}
+            };
+            nanite_camera view{};
+            view.position[0] = p.x; view.position[1] = p.y; view.position[2] = p.z;
+            std::copy_n(forward[face], 3u, view.forward);
+            std::copy_n(right[face], 3u, view.right);
+            std::copy_n(up[face], 3u, view.up);
+            view.near_plane = std::max(step * .00005f, .0001f);
+            view.tan_half_fov_y = 1.f;
+            if (!nanite_render(_capture_renderer, &view))
+            {
+                _capture_renderer = nullptr;
+                return false;
+            }
+            stream << _raster_capture(face, side, env, step).dispatch(side * side);
+            if (!nanite_service(_capture_renderer)) _capture_renderer = nullptr;
+            return true;
         }
 
         MainShader make_main(const Visibility *visibility_buffer)
@@ -694,7 +797,11 @@ namespace research
             if (_stage == 0u)
                 stream << _relocate(center(i), s).dispatch(1u);
             else if (_stage <= 6u)
-                stream << _capture(_stage - 1u, side, frame.environment, s).dispatch(side * side);
+            {
+                if (!frame.raster_capture || !raster_capture(stream, center(i), _stage - 1u,
+                    side, frame.environment, s))
+                    stream << _capture(_stage - 1u, side, frame.environment, s).dispatch(side * side);
+            }
             else if (_stage < 6u + levels)
             {
                 U level = _stage - 6u, w = side >> level;
@@ -734,6 +841,15 @@ namespace research
         void set_visibility(const Visibility &visibility_buffer) override
         {
             if (!_raster) _raster = make_main(&visibility_buffer);
+        }
+
+        void set_capture(nanite_renderer *renderer, const Visibility &visibility_buffer) override
+        {
+            if (renderer && !_raster_capture)
+            {
+                _raster_capture = make_capture(&visibility_buffer);
+                _capture_renderer = renderer;
+            }
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
