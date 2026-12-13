@@ -106,7 +106,9 @@ namespace research
                             max(pdf * d2, 1e-30f));
                         Float weight = max(dot(value, lum), 0.f);
                         total += weight;
-                        if_((weight > 0.f) & (rng(4u) * total < weight), [&] {
+                        Float draw = cast<float>(sample_hash(seed ^ (sample * 0x85ebca6bu) ^
+                            ((k + 1u) * 0xc2b2ae35u) ^ 0x165667b1u) >> 8u) * (1.f / 16777216.f);
+                        if_((weight > 0.f) & (draw * total < weight), [&] {
                             chosen = weight; selected = value; target = lp;
                         });
                     });
@@ -407,18 +409,19 @@ namespace research
 
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward,
             F3 right, F3 up, float tan_fov, uint32_t spp, uint32_t seed,
-            float environment, bool spatial, uint32_t direct_spp)
+            float environment, bool spatial, uint32_t direct_spp, bool reconstruct)
         {
             stream << primary(output, camera, forward, right, up, tan_fov, direct_spp, seed,
                 environment, spatial).dispatch(size)
                 << gather(spacing, spp, seed, environment, spatial).dispatch(grid)
                 << resolve(spacing, 2.f * tan_fov / float(size.y)).dispatch(size)
                 << fallback(seed, environment, spatial, 4u).dispatch(size);
-            for (uint32_t i = 0u; i < 3u; ++i)
+            uint32_t iterations = reconstruct ? 3u : 0u;
+            for (uint32_t i = 0u; i < iterations; ++i)
                 stream << filter(direct_full[i & 1u], indirect_full[i & 1u],
                     direct_full[(i + 1u) & 1u], indirect_full[(i + 1u) & 1u],
                     1u << i, 2.f * tan_fov / float(size.y)).dispatch(size);
-            stream << compose(output, direct_full[1], indirect_full[1]).dispatch(size);
+            stream << compose(output, direct_full[iterations & 1u], indirect_full[iterations & 1u]).dispatch(size);
         }
     };
 }
