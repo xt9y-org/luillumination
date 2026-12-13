@@ -16,6 +16,8 @@ namespace research
         bool raster = false;
         bool raster_capture = true;
         bool geometry_only = false;
+        float sun = 2.f;
+        float probe_budget_ms = 3.f;
     };
 
     struct Visibility {
@@ -36,6 +38,9 @@ namespace research
         virtual uint32_t ready_probes() const { return 0u; }
         virtual uint32_t capacity_probes() const { return 0u; }
         virtual bool raster_probes() const { return false; }
+        virtual uint32_t cached_probes() const { return 0u; }
+        virtual uint32_t coarse_probes() const { return 0u; }
+        virtual float probe_batch_ms() const { return 0.f; }
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
