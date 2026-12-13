@@ -188,7 +188,7 @@ namespace renderer
 
     static size_t TRIANGLES = 0, NODES = 0, UNSUPPORTED = 0;
     static uint32_t FRAME = 0, CHECK_SPP = 0;
-    static uint64_t REVISION = 1;
+    static uint64_t REVISION = 1, CACHE_EPOCH = 1;
     static constexpr uint32_t REFERENCE_SEED = 0x9d872b31u;
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
 
@@ -464,8 +464,10 @@ namespace renderer
             ImGui::Checkbox(DEFERRED_PATH ? "Read back cache counters (slow)" : "Read back ray counters (slow)", &PROFILE_RAYS);
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
-            changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
-            changed |= ImGui::Button("Reset reference and experiment");
+            bool lighting_changed = ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
+            bool reset_requested = ImGui::Button("Reset reference and experiment");
+            changed |= lighting_changed || reset_requested;
+            if (lighting_changed || reset_requested) ++CACHE_EPOCH;
             if (changed)
             {
                 if (REFERENCE.depth != 3) { SPLIT_PATH = false; DEFERRED_PATH = false; SURFACE_PROBES = false; }
@@ -538,7 +540,7 @@ namespace renderer
             PRIMARY_BEAMS, static_cast<uint32_t>(SAMPLE_GROUP_LIMIT), SURFACE_PROBES, PROBE_RECONSTRUCT,
             static_cast<uint32_t>(PROBE_SPACING), static_cast<uint32_t>(DIRECT_SPP),
             SPLIT_PATH, static_cast<uint32_t>(SPLIT_SPP), 3u, DEFERRED_PATH, RADIANCE_CACHE,
-            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS, PERSISTENT_WAVEFRONT, static_cast<uint32_t>(DEFERRED_COVERAGE), FAR_CONES
+            static_cast<uint32_t>(DEFERRED_DIRECT), static_cast<uint32_t>(DEFERRED_INDIRECT), COMPACT_BVH, RASTER_PRIMARY, VOXEL_DDA, static_cast<uint32_t>(DIRECT_PROPOSALS), NORMAL_LIGHTS, FUSED_WAVEFRONT, DENSE_WAVEFRONT, DEFERRED_ADAPTIVE, PACKET_SHADOWS, PERSISTENT_WAVEFRONT, static_cast<uint32_t>(DEFERRED_COVERAGE), FAR_CONES, CACHE_EPOCH
         };
     }
 
@@ -1071,6 +1073,7 @@ namespace renderer
             input.persistent_wavefront = test.persistent;
             input.deferred_coverage = test.coverage;
             input.far_cones = test.cones;
+            input.cache_epoch = uint64_t(k) + 1u;
             if (test.cones && !SOFTWARE_GEOMETRY->voxel_ready) continue;
             input.deferred_direct = test.direct;
             input.deferred_indirect = test.spp;
