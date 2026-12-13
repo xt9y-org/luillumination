@@ -69,9 +69,12 @@ namespace research
         Float sy = direction[ky] / direction[kz];
         Float sz = 1.f / direction[kz];
 
+        Float3 ax = make_float3(cast<float>(kx == 0u), cast<float>(kx == 1u), cast<float>(kx == 2u));
+        Float3 ay = make_float3(cast<float>(ky == 0u), cast<float>(ky == 1u), cast<float>(ky == 2u));
+        Float3 az = make_float3(cast<float>(kz == 0u), cast<float>(kz == 1u), cast<float>(kz == 2u));
         auto project = [&](Float3 v) {
-            Float z = v[kz];
-            return make_float3(v[kx] - sx * z, v[ky] - sy * z, z * sz);
+            Float z = dot(v, az);
+            return make_float3(dot(v, ax) - sx * z, dot(v, ay) - sy * z, z * sz);
         };
 
         auto test_leaf = [&](UInt ref) {
@@ -95,7 +98,7 @@ namespace research
                     if_(det < 0.f, [&] { sign = -1.f; });
                     if_((scaled_t * sign > 0.f) &
                         (scaled_t * sign < best * abs(det)), [&] {
-                        best = scaled_t / det;
+                        if (!any_hit) best = scaled_t / det;
                         hit = i;
                         if (any_hit) break_();
                     });
@@ -159,23 +162,33 @@ namespace research
                 });
                 pending = cast<uint32_t>(valid.x) | (cast<uint32_t>(valid.y) << 1u) |
                     (cast<uint32_t>(valid.z) << 2u) | (cast<uint32_t>(valid.w) << 3u);
-                if_(pending != 0u, [&] {
+                // Process leaf siblings from the current register-resident
+                // node before loading it again. Descending saves only the mask.
+                loop([&] {
+                    if_(pending == 0u, [&] { break_(); });
                     UInt slot = 0u;
                     if_(depth < 24u, [&] {
-                        auto t = select(make_float4(1e30f), near_t, valid);
+                        auto t = select(make_float4(1e30f), near_t,
+                            ((make_uint4(pending) & lane_bits) != make_uint4(0u)));
                         Float nearest = min(min(t.x, t.y), min(t.z, t.w));
                         slot = select(3u, 2u, t.z == nearest);
                         slot = select(slot, 1u, t.y == nearest);
                         slot = select(slot, 0u, t.x == nearest);
                     }).else_([&] {
-                        slot = select(3u, 2u, valid.z);
-                        slot = select(slot, 1u, valid.y);
-                        slot = select(slot, 0u, valid.x);
+                        slot = select(3u, 2u, (pending & 4u) != 0u);
+                        slot = select(slot, 1u, (pending & 2u) != 0u);
+                        slot = select(slot, 0u, (pending & 1u) != 0u);
                     });
                     UInt ref = refs[slot];
                     pending &= ~(1u << slot);
                     if_((ref & SoftwareScene::leaf_bit) != 0u, [&] {
                         test_leaf(ref);
+                        if (any_hit)
+                            if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                        auto live = near_t <= make_float4(best);
+                        UInt mask = cast<uint32_t>(live.x) | (cast<uint32_t>(live.y) << 1u) |
+                            (cast<uint32_t>(live.z) << 2u) | (cast<uint32_t>(live.w) << 3u);
+                        pending &= mask;
                     }).else_([&] {
                         if_(depth < 24u, [&] {
                             trail2 = (trail2 << 4u) | (trail1 >> 28u);
@@ -185,6 +198,7 @@ namespace research
                         depth += 1u;
                         group = ref;
                         pending = 15u;
+                        break_();
                     });
                 });
             });
