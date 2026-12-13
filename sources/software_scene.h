@@ -102,11 +102,35 @@ namespace research
             std::vector<Primitive> primitives;
             std::vector<Binary> tree;
             primitives.reserve(geometry.triangles.size());
+            const char *instance_storage = std::getenv("LUILLUMINATION_INSTANCE_VERTICES");
+            bool request_instances = source && instance_storage && instance_storage[0] == '1';
             for (uint32_t i = 0; i < geometry.triangles.size(); ++i)
             {
                 const auto &t = geometry.triangles[i];
                 Bounds b;
                 b.grow(t.a); b.grow(t.b); b.grow(t.c);
+                if (request_instances)
+                {
+                    const auto &inst = source->instances[t.instance_id];
+                    const auto &mesh = source->meshes[inst.mesh_id];
+                    for (uint32_t a = 0u; a < 3u; ++a)
+                    {
+                        double magnitude = std::abs(double(inst.transform[a * 4u + 3u]));
+                        for (uint32_t j = 0u; j < 3u; ++j)
+                        {
+                            double maximum = 0.;
+                            for (uint32_t k = 0u; k < 3u; ++k)
+                            {
+                                size_t index = size_t(mesh.indices[size_t(t.primitive_id) * 3u + k]) * 3u + j;
+                                maximum = std::max(maximum, std::abs(double(mesh.positions[index])));
+                            }
+                            magnitude += maximum * std::abs(double(inst.transform[a * 4u + j]));
+                        }
+                        double error = std::max(1e-8, magnitude * 7.62939453125e-6);
+                        b.lo[a] = std::nextafter(float(double(b.lo[a]) - error), -INFINITY);
+                        b.hi[a] = std::nextafter(float(double(b.hi[a]) + error), INFINITY);
+                    }
+                }
                 primitives.push_back({b, t.center(), i});
             }
             auto build = [&](auto &&self, uint32_t first, uint32_t end, uint32_t depth) -> uint32_t {
@@ -724,8 +748,7 @@ namespace research
             std::vector<luisa::uint2> source_ids;
             std::vector<luisa::uint4> source_triangles;
             std::vector<luisa::float4> source_rows;
-            const char *instance_storage = std::getenv("LUILLUMINATION_INSTANCE_VERTICES");
-            if (source && instance_storage && instance_storage[0] == '1')
+            if (request_instances)
             {
                 size_t old_bytes = v.size() * sizeof(luisa::float4) +
                     (indices.size() + blocks.size()) * sizeof(uint32_t);
@@ -769,6 +792,9 @@ namespace research
                     }
                     v.swap(local_vertices);
                     packed_vertices = false; instanced_vertices = true;
+                    // Voxel domain was built from unexpanded world scene bounds.
+                    // Until rebuilt for transformed storage, use the BVH instead.
+                    voxel_ready = false;
                     indices.assign(1u, 0u); blocks.assign(1u, 0u);
                 }
             }
