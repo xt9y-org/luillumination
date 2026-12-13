@@ -3,6 +3,7 @@
 #include "sources/realtime_path.h"
 #include "sources/path_fast.h"
 #include "sources/path_wavefront.h"
+#include "sources/surface_probes.h"
 #include <memory>
 #include <vector>
 
@@ -15,6 +16,8 @@ namespace research
         uint32_t frame, seed, max_depth, samples_per_frame;
         bool denoise, profile_rays, wavefront, hierarchical_lights, adaptive, reorder, solid_angle, environment_nee, profile_time, fast_raw, primary_beams;
         uint32_t group_limit;
+        bool surface_probes;
+        uint32_t probe_spacing, direct_spp;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -74,6 +77,7 @@ namespace research
         Filter filter;
         Compose compose;
         std::unique_ptr<PathWavefront> queued;
+        std::unique_ptr<SurfaceProbes> probes;
         bool guides_ready = false;
         uint32_t spp = 0;
         size_t pixels;
@@ -113,7 +117,7 @@ namespace research
             return (guides_ready ? pixels * sizeof(luisa::float4) * 9 : 0u) +
                 buffers.counter_capacity * sizeof(luisa::uint4) + partial_capacity * sizeof(luisa::float4) +
                 size_t(tile_width) * tile_height * primary_stride * sizeof(uint32_t) +
-                (queued ? queued->working_bytes() : 0u);
+                (queued ? queued->working_bytes() : 0u) + (probes ? probes->bytes() : 0u);
         }
 
         bool render(lcompute::Stream &stream, const Frame &frame,
@@ -122,9 +126,10 @@ namespace research
             // Each dispatch writes an independent frame from local sample sums.
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
-            bool denoise = frame.denoise && !frame.wavefront;
+            bool use_probes = frame.surface_probes && frame.max_depth == 3u;
+            bool denoise = frame.denoise && !frame.wavefront && !use_probes;
             size_t counter_count = pixels;
-            if (frame.profile_rays) buffers.allocate_counters(gpu, pixels);
+            if (frame.profile_rays && !use_probes) buffers.allocate_counters(gpu, pixels);
             cache_ms = 0.;
             // Allocate and compile optional modes once, on explicit activation.
             if (denoise && !guides_ready)
@@ -148,7 +153,19 @@ namespace research
             active_groups = 1u;
             bool use_fast = frame.fast_raw && frame.max_depth == 3u && !frame.wavefront &&
                 !denoise && !frame.adaptive && !frame.solid_angle && !frame.environment_nee;
-            if (use_fast)
+            if (use_probes)
+            {
+                uint32_t spacing = std::clamp(frame.probe_spacing, 2u, 16u);
+                if (!probes || probes->step() != spacing)
+                {
+                    if (probes) stream.synchronize();
+                    probes = std::make_unique<SurfaceProbes>(gpu, scene, output.size(), spacing);
+                }
+                probes->render(stream, output, frame.position, frame.forward, frame.right,
+                    frame.up, frame.tan_half_fov, spp, seed, frame.environment,
+                    frame.hierarchical_lights, std::clamp(frame.direct_spp, 1u, 16u));
+            }
+            else if (use_fast)
             {
                 constexpr size_t budget = 32u * 1024u * 1024u;
                 for (uint32_t group : {16u, 8u, 4u, 2u})
@@ -235,7 +252,7 @@ namespace research
             }
 
             counts = {};
-            if (frame.profile_rays)
+            if (frame.profile_rays && !use_probes)
             {
                 // Copy only the live range, even if an earlier mode grew the buffer.
                 readback.resize(counter_count);
