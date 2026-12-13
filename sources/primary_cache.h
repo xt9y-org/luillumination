@@ -18,10 +18,10 @@ namespace research
         auto &children = scene.children;
         auto &parents = scene.parents;
         return gpu.compile<2>([&](Float3 camera, Float3 forward, Float3 right,
-            Float3 up, Float tan_fov, UInt width, UInt height, UInt tile) {
+            Float3 up, Float tan_fov, UInt width, UInt height, UInt tile, UInt2 tile_origin, UInt grid_width) {
             set_block_size(8u, 8u, 1u);
-            auto xy = dispatch_id().xy();
-            UInt offset = (xy.y * dispatch_size().x + xy.x) * primary_stride;
+            auto xy = dispatch_id().xy() + tile_origin;
+            UInt offset = (xy.y * grid_width + xy.x) * primary_stride;
             Float inv_h = 1.f / cast<float>(height);
             // Match the exact pixel jitter domain, with a small angular guard.
             Float x0 = (2.f * cast<float>(xy.x * tile) - cast<float>(width)) * inv_h * tan_fov - 1e-5f;
