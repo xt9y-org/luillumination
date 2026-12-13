@@ -138,7 +138,7 @@ namespace research
                 });
             });
         }
-        if (voxel)
+        if (voxel && scene.voxel_ready)
         {
             // Exact DDA through bounded cell lists. Crowded cells, unstable
             // ray origins or exhausted traversal budget restart BVH traversal.
