@@ -249,7 +249,7 @@ namespace research
                     auto o = origin->read(slot).xyz();
                     auto d = direction->read(slot).xyz();
                     auto base = scene.boxes->read(0u).xyz();
-                    auto extent = scene.boxes->read(1u).xyz();
+                    auto extent = scene.boxes->read(1u).xyz() * 65535.f;
                     auto f = clamp((o - base) / max(extent, make_float3(1e-6f)),
                         make_float3(0.f), make_float3(.999999f)) * 4.f;
                     UInt key = (cast<uint32_t>(f.x) | (cast<uint32_t>(f.y) << 2u) |
