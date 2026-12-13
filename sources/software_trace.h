@@ -39,7 +39,7 @@ namespace research
         lcompute::UInt &box_tests, lcompute::UInt &triangle_tests,
         lcompute::UInt candidate = 0xffffffffu,
         lcompute::Buffer<uint32_t> *primary_cache = nullptr,
-        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false)
+        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false, bool voxel = false)
     {
         using namespace lcompute;
         auto &tris = scene.vertices;
@@ -135,6 +135,91 @@ namespace research
                         test_triangle((*primary_cache)->read(cache_offset + 1u + i));
                     // A complete conservative list replaces root traversal.
                     group = SoftwareScene::invalid;
+                });
+            });
+        }
+        if (voxel)
+        {
+            // Exact DDA through bounded cell lists. Crowded cells, unstable
+            // ray origins or exhausted traversal budget restart BVH traversal.
+            constexpr uint32_t dim = SoftwareScene::voxel_dim;
+            const auto &lo = scene.voxel_origin;
+            const auto &step = scene.voxel_step;
+            Float3 go = (origin - make_float3(lo[0], lo[1], lo[2])) /
+                make_float3(step[0], step[1], step[2]);
+            Float3 gd = direction / make_float3(step[0], step[1], step[2]);
+            if_(group != SoftwareScene::invalid, [&] {
+                Bool safe = max(abs(go.x), max(abs(go.y), abs(go.z))) < 1024.f;
+                if_(safe, [&] {
+                    Float entry = 0.f, exit = best;
+                    Float3 inv = make_float3(0.f);
+                    Bool inside = true;
+                    for (uint32_t a = 0u; a < 3u; ++a)
+                    {
+                        if_(abs(gd[a]) < 1e-20f, [&] {
+                            inside = inside & (go[a] >= 0.f) & (go[a] <= float(dim));
+                        }).else_([&] {
+                            inv[a] = 1.f / gd[a];
+                            Float t0 = -go[a] * inv[a];
+                            Float t1 = (float(dim) - go[a]) * inv[a];
+                            entry = max(entry, min(t0, t1));
+                            exit = min(exit, max(t0, t1));
+                        });
+                    }
+                    if_(!inside | (entry > exit), [&] {
+                        group = SoftwareScene::invalid;
+                    }).else_([&] {
+                        Float3 at = go + gd * entry;
+                        Bool reliable = (min(at.x, min(at.y, at.z)) >= -.001f) &
+                            (max(at.x, max(at.y, at.z)) <= float(dim) + .001f);
+                        if_(reliable, [&] {
+                            Int3 cell = make_int3(0), stride = make_int3(0);
+                            Float3 next = make_float3(1e30f), delta = make_float3(1e30f);
+                            for (uint32_t a = 0u; a < 3u; ++a)
+                            {
+                                cell[a] = clamp(cast<int>(floor(at[a])), 0, int(dim) - 1);
+                                if_(abs(gd[a]) >= 1e-20f, [&] {
+                                    stride[a] = select(-1, 1, gd[a] > 0.f);
+                                    Float boundary = cast<float>(cell[a] + select(0, 1, gd[a] > 0.f));
+                                    next[a] = max(entry, (boundary - go[a]) * inv[a]);
+                                    delta[a] = abs(inv[a]);
+                                });
+                            }
+                            Bool complete = false;
+                            for (auto iter : dynamic_range(3u * dim + 8u))
+                            {
+                                UInt index = cast<uint32_t>(cell.x + cell.y * int(dim) + cell.z * int(dim * dim));
+                                UInt offset = index * SoftwareScene::voxel_stride;
+                                UInt count = scene.voxel_cells->read(offset);
+                                if_(count == SoftwareScene::invalid, [&] { break_(); });
+                                for (auto j : dynamic_range(count))
+                                {
+                                    test_triangle(scene.voxel_cells->read(offset + 1u + j));
+                                    if (any_hit)
+                                        if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                                }
+                                if (any_hit)
+                                    if_(hit != SoftwareScene::invalid, [&] { complete = true; break_(); });
+                                UInt axis = 0u;
+                                if_(next.y < next.x, [&] { axis = 1u; });
+                                if_(next.z < next[axis], [&] { axis = 2u; });
+                                Float boundary = next[axis];
+                                // The grid lists overlap shared boundaries. Do
+                                // not terminate on a numerically ambiguous tie.
+                                Float guard = max(abs(boundary) * 2e-6f, 1e-7f);
+                                if_((best < boundary - guard) | (exit < boundary - guard), [&] {
+                                    complete = true; break_();
+                                });
+                                if_(stride[axis] == 0, [&] { break_(); });
+                                cell[axis] += stride[axis];
+                                if_((cell[axis] < 0) | (cell[axis] >= int(dim)), [&] {
+                                    complete = true; break_();
+                                });
+                                next[axis] += delta[axis];
+                            }
+                            if_(complete, [&] { group = SoftwareScene::invalid; });
+                        });
+                    });
                 });
             });
         }
