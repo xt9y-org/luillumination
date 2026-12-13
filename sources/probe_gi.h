@@ -212,7 +212,7 @@ namespace research
         using B4 = lcompute::Buffer<F4>;
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, U, float, float>;
-        using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3, float, float, float>;
+        using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3, float, float, float, U>;
 
         struct Slot {
             std::array<int, 3> wanted{}, published{};
@@ -603,6 +603,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             info.pixel.language = NativeShaderLanguage::GLSL;
             info.pixel.source = pixel;
             info.pixel.entry_point = "main";
+            info.pixel.push_constant_size = sizeof(RasterCamera);
             auto compiled = ext->compile_raster(info);
             if (!compiled.ok()) return;
             auto metadata = ext->load_raster(compiled);
@@ -727,7 +728,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace lcompute;
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye, Float3 forward,
-                Float3 right, Float3 up, Float tan_fov, Float environment, Float mirror) {
+                Float3 right, Float3 up, Float tan_fov, Float environment, Float mirror, UInt geometry_only) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float sx = (2.f * (cast<float>(xy.x) + .5f) / cast<float>(size.x) - 1.f) *
@@ -753,7 +754,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto n = normal(_scene, id, d);
                     auto color = _scene.triangles->read(id * 5u + 3u);
                     auto mat = _scene.triangles->read(id * 5u + 4u);
-                    rgb = shade(p, n, d, color.xyz(), mat.xyz(), color.w, mat.w, environment, mirror);
+                    if_(geometry_only != 0u, [&] {
+                        rgb = color.xyz();
+                    }).else_([&] {
+                        rgb = shade(p, n, d, color.xyz(), mat.xyz(), color.w, mat.w, environment, mirror);
+                    });
                 });
                 output.write(xy, make_float4(rgb, 1.f));
             });
@@ -899,7 +904,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
-            update(stream, frame);
+            if (!frame.geometry_only) update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
             if (raster)
             {
@@ -909,7 +914,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             auto &shader = raster ? _raster : _main;
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
-                frame.tan_half_fov, frame.environment, frame.reflectivity).dispatch(output.size());
+                frame.tan_half_fov, frame.environment, frame.reflectivity, U(frame.geometry_only)).dispatch(output.size());
             return true;
         }
     };
