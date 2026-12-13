@@ -1016,6 +1016,16 @@ namespace renderer
                     (unsigned long long)r[2], (unsigned long long)r[3],
                     rays ? r[2] / rays : 0., rays ? r[3] / rays : 0.);
             }
+            if (test.deferred)
+            {
+                input.profile_time = true;
+                input.profile_rays = false;
+                experiment.algorithm->render(init::STREAM, input, experiment.image);
+                auto ms = experiment.algorithm->pass_times();
+                std::printf("[path-stage] %-14s primary=%.3f ms direct=%.3f ms indirect=%.3f ms update=%.3f ms beam=%.3f ms\n",
+                    test.name, ms[0], ms[1], ms[2], ms[3], experiment.algorithm->cache_time());
+                input.profile_time = false;
+            }
             if (test.cache)
             {
                 input.profile_rays = true;
