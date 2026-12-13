@@ -351,12 +351,46 @@ namespace research
                     frontier[largest] = n.left;
                     frontier.insert(frontier.begin() + largest + 1, n.right);
                 }
+                // Assign children to directional octants once. Traversal can
+                // select a near-side order from ray signs without sorting.
+                std::array<uint32_t, 8> ordered{};
+                ordered.fill(invalid);
+                V extent = sub(bounds.hi, bounds.lo);
+                std::array<V, 8> relative{};
+                for (uint32_t j = 0u; j < frontier.size(); ++j)
+                    for (uint32_t a = 0u; a < 3u; ++a)
+                    {
+                        const auto &b = tree[frontier[j]].bounds;
+                        relative[j][a] = extent[a] > 0.f ?
+                            ((b.lo[a] - bounds.lo[a]) + (b.hi[a] - bounds.lo[a])) / extent[a] - 1.f : 0.f;
+                    }
+                uint32_t used = 0u;
+                for (uint32_t k = 0u; k < frontier.size(); ++k)
+                {
+                    float best = -INFINITY;
+                    uint32_t child = 0u, slot = 0u;
+                    for (uint32_t j = 0u; j < frontier.size(); ++j)
+                    {
+                        if (used & (1u << j)) continue;
+                        for (uint32_t o = 0u; o < 8u; ++o)
+                        {
+                            if (ordered[o] != invalid) continue;
+                            float score = 0.f;
+                            for (uint32_t a = 0u; a < 3u; ++a)
+                                score += relative[j][a] * ((o & (1u << a)) ? 1.f : -1.f);
+                            if (score > best) { best = score; child = j; slot = o; }
+                        }
+                    }
+                    used |= 1u << child;
+                    ordered[slot] = frontier[child];
+                }
                 uint32_t child_base = uint32_t(compact.size() / 5u);
                 uint32_t leaf_base = uint32_t(leaf_refs.size());
                 uint32_t internal = 0u, leaf = 0u, meta[2]{}, q[3][4]{};
-                for (uint32_t j = 0; j < frontier.size(); ++j)
+                for (uint32_t j = 0; j < 8u; ++j)
                 {
-                    const auto n = tree[frontier[j]];
+                    if (ordered[j] == invalid) continue;
+                    const auto n = tree[ordered[j]];
                     uint32_t m;
                     if (n.count)
                     {
@@ -379,8 +413,8 @@ namespace research
                     compact[id * 5u + 2u + a] = luisa::make_uint4(q[a][0], q[a][1], q[a][2], q[a][3]);
                 compact.resize(compact.size() + size_t(internal) * 5u);
                 uint32_t next = child_base;
-                for (auto child : frontier)
-                    if (!tree[child].count) self(self, child, next++);
+                for (auto child : ordered)
+                    if (child != invalid && !tree[child].count) self(self, child, next++);
             };
             wide8(wide8, 0u, 0u);
             compact_count = uint32_t(compact.size() / 5u);
