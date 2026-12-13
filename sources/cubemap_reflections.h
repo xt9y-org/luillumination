@@ -1500,6 +1500,32 @@ namespace research
             return {sum,clamp(remaining,0.f,1.f)};
         }
 
+        // Spatially blend the low-frequency, baked irradiance of the
+        // stationary probes. Unlike parallax cones this is a continuous
+        // normal-dependent approximation; it is not exact local visibility.
+        lcompute::Float3 fallback_irradiance(lcompute::Float3 p,lcompute::Float3 n,bool indirect)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            const auto &valid=indirect?_gi_valid:_light_valid;
+            const auto &atlas=indirect?_diffuse_atlas:_sky_atlas;
+            Float3 sum=make_float3(0.f);
+            Float weights=0.f;
+            for(auto k:dynamic_range(COUNT)){
+                if_(valid->read(k)!=0u,[&]{
+                    auto delta=p-_metadata->read(k*3u).xyz();
+                    Float floor_radius=std::max(.1f,_scene.extent*.035f);
+                    Float w=1.f/max(dot(delta,delta),floor_radius*floor_radius);
+                    // Inverse fourth-power distance keeps the nearest room
+                    // dominant while allowing continuous overlap transitions.
+                    w*=w;
+                    sum+=sample(atlas,k*GI_LEAVES,UInt(GI_SIDE),UInt(GI_SIDE),n).xyz()*w;
+                    weights+=w;
+                });
+            }
+            return sum/max(weights,1e-20f);
+        }
+
         lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
             lcompute::Float3 p, lcompute::Float3 n, lcompute::Float environment)
         {
@@ -1508,12 +1534,7 @@ namespace research
             Float3 result=emission;
             auto [incident,missing]=blend_coverage(slot,p,n,false);
             if_(missing>.001f,[&]{
-                UInt fallback_slot=receiver_slot(slot,p,n,false);
-                if_(_light_valid->read(fallback_slot)!=0u,[&]{
-                    auto center=_metadata->read(fallback_slot*3u).xyz();
-                    using namespace probes;
-                    incident+=sample(_sky_atlas,fallback_slot*GI_LEAVES,UInt(GI_SIDE),UInt(GI_SIDE),n).xyz()*environment*missing;
-                });
+                incident+=fallback_irradiance(p,n,false)*environment*missing;
             });
             result+=base_color(_scene,id,p)*incident;
             return result;
@@ -1563,11 +1584,7 @@ namespace research
             using namespace lcompute;
             auto [rgb,missing]=blend_coverage(slot,p,n,true);
             if_(missing>.001f,[&]{
-                UInt fallback_slot=receiver_slot(slot,p,n,true);
-                if_(_gi_valid->read(fallback_slot)!=0u,[&]{
-                    using namespace probes;
-                    rgb+=sample(_diffuse_atlas,fallback_slot*GI_LEAVES,UInt(GI_SIDE),UInt(GI_SIDE),n).xyz()*missing;
-                });
+                rgb+=fallback_irradiance(p,n,true)*missing;
             });
             return rgb;
         }
