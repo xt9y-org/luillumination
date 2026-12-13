@@ -225,6 +225,7 @@ namespace renderer
     static std::array<luisa::float3,3> COVERAGE_ORIGINS{};
     static research::EnergyStats ENERGY_STATS{};
     static bool ENERGY_VALID=false;
+    static bool AUTO_COMPARE=false;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -275,7 +276,7 @@ namespace renderer
             ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
             ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
             ImGui::Checkbox("Automatic stationary coverage", &AUTO_COVERAGE);
-            ImGui::Text("Additional planned probes: %u", COVERAGE_COUNT);
+            ImGui::Text("Coverage-selected probes: %u", COVERAGE_COUNT);
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
@@ -289,7 +290,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0Cubemap GI + lit reflections\0Diffuse cone GI only\0Area gathering GI only (slow)\0Transport radiance faces\0Cached area GI only\0");
+                "Unlit + reflections\0Reflections only\0Unlit geometry\0Cubemap faces\0Cubemap radial depth\0Cubemap world normals\0Cubemap direct radiance\0Direct lighting only\0Cubemap GI + lit reflections\0Diffuse cone GI only\0Area gathering GI only (slow)\0Transport radiance faces\0Cached area GI only\0Missing receiver coverage\0Rejected light transfers\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -344,8 +345,9 @@ namespace renderer
             {
                 if(ImGui::Button("Configure diffuse reference comparison")){
                     SHOW_REFERENCE=true; REFERENCE.paused=false; REFLECTION_MODE=8; REFLECTIVITY=0.f;
-                    GI_INTENSITY=1.f; reset();
+                    GI_INTENSITY=1.f; AUTO_COMPARE=true; reset();
                 }
+                ImGui::Checkbox("Automatic energy comparison at target SPP", &AUTO_COMPARE);
                 ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
                 ImGui::Checkbox("Pause reference", &REFERENCE.paused);
                 ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
@@ -630,7 +632,9 @@ namespace renderer
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
 
-                if (ImGui::Button("Measure current images"))
+                if (ImGui::Button("Measure current images") ||
+                    (AUTO_COMPARE && !COMPARISON.measured && REFERENCE.spp>=uint32_t(REFERENCE.target) &&
+                    (!experiment.algorithm || !experiment.algorithm->baking())))
                     compare(experiment);
 
                 if (COMPARISON.measured)
@@ -693,6 +697,121 @@ namespace init
             node = n.escape;
         }
         return best;
+    }
+
+    // Coverage planning is independent of the model name. Score stationary
+    // positions by newly visible area-weighted representative surface points.
+    static bool coverage_visible(const research::Geometry &g,research::V o,research::V target)
+    {
+        auto d=research::sub(target,o);
+        float len=std::sqrt(research::dot(d,d));
+        if(len<.01f)return false;
+        d=research::scale(d,1.f/len);
+        float far=std::max(0.f,len-std::max(.003f,len*.0002f));
+        uint32_t node=0u;
+        while(node<g.nodes.size()){
+            const auto &n=g.nodes[node];float lo=0.f,hi=far;bool hit=true;
+            for(int a=0;a<3;++a){
+                if(std::abs(d[a])<1e-12f){hit&=o[a]>=n.lo[a]&&o[a]<=n.hi[a];continue;}
+                float t0=(n.lo[a]-o[a])/d[a],t1=(n.hi[a]-o[a])/d[a];
+                lo=std::max(lo,std::min(t0,t1));hi=std::min(hi,std::max(t0,t1));
+            }
+            if(!hit||hi<lo){node=n.escape;continue;}
+            if(!n.count){++node;continue;}
+            for(uint32_t i=n.first;i<n.first+n.count;++i){
+                const auto &t=g.triangles[i];auto e1=research::sub(t.b,t.a),e2=research::sub(t.c,t.a);
+                auto q=research::cross(d,e2);float det=research::dot(e1,q);
+                if(std::abs(det)<1e-12f)continue;
+                auto delta=research::sub(o,t.a),h=research::cross(delta,e1);
+                float u=research::dot(delta,q)/det,v=research::dot(d,h)/det,t0=research::dot(e2,h)/det;
+                if(u>=0.f&&v>=0.f&&u+v<=1.f&&t0>.0001f&&t0<far)return false;
+            }
+            node=n.escape;
+        }
+        return true;
+    }
+
+    static void plan_coverage(const research::Geometry &g,float extent)
+    {
+        using research::V;
+        constexpr size_t N=192u;
+        struct Target{V p,n;};
+        std::vector<Target> targets;
+        double area=0.0;
+        auto triangle_area=[](const research::Triangle &t){
+            auto n=research::cross(research::sub(t.b,t.a),research::sub(t.c,t.a));
+            return .5*std::sqrt(double(research::dot(n,n)));
+        };
+        for(const auto &t:g.triangles)area+=triangle_area(t);
+        if(!(area>0.0))return;
+        double prefix=0.0;
+        for(const auto &t:g.triangles){
+            prefix+=triangle_area(t);
+            while(targets.size()<N&&prefix>=area*(double(targets.size())+.5)/double(N)){
+                auto n=research::cross(research::sub(t.b,t.a),research::sub(t.c,t.a));
+                float l=std::sqrt(research::dot(n,n));
+                if(l<=1e-12f)break;
+                targets.push_back({t.center(),research::scale(n,1.f/l)});
+            }
+        }
+        if(targets.empty())return;
+        auto p=::renderer::INITIAL_PROBE;
+        V origin{p.x,p.y,p.z};
+        std::vector<V> candidates;
+        auto extent3=research::sub(g.hi,g.lo);
+        float clearance=std::max(.03f,extent*.003f);
+        // Sample multiple heights and both sides of the scene; reject
+        // positions inside walls and positions exposed on too many axes.
+        for(int z=0;z<3;++z)for(int y=0;y<4;++y)for(int x=0;x<5;++x){
+            V q{g.lo[0]+extent3[0]*(float(x)+.5f)/5.f,
+                g.lo[1]+extent3[1]*(float(y)+.5f)/4.f,
+                g.lo[2]+extent3[2]*(float(z)+.5f)/3.f};
+            int closed=0;bool clear=true;
+            for(int a=0;a<3;++a)for(float sign:{-1.f,1.f}){
+                float d=proxy_distance(g,q,a,sign);
+                clear&=d>clearance;closed+=std::isfinite(d);
+            }
+            if(clear&&closed>=4&&proxy_distance(g,q,1,-1.f)<extent*.4f)candidates.push_back(q);
+        }
+        // Target-derived candidates help narrow corridors missed by the grid.
+        for(size_t i=0;i<targets.size();i+=8){
+            for(float sign:{-1.f,1.f}){
+                auto q=research::add(targets[i].p,research::scale(targets[i].n,sign*std::max(.2f,extent*.025f)));
+                bool inside=true;
+                for(int a=0;a<3;++a)inside&=q[a]>g.lo[a]+clearance&&q[a]<g.hi[a]-clearance;
+                if(!inside||!coverage_visible(g,q,targets[i].p))continue;
+                int closed=0;bool clear=true;
+                for(int a=0;a<3;++a)for(float side:{-1.f,1.f}){
+                    float d=proxy_distance(g,q,a,side);clear&=d>clearance;closed+=std::isfinite(d);
+                }
+                if(clear&&closed>=4)candidates.push_back(q);
+            }
+        }
+        // A visible target gets a quality score, not just a hit bit: oblique,
+        // distant captures cover less useful angular area than nearby ones.
+        auto score=[&](V q,const Target &t){
+            auto delta=research::sub(q,t.p);float dist=std::sqrt(research::dot(delta,delta));
+            if(dist<clearance||!coverage_visible(g,q,t.p))return 0.f;
+            float facing=std::abs(research::dot(t.n,delta))/dist;
+            return std::clamp(facing*extent/std::max(dist*3.f,clearance),0.f,1.f);
+        };
+        std::vector<float> covered(targets.size());
+        for(size_t j=0;j<targets.size();++j)covered[j]=score(origin,targets[j]);
+        std::vector<std::vector<float>> values(candidates.size(),std::vector<float>(targets.size()));
+        for(size_t i=0;i<candidates.size();++i)for(size_t j=0;j<targets.size();++j)values[i][j]=score(candidates[i],targets[j]);
+        ::renderer::COVERAGE_COUNT=0u;
+        for(unsigned slot=0;slot<3u;++slot){
+            size_t best=candidates.size();float gain=.25f;
+            for(size_t i=0;i<candidates.size();++i){
+                float sum=0.f;
+                for(size_t j=0;j<targets.size();++j)sum+=std::max(0.f,values[i][j]-covered[j]);
+                if(sum>gain){best=i;gain=sum;}
+            }
+            if(best==candidates.size())break;
+            auto q=candidates[best];
+            ::renderer::COVERAGE_ORIGINS[::renderer::COVERAGE_COUNT++]=luisa::make_float3(q[0],q[1],q[2]);
+            for(size_t j=0;j<targets.size();++j)covered[j]=std::max(covered[j],values[best][j]);
+        }
     }
 
     static void renderer()
@@ -759,25 +878,7 @@ namespace init
                         ::renderer::BOX_MAX[0][axis] = p[axis] + positive + padding;
                 }
             }
-            // Pre-place additional stationary probes only when CPU geometry
-            // confirms a clear segment and a minimum clearance at the endpoint.
-            if(path.find("sponza")!=std::string::npos && inside){
-                auto p=::renderer::INITIAL_PROBE;
-                research::V origin{p.x,p.y,p.z};
-                for(float sign:{-1.f,1.f}){
-                    float room=proxy_distance(cpu_geometry,origin,0,sign);
-                    float travel=std::min(7.f,std::isfinite(room)?room*.45f:7.f);
-                    if(travel<1.5f)continue;
-                    auto q=origin;q[0]+=sign*travel;
-                    bool clear=true;
-                    for(int axis=0;axis<3;++axis)for(float side:{-1.f,1.f}){
-                        float distance=proxy_distance(cpu_geometry,q,axis,side);
-                        clear&=distance>.2f;
-                    }
-                    if(clear && ::renderer::COVERAGE_COUNT<3u)
-                        ::renderer::COVERAGE_ORIGINS[::renderer::COVERAGE_COUNT++]=luisa::make_float3(q[0],q[1],q[2]);
-                }
-            }
+            plan_coverage(cpu_geometry,geometry.extent);
             ::renderer::BOX_INITIALIZED = true;
         }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
@@ -830,7 +931,7 @@ namespace init
                     using namespace lcompute;
                     // Preserve exact unlit, depth and normal diagnostics. All
                     // physical radiance modes use the same HDR display as reference.
-                    if_((mode==6u)|(mode>=7u),[&]{research::display(image,source,exposure);}).else_([&]{
+                    if_((mode==6u)|((mode>=7u)&(mode<=12u)),[&]{research::display(image,source,exposure);}).else_([&]{
                         auto xy=dispatch_id().xy();
                         auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
                         image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
