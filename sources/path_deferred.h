@@ -1,6 +1,8 @@
 #pragma once
 
 #include "sources/path_split.h"
+#include "sources/far_field_cones.h"
+#include <memory>
 
 namespace research
 {
@@ -45,6 +47,51 @@ namespace research
         return result;
     }
 
+    // Optional far-field estimator for the final continuation only. Exact
+    // near intersections retain contact geometry. Direct emitter NEE uses
+    // its full weight because the continuation excludes emitter emission.
+    static lcompute::Float3 secondary_cone_radiance(SoftwareScene &scene,
+        FarFieldCones &cones, lcompute::Float3 p, lcompute::Float3 n, lcompute::UInt id,
+        lcompute::UInt sample, lcompute::UInt seed, lcompute::Float environment,
+        lcompute::Bool spatial, bool compact, bool voxel)
+    {
+        using namespace lcompute;
+        auto color = scene.materials->read(scene.material_ids->read(id) * 2u).xyz();
+        Float3 result = make_float3(0.f);
+        if_(max(color.x, max(color.y, color.z)) > 0.f, [&] {
+            auto direct = probe_direct(scene, p, n, sample, 2u, seed, spatial, false, nullptr, compact, voxel);
+            auto d = sample_cosine(n, sample_dimension(scene.directions, sample, 6u, seed),
+                sample_dimension(scene.directions, sample, 7u, seed));
+            auto o = offset_ray(p, n);
+            auto [near_t, near_id] = probe_trace(scene, o, d, cones.near_distance(), false, nullptr, compact, voxel);
+            Float t = near_t;
+            UInt hit = near_id;
+            Bool exact = true;
+            Float3 incoming = make_float3(0.f);
+            if_(near_id == SoftwareScene::invalid, [&] {
+                auto [value, valid] = cones.trace(o, d, environment);
+                if_(valid, [&] { incoming = value; exact = false; })
+                    .else_([&] {
+                        auto [distance, id2] = probe_trace(scene, o, d, 1e30f, false, nullptr, compact, voxel);
+                        t = distance; hit = id2;
+                    });
+            });
+            if_(exact, [&] {
+                incoming = make_float3(environment);
+                if_(hit != SoftwareScene::invalid, [&] {
+                    auto p2 = o + d * t;
+                    Float3 n2 = scene.normals->read(hit).xyz();
+                    if_(dot(n2, d) > 0.f, [&] { n2 = -n2; });
+                    auto a = scene.materials->read(scene.material_ids->read(hit) * 2u).xyz();
+                    incoming = a * probe_direct(scene, p2, n2, sample, 8u, seed, spatial, false,
+                        nullptr, compact, voxel);
+                });
+            });
+            result = color * (direct + incoming);
+        });
+        return result;
+    }
+
     // One fresh jittered primary sample per pixel, reused only within the
     // frame. Lighting is evaluated at that exact hit, not screen-space probes.
     // Optional cache approximates ONLY continuation after a secondary hit.
@@ -76,6 +123,8 @@ namespace research
         float cell;
         bool compact_mode, voxel_mode, cache_mode, raster_mode;
         uint32_t coverage_mode;
+        bool cone_mode;
+        std::unique_ptr<FarFieldCones> far_field;
         bool initialized = false, previous_spatial = false;
         float previous_environment = 0.f;
         uint32_t update_cursor = 0u;
@@ -84,10 +133,11 @@ namespace research
         std::array<double, 4> timings{};
         std::array<uint64_t, 2> hit_miss{};
         DeferredPath(lcompute::Device &gpu, SoftwareScene &scene, luisa::uint2 resolution,
-            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel, bool cache, bool raster, uint32_t coverage)
-            : size(resolution), compact_mode(compact), voxel_mode(voxel), cache_mode(cache), raster_mode(raster), coverage_mode(coverage)
+            lcompute::Buffer<uint32_t> &beam_cache, bool compact, bool voxel, bool cache, bool raster, uint32_t coverage, bool cone)
+            : size(resolution), compact_mode(compact), voxel_mode(voxel), cache_mode(cache), raster_mode(raster), coverage_mode(coverage), cone_mode(cone)
         {
             using namespace lcompute;
+            if (cone && !cache && scene.voxel_ready) far_field = std::make_unique<FarFieldCones>(gpu, scene);
             position = gpu.create_image<float>(PixelStorage::FLOAT4, size);
             normal = gpu.create_image<float>(PixelStorage::FLOAT4, size);
             if (coverage_mode > 1u)
@@ -315,7 +365,10 @@ namespace research
                                         });
                                     });
                                     if_(!found, [&] {
-                                        sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial, nullptr, compact, voxel);
+                                        if (far_field)
+                                            sum += secondary_cone_radiance(scene, *far_field, q, qn, hit, i, h,
+                                                environment, spatial, compact, voxel);
+                                        else sum += secondary_radiance(scene, q, qn, hit, i, h, environment, spatial, nullptr, compact, voxel);
                                     });
                                 });
                         }
@@ -374,13 +427,14 @@ namespace research
         bool cache_enabled() const { return cache_mode; }
         bool raster_enabled() const { return raster_mode; }
         uint32_t coverage() const { return coverage_mode; }
+        bool cones() const { return cone_mode; }
         size_t bytes() const
         {
             size_t pixels = size_t(size.x) * size.y;
             return pixels * (coverage_mode > 1u ? 3u : 2u) * sizeof(F4) +
                 (cache_mode ? pixels : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(luisa::uint2)) +
                 (cache_mode ? capacity : 1u) * (sizeof(U4) + sizeof(F4) + sizeof(uint32_t) + sizeof(float)) +
-                std::max(size_t(1), projection_slots * 3u) * sizeof(F4);
+                std::max(size_t(1), projection_slots * 3u) * sizeof(F4) + (far_field ? far_field->bytes() : 0u);
         }
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
@@ -390,6 +444,7 @@ namespace research
             timings = {}; hit_miss = {};
             report = report && cache;
             auto start = std::chrono::steady_clock::now();
+            if (far_field) far_field->prepare(stream, seed, spatial);
             auto finish = [&](size_t i) {
                 if (!profile) return;
                 stream.synchronize();
