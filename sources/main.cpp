@@ -197,7 +197,9 @@ namespace renderer
     static bool SHOW_REFERENCE = false, MATERIAL_COLORS = false;
     static bool SHOW_NANITE = false;
     static bool RASTER = true;
-    static bool RASTER_CAPTURE = false;
+    static bool RASTER_CAPTURE = true;
+    static bool BAKE_PAUSED = false;
+    static float BAKE_BUDGET = 3.f;
     static bool PARALLAX = true;
     static bool ROUGHNESS_OVERRIDE = true, ASSIGN_ALL = false;
     static int REFLECTION_MESH = 0;
@@ -265,6 +267,8 @@ namespace renderer
             ImGui::TextUnformatted("Static captures | no screen accumulation");
             ImGui::SliderFloat("Diffuse GI intensity", &GI_INTENSITY, 0.f, 2.f);
             ImGui::SliderInt("Diffuse bounces", &GI_BOUNCES, 1, 4);
+            ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
+            ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
@@ -304,7 +308,17 @@ namespace renderer
                 ImGui::Text("Capture origin: %.2f %.2f %.2f", p.x, p.y, p.z);
                 ImGui::Text("Cubemaps: %u / %u | 256 x 256 x 6", reflection.ready_probes(), reflection.capacity_probes());
                 ImGui::Text("GI ready: %u / %u", reflection.ready_gi(), reflection.ready_probes());
-                ImGui::TextUnformatted(reflection.baking() ? "Baking capture / transport / GGX..." : "Static captures ready");
+                ImGui::Text("Stage: %s", reflection.bake_stage());
+                ImGui::TextUnformatted(reflection.baking() ? "Baking (unlit preview until GI ready)" : "Static captures ready");
+                if (ImGui::CollapsingHeader("Stage timings"))
+                {
+                    ImGui::TextUnformatted(PROFILE ? "Isolated CPU + GPU (synchronized)" : "Bake completion latency (incl. queue)");
+                    for (uint32_t i = 0; i < reflection.timing_count(); ++i)
+                    {
+                        double ms = reflection.timing_ms(i);
+                        if (ms > 0.0) ImGui::Text("%s: %.3f ms", reflection.timing_name(i), ms);
+                    }
+                }
             }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
@@ -325,7 +339,7 @@ namespace renderer
             if (ImGui::SliderFloat("Nanite LOD", &LOD, .5f, 16.f) && init::NANITE && init::NANITE->renderer)
                 nanite_set_lod_pixels(init::NANITE->renderer, LOD);
 
-            ImGui::Checkbox("Synchronous integrator timings", &PROFILE);
+            ImGui::Checkbox("Isolated stage timings (sync)", &PROFILE);
             if (PROFILE)
                 ImGui::Text("Reference batch (CPU+GPU): %.3f ms", REFERENCE.milliseconds);
 
@@ -364,7 +378,7 @@ namespace renderer
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES)
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE
         };
     }
 
