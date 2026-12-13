@@ -170,7 +170,39 @@ namespace research
             std::vector<uint32_t> emitters;
             std::vector<double> weights;
             std::vector<float> probability(primitives.size(), 0.f);
-            v.reserve(primitives.size() * 3);
+            const char *packed_option = std::getenv("LUILLUMINATION_PACKED_TRIANGLES");
+            bool request_packed = packed_option && packed_option[0] == '1';
+            std::vector<uint32_t> indices, blocks;
+            if (request_packed)
+            {
+                indices.reserve(primitives.size());
+                blocks.reserve((primitives.size() + vertex_block_size - 1u) / vertex_block_size);
+            }
+            else v.reserve(primitives.size() * 3);
+            // A block contains at most 192 unique vertices; a local index
+            // therefore fits in one byte. Exact IEEE coordinates are retained.
+            struct VertexSlot { std::array<uint32_t, 3> key{}; uint32_t index = invalid; };
+            std::array<VertexSlot, 512> dictionary{};
+            auto vertex_bits = [](V p) {
+                std::array<uint32_t, 3> key{};
+                for (uint32_t a = 0u; a < 3u; ++a) std::memcpy(&key[a], &p[a], sizeof(float));
+                return key;
+            };
+            auto intern = [&](V vertex) {
+                auto key = vertex_bits(vertex);
+                uint32_t hash = (key[0] * 0x9e3779b9u) ^ (key[1] * 0x85ebca6bu) ^ (key[2] * 0xc2b2ae35u);
+                hash ^= hash >> 16u;
+                uint32_t slot = hash & 511u;
+                while (dictionary[slot].index != invalid && dictionary[slot].key != key)
+                    slot = (slot + 1u) & 511u;
+                if (dictionary[slot].index == invalid)
+                {
+                    uint32_t local = uint32_t(v.size()) - blocks.back();
+                    dictionary[slot] = {key, local};
+                    v.push_back(pack(vertex));
+                }
+                return dictionary[slot].index;
+            };
             std::vector<uint32_t> material_index;
             material_index.reserve(primitives.size());
             std::map<std::array<float, 6>, uint32_t> material_map;
@@ -181,7 +213,17 @@ namespace research
                 auto e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), n = cross(e1, e2);
                 float len = std::sqrt(dot(n, n)), area = .5f * len;
                 // Keep original vertices for shared-edge intersection consistency.
-                v.push_back(pack(t.a)); v.push_back(pack(t.b)); v.push_back(pack(t.c));
+                if (request_packed)
+                {
+                    if (i % vertex_block_size == 0u)
+                    {
+                        blocks.push_back(uint32_t(v.size()));
+                        for (auto &entry : dictionary) entry.index = invalid;
+                    }
+                    uint32_t a = intern(t.a), b = intern(t.b), c = intern(t.c);
+                    indices.push_back(a | (b << 8u) | (c << 16u));
+                }
+                else { v.push_back(pack(t.a)); v.push_back(pack(t.b)); v.push_back(pack(t.c)); }
                 std::array<float, 6> key{t.color[0], t.color[1], t.color[2],
                     t.emission[0], t.emission[1], t.emission[2]};
                 auto [it, inserted] = material_map.emplace(key, uint32_t(m.size() / 2));
@@ -191,6 +233,25 @@ namespace research
                 double power = double(area) * (.2126 * t.emission[0] + .7152 * t.emission[1] + .0722 * t.emission[2]);
                 if (power > 0.0) { emitters.push_back(i); weights.push_back(power); }
             }
+
+            if (request_packed)
+            {
+                size_t packed_bytes = v.size() * sizeof(luisa::float4) +
+                    (indices.size() + blocks.size()) * sizeof(uint32_t);
+                size_t flat_bytes = primitives.size() * 3u * sizeof(luisa::float4);
+                packed_vertices = packed_bytes < flat_bytes;
+                if (!packed_vertices)
+                {
+                    v.clear(); v.reserve(primitives.size() * 3u);
+                    indices.clear(); blocks.clear();
+                    for (const auto &p : primitives)
+                    {
+                        const auto &t = geometry.triangles[p.id];
+                        v.push_back(pack(t.a)); v.push_back(pack(t.b)); v.push_back(pack(t.c));
+                    }
+                }
+            }
+            if (!packed_vertices) { indices.assign(1u, 0u); blocks.assign(1u, 0u); }
 
             // Four-way nodes in structure-of-arrays order: all four quantized
             // X/Y/Z slabs and the four references are contiguous vector loads.
@@ -557,6 +618,8 @@ namespace research
             }
 
             vertices = gpu.create_buffer<luisa::float4>(v.size());
+            vertex_indices = gpu.create_buffer<uint32_t>(indices.size());
+            vertex_blocks = gpu.create_buffer<uint32_t>(blocks.size());
             materials = gpu.create_buffer<luisa::float4>(m.size());
             material_ids = gpu.create_buffer<uint32_t>(material_index.size());
             normals = gpu.create_buffer<luisa::float4>(normals_cpu.size());
@@ -576,8 +639,9 @@ namespace research
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
                 material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + (spatial.size() + oriented.size()) * sizeof(luisa::uint4) +
                 emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
-                (leaf_refs.size() + voxels.size()) * sizeof(uint32_t);
-            stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
+                (leaf_refs.size() + voxels.size() + indices.size() + blocks.size()) * sizeof(uint32_t);
+            stream << vertices.copy_from(v.data()) << vertex_indices.copy_from(indices.data())
+                << vertex_blocks.copy_from(blocks.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << compact_nodes.copy_from(compact.data()) << compact_leaves.copy_from(leaf_refs.data())
