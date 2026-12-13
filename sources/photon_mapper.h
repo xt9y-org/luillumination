@@ -144,8 +144,9 @@ namespace research
         uint32_t sky_directions = 2;
         bool live = false;
         bool spatial_filter = true;
-        uint32_t filter_radius = 2;
+        uint32_t filter_radius = 1;
         uint32_t control_samples = 16;
+        uint32_t control_sites = 2;
         bool control_variates = true;
     };
 
@@ -217,6 +218,7 @@ namespace research
             const uint32_t sky_samples = config.sky_sites;
             const uint32_t sky_rays = sky_samples * config.sky_directions;
             const uint32_t control_count = config.control_samples;
+            const uint32_t control_sites = std::min(config.control_sites, sky_samples);
             const size_t receiver_count = size_t(resolution.x) * resolution.y * samples;
             receiver_bytes = receiver_count * (sizeof(luisa::uint2) + (6u + uint32_t(config.control_variates)) * sizeof(luisa::float4));
 
@@ -232,7 +234,7 @@ namespace research
             constexpr uint32_t gather_neighbors = 4u;
             const uint64_t cell_bytes = 28u + 16u + 32u + 16u + neighbor_count * 4u +
                 uint64_t(sky_samples) * 2u * sizeof(luisa::float4) +
-                (config.control_variates ? 2u * (sizeof(luisa::float4) + uint64_t(control_count) * sizeof(uint32_t)) : 0u);
+                (config.control_variates ? 2u * control_sites * (sizeof(luisa::float4) + uint64_t(control_count) * sizeof(uint32_t)) : 0u);
             // Bound the extra microtriangle mapping independently of cell count.
             constexpr uint64_t subdivision_bytes = 32u;
             const uint64_t budget = config.memory_mib ?
@@ -579,8 +581,8 @@ namespace research
             if (config.control_variates)
             {
                 receiver_base = gpu.create_buffer<luisa::float4>(receiver_count);
-                control_records = gpu.create_buffer<uint32_t>(size_t(cell_count) * 2u * control_count);
-                control_mean = gpu.create_buffer<luisa::float4>(size_t(cell_count) * 2u);
+                control_records = gpu.create_buffer<uint32_t>(size_t(cell_count) * 2u * control_sites * control_count);
+                control_mean = gpu.create_buffer<luisa::float4>(size_t(cell_count) * 2u * control_sites);
             }
             receiver_normals = gpu.create_buffer<luisa::float4>(receiver_count);
             mesh_cache = gpu.create_buffer<luisa::float4>(receiver_count);
@@ -939,10 +941,11 @@ namespace research
                     UInt i = dispatch_id().x;
                     UInt key = i / control_count;
                     UInt trial = i % control_count;
-                    UInt site = (key / 2u) * sky_samples + trial % sky_samples;
+                    UInt side_key = key / control_sites;
+                    UInt site = (side_key / 2u) * sky_samples + key % control_sites;
                     Float3 p = sky_points->read(site).xyz();
                     Float3 n = sky_normals->read(site).xyz();
-                    if_((key & 1u) != 0u, [&] { n = -n; });
+                    if_((side_key & 1u) != 0u, [&] { n = -n; });
                     Float3 tangent = photon_tangent(n), bitangent = cross(n, tangent);
                     Float3 wi = control_direction(n, tangent, bitangent, key, trial);
                     Float eps = max(1e-5f, 1e-7f * max(abs(p.x), max(abs(p.y), abs(p.z))));
@@ -988,39 +991,65 @@ namespace research
                             rotation = photon_random(rotation_state);
                         }
 
-                        // Blend neighboring control means. Select their
-                        // matching directional samples with precisely the
-                        // same weights, so the baseline cancels in expectation.
-                        UInt4 keys = make_uint4(receiver.y / 3u);
-                        Float4 weights = make_float4(0.f), confidence = make_float4(0.f);
-                        Float weight_sum = 0.f;
+                        // Each control integral now belongs to one fixed
+                        // point. Choose the closest compatible points, not
+                        // the centroid of an unrelated surface group.
+                        UInt key0 = (receiver.y / 3u) * control_sites;
+                        UInt key1 = key0;
+                        Float d0 = 1e30f, d1 = 1e30f;
+                        Float alpha0 = 0.f, alpha1 = 0.f;
+                        Float mixture = 1.f;
                         if (config.control_variates)
                         {
                             if_(depth > 1u, [&] {
                                 UInt cell = receiver.y / 6u;
                                 UInt side = (receiver.y % 6u) / 3u;
-                                Float3 local = point - luisa::make_float3(origin[0], origin[1], origin[2]);
-                                for (uint32_t k = 0; k < gather_neighbors; ++k)
+                                for (auto k : dynamic_range(gather_neighbors))
                                 {
                                     UInt j = neighbors->read(cell * neighbor_count + k);
                                     if_(j != 0xffffffffu, [&] {
-                                        Float3 delta = sites->read(j).xyz() - local;
-                                        Float r = sqrt(dot(delta, delta)) / support;
-                                        Float t = max(0.f, 1.f - r);
-                                        Float w = t * t * t * t * (1.f + 4.f * r);
-                                        if_(j == cell, [&] { w = max(w, .025f); });
-                                        UInt key = j * 2u + side;
-                                        keys[k] = key;
-                                        weights[k] = w;
-                                        // Reduce the control coefficient for
-                                        // distant sites with weaker correlation.
-                                        Float alpha = clamp(1.f - r, .15f, 1.f);
-                                        confidence[k] = alpha;
-                                        weight_sum += w;
-                                        baseline += (w * alpha) * control_mean->read(key);
+                                        for (auto slot : dynamic_range(control_sites))
+                                        {
+                                            UInt site = j * sky_samples + slot;
+                                            Float3 q = sky_points->read(site).xyz();
+                                            Float3 sn = sky_normals->read(site).xyz();
+                                            if_(side != 0u, [&] { sn = -sn; });
+                                            Float3 delta = q - point;
+                                            Float normal_match = dot(n, sn);
+                                            Float distance2 = dot(delta, delta);
+                                            Float plane = abs(dot(n, delta));
+                                            if_((normal_match > .98f) &
+                                                (plane < .05f * spacing) &
+                                                (abs(dot(sn, delta)) < .05f * spacing) &
+                                                (distance2 < support * support), [&] {
+                                                Float metric = distance2 + 16.f * plane * plane;
+                                                Float confidence = clamp(1.f - sqrt(distance2) /
+                                                    max(.75f * spacing, 1e-8f), 0.f, 1.f) *
+                                                    clamp((normal_match - .98f) * 50.f, 0.f, 1.f);
+                                                UInt key = (j * 2u + side) * control_sites + slot;
+                                                if_(metric < d0, [&] {
+                                                    d1 = d0; key1 = key0; alpha1 = alpha0;
+                                                    d0 = metric; key0 = key; alpha0 = confidence;
+                                                }).else_([&] {
+                                                    if_(metric < d1, [&] {
+                                                        d1 = metric; key1 = key; alpha1 = confidence;
+                                                    });
+                                                });
+                                            });
+                                        }
                                     });
                                 }
-                                baseline /= max(weight_sum, 1e-20f);
+                                if_(d0 < 1e29f, [&] {
+                                    if_(d1 < 1e29f, [&] {
+                                        Float floor_d = max(1e-12f, .0025f * spacing * spacing);
+                                        mixture = (d1 + floor_d) /
+                                            max(d0 + d1 + 2.f * floor_d, 1e-20f);
+                                    });
+                                    baseline = mixture * alpha0 * control_mean->read(key0);
+                                    if_(d1 < 1e29f, [&] {
+                                        baseline += (1.f - mixture) * alpha1 * control_mean->read(key1);
+                                    });
+                                });
                             });
                         }
 
@@ -1034,25 +1063,24 @@ namespace research
                                 Float3 wi = make_float3(0.f);
                                 if (config.control_variates)
                                 {
-                                    Float pick = photon_random(state) * weight_sum;
-                                    UInt key = receiver.y / 3u;
-                                    Float alpha = confidence[0];
-                                    Bool chosen = false;
-                                    for (uint32_t k = 0; k < gather_neighbors; ++k)
-                                    {
-                                        if_(!chosen & (pick < weights[k]), [&] {
-                                            key = keys[k];
-                                            alpha = confidence[k];
-                                            chosen = true;
+                                    if_(d0 < 1e29f, [&] {
+                                        UInt key = key0;
+                                        Float alpha = alpha0;
+                                        if_(photon_random(state) >= mixture, [&] {
+                                            key = key1; alpha = alpha1;
                                         });
-                                        pick -= weights[k];
-                                    }
-                                    UInt trial = min(cast<uint32_t>(photon_random(state) * float(control_count)),
-                                        control_count - 1u);
-                                    auto cached = decode_control(control_records->read(key * control_count + trial));
-                                    indirect -= alpha * cached.xyz();
-                                    sky_visibility -= alpha * cached.w;
-                                    wi = control_direction(n, tangent, bitangent, key, trial);
+                                        UInt trial = min(cast<uint32_t>(photon_random(state) * float(control_count)),
+                                            control_count - 1u);
+                                        auto cached = decode_control(control_records->read(key * control_count + trial));
+                                        indirect -= alpha * cached.xyz();
+                                        sky_visibility -= alpha * cached.w;
+                                        wi = control_direction(n, tangent, bitangent, key, trial);
+                                    }).else_([&] {
+                                        // Thin or disconnected geometry has
+                                        // no reliable control: use the true
+                                        // cosine distribution, not a bad cache.
+                                        wi = photon_cosine(n, state);
+                                    });
                                 }
                                 else
                                 {
@@ -1180,7 +1208,7 @@ namespace research
                     Float radius = float(config.filter_radius);
                     Float reach = min(spacing * .25f,
                         pixel_world * (radius + 1.f) / facing);
-                    Float plane = max(1e-5f, min(spacing * .015f, pixel_world * .3f));
+                    Float plane = max(1e-5f, min(spacing * .005f, pixel_world * .15f));
                     Float sky_weight = 1.f, mesh_weight = 1.f, indirect_weight = 1.f;
 
                     // Separable bounded footprint. Geometry, not brightness,
@@ -1215,7 +1243,7 @@ namespace research
 
                                             // Reflected photon lighting uses a
                                             // narrower footprint than direct visibility.
-                                            Float wi = w * max(0.f, 1.f - abs(cast<float>(offset)) / 3.f);
+                                            Float wi = w * max(0.f, 1.f - abs(cast<float>(offset)) / 2.f);
                                             indirect += wi * v.xyz();
                                             indirect_weight += wi;
                                         });
@@ -1332,8 +1360,9 @@ namespace research
                 stream << resolve(frame.environment).dispatch(cell_count * 2u);
                 if (config.control_variates && frame.max_depth > 1u)
                 {
-                    stream << control_trace().dispatch(cell_count * 2u * config.control_samples);
-                    stream << control_reduce().dispatch(cell_count * 2u);
+                    uint32_t keys = cell_count * 2u * std::min(config.control_sites, config.sky_sites);
+                    stream << control_trace().dispatch(keys * config.control_samples);
+                    stream << control_reduce().dispatch(keys);
                 }
                 transport_revision = frame.transport_revision;
             }
@@ -1355,8 +1384,9 @@ namespace research
                 image_valid = true;
             }
 
-            std::snprintf(info, sizeof(info), "%llu source samples | gather %u + %u light spp | CV %u | %u cells | %.2f MiB | no history%s",
+            std::snprintf(info, sizeof(info), "%llu source samples | gather %u + %u light spp | CV %ux%u | %u cells | %.2f MiB | no history%s",
                 (unsigned long long)paths, config.gather_samples, config.light_samples,
+                config.control_variates ? std::min(config.control_sites, config.sky_sites) : 0u,
                 config.control_variates ? config.control_samples : 0u, cell_count, bytes / 1048576., config.live ? " | live rebuild" : (transport_changed ? " | rebuilt" : (camera_changed ? " | camera update" : " | cached")));
 
             return true;
