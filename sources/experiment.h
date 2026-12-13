@@ -57,7 +57,7 @@ namespace research
         lcompute::Buffer<luisa::float4> partial;
         size_t partial_capacity = 0;
         uint32_t active_groups = 1u;
-        bool fast_ready = false;
+        bool general_ready = false;
         Shader shader, guided_shader;
         Filter filter;
         Compose compose;
@@ -72,7 +72,7 @@ namespace research
     public:
         RealtimePathTracer(lcompute::Device &device, SoftwareScene &geometry, luisa::uint2 resolution)
             : gpu(device), scene(geometry), buffers(gpu),
-              shader(realtime_path_shader(gpu, scene, buffers, false)),
+              fast(fast_path_shader(gpu, scene)), resolve_fast(resolve_fast_path_shader(gpu)),
               pixels(size_t(resolution.x) * resolution.y) {}
 
         const char *name() const override { return "Path tracing"; }
@@ -119,12 +119,6 @@ namespace research
                 !denoise && !frame.adaptive && !frame.profile_rays && !frame.solid_angle && !frame.environment_nee;
             if (use_fast)
             {
-                if (!fast_ready)
-                {
-                    fast = fast_path_shader(gpu, scene);
-                    resolve_fast = resolve_fast_path_shader(gpu);
-                    fast_ready = true;
-                }
                 constexpr size_t budget = 32u * 1024u * 1024u;
                 for (uint32_t group : {4u, 2u})
                     if (spp >= group * 2u && spp % group == 0u &&
@@ -153,6 +147,11 @@ namespace research
             }
             else
             {
+                if (!denoise && !general_ready)
+                {
+                    shader = realtime_path_shader(gpu, scene, buffers, false);
+                    general_ready = true;
+                }
                 auto &trace = denoise ? guided_shader : shader;
                 auto &raw = denoise ? buffers.raw : output;
                 stream << trace(raw, frame.position, frame.forward, frame.right,
