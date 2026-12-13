@@ -27,7 +27,7 @@ namespace research
         luisa::float3 initial_probe{};
         float light_environment = .3f;
         float gi_intensity = 1.f;
-        uint32_t gi_bounces = 2u;
+        uint32_t gi_bounces = 1u;
         float bake_budget_ms = 3.f;
         bool bake_paused = false, profile_stages = false;
         bool auto_coverage = true;
