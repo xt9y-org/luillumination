@@ -265,12 +265,13 @@ namespace research
             auto grid_extent = sub(geometry.hi, geometry.lo);
             for (int a = 0; a < 3; ++a)
                 light_grid_scale[a] = float(light_grid_dim) / std::max(grid_extent[a], 1e-6f);
-            std::vector<uint32_t> emitter_map(primitives.size(), invalid);
-            for (uint32_t i = 0; i < light_count; ++i) emitter_map[emitters[i]] = i;
+            std::vector<uint32_t> emitter_map(light_grid_dim > 1u ? primitives.size() : 1u, invalid);
+            if (light_grid_dim > 1u)
+                for (uint32_t i = 0; i < light_count; ++i) emitter_map[emitters[i]] = i;
 
             uint32_t cells = light_grid_dim * light_grid_dim * light_grid_dim;
-            std::vector<luisa::uint4> spatial(std::max(size_t(1), size_t(cells) * light_count));
-            if (light_count)
+            std::vector<luisa::uint4> spatial(light_grid_dim > 1u ? size_t(cells) * light_count : 1u);
+            if (light_grid_dim > 1u)
             {
                 double global_sum = std::accumulate(weights.begin(), weights.end(), 0.0);
                 std::vector<double> local(light_count), scaled(light_count), pmf(light_count);
