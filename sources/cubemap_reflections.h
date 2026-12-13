@@ -219,7 +219,7 @@ namespace research
         B4 _gi_atlas, _gi_cones, _gi_cone_atlas, _gi_indirect, _gi_receiver;
         B4 _direct_receiver, _direct_samples, _receiver_samples;
         lcompute::Buffer<U> _receiver_indices, _receiver_indices_atlas, _lit_valid;
-        lcompute::Shader1D<U, F3> _receiver_gather;
+        lcompute::Shader1D<U, F3, U, U> _receiver_gather;
         lcompute::Shader1D<U, F3, float> _direct_reconstruct;
         lcompute::Shader1D<U> _publish_receiver_geometry, _publish_direct_samples, _mark_lit;
         B4 _gi_history, _gi_history_atlas;
@@ -1099,13 +1099,13 @@ namespace research
                     _direct_samples->write(i,_direct_receiver->read(slot*RECEIVERS+i));
                 });
             });
-            _receiver_gather = _gpu.compile<1>([&](UInt start, Float3 center) {
+            _receiver_gather = _gpu.compile<1>([&](UInt start, Float3 center, UInt slot, UInt iteration) {
                 UInt i=start+dispatch_id().x, raw=_receiver_indices->read(i);
                 auto g=_geometry_scratch->read(raw);
                 Float3 rgb=make_float3(0.f);
                 if_(g.w>0.f,[&]{
                     auto p=center+raw_direction(raw)*g.w;
-                    rgb=gather(UInt(0u),center,p,g.xyz(),192u,true);
+                    rgb=exchange_gather(slot,center,p,g.xyz(),iteration);
                 });
                 _receiver_samples->write(i,make_float4(rgb,0.f));
             });
@@ -1271,19 +1271,50 @@ namespace research
             return {sum/max(weights,1e-6f),confidence};
         }
 
+        // The assigned capture gets first priority. Neighboring captures fill
+        // only its missing confidence, so adding a probe does not replace an
+        // already well-reconstructed surface with a different estimator.
+        std::pair<lcompute::Float3,lcompute::Float> blend_coverage(lcompute::UInt slot,
+            lcompute::Float3 p,lcompute::Float3 n,bool indirect)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            const auto &valid=indirect?_gi_valid:_light_valid;
+            Float3 sum=make_float3(0.f);
+            Float remaining=1.f;
+            if_(valid->read(slot)!=0u,[&]{
+                auto center=_metadata->read(slot*3u).xyz();
+                auto [rgb,confidence]=receiver_filter(slot,center,p,n,indirect,false);
+                sum=rgb*confidence;
+                remaining=1.f-confidence;
+            });
+            for(auto k:dynamic_range(COUNT)){
+                if_((remaining>.001f)&(k!=slot)&(valid->read(k)!=0u),[&]{
+                    auto center=_metadata->read(k*3u).xyz();
+                    auto [rgb,confidence]=receiver_filter(k,center,p,n,indirect,false);
+                    Float weight=remaining*confidence;
+                    sum+=rgb*weight;
+                    remaining-=weight;
+                });
+            }
+            return {sum,clamp(remaining,0.f,1.f)};
+        }
+
         lcompute::Float3 direct_lookup(lcompute::UInt slot, lcompute::UInt id,
             lcompute::Float3 p, lcompute::Float3 n, lcompute::Float environment)
         {
             using namespace lcompute;
             auto emission=_scene.triangles->read(id*5u+4u).xyz();
             Float3 result=emission;
-            if_(_light_valid->read(slot)!=0u,[&]{
-                auto center=_metadata->read(slot*3u).xyz();
-                auto [incident,confidence]=receiver_filter(slot,center,p,n,false,false);
-                Float3 fallback=make_float3(0.f);
-                if_(confidence<.999f,[&]{fallback=make_float3(environment*sky_visibility(slot,center,p,n,false));});
-                result+=base_color(_scene,id,p)*(incident*confidence+fallback*(1.f-confidence));
+            auto [incident,missing]=blend_coverage(slot,p,n,false);
+            if_(missing>.001f,[&]{
+                UInt fallback_slot=receiver_slot(slot,p,n,false);
+                if_(_light_valid->read(fallback_slot)!=0u,[&]{
+                    auto center=_metadata->read(fallback_slot*3u).xyz();
+                    incident+=make_float3(environment*sky_visibility(fallback_slot,center,p,n,false))*missing;
+                });
             });
+            result+=base_color(_scene,id,p)*incident;
             return result;
         }
 
@@ -1329,11 +1360,12 @@ namespace research
             lcompute::Bool corrected)
         {
             using namespace lcompute;
-            auto center=_metadata->read(slot*3u).xyz();
-            auto [rgb,confidence]=receiver_filter(slot,center,p,n,true,false);
-            Float3 fallback=make_float3(0.f);
-            if_(confidence<.999f,[&]{fallback=cones(slot,p,n,corrected);});
-            return rgb*confidence+fallback*(1.f-confidence);
+            auto [rgb,missing]=blend_coverage(slot,p,n,true);
+            if_(missing>.001f,[&]{
+                UInt fallback_slot=receiver_slot(slot,p,n,true);
+                if_(_gi_valid->read(fallback_slot)!=0u,[&]{rgb+=cones(fallback_slot,p,n,corrected)*missing;});
+            });
+            return rgb;
         }
 
         lcompute::Float3 gi_shade(lcompute::UInt id, lcompute::Float3 p, lcompute::Float3 n,
@@ -1349,8 +1381,7 @@ namespace research
             Float3 indirect = make_float3(0.f), reflected = make_float3(0.f);
             Float3 direct = make_float3(0.f);
             if_(mode == 8u, [&] {
-                UInt light_slot = receiver_slot(slot, p, n, false);
-                direct = direct_lookup(light_slot, id, p, n, environment);
+                direct = direct_lookup(assigned, id, p, n, environment);
             });
             if_(_gi_valid->read(slot) != 0u, [&] {
                 if_(mode == 9u, [&] { indirect = cones(slot, p, n, corrected); }).else_([&] {
@@ -1358,9 +1389,9 @@ namespace research
                     {
                         if_(mode == 10u, [&] {
                             indirect = gather(slot, _metadata->read(slot * 3u).xyz(), p, n, 192u, false);
-                        }).else_([&] { indirect = cached_indirect(slot, p, n, corrected); });
+                        }).else_([&] { indirect = cached_indirect(assigned, p, n, corrected); });
                     }
-                    else indirect = cached_indirect(slot, p, n, corrected);
+                    else indirect = cached_indirect(assigned, p, n, corrected);
                 });
             });
             // Specular reflection still obeys the explicit mesh assignment.
@@ -1783,7 +1814,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             rgb = gi_shade(id, p, n, d, light_environment, gi_intensity, rough, mirror, mode, corrected != 0u, diagnostic);
                         }).else_([&] {
                         if_(mode == 7u, [&] {
-                            rgb = direct_lookup(receiver_slot(assigned_slot(id), p, n, false), id, p, n, light_environment);
+                            rgb = direct_lookup(assigned_slot(id), id, p, n, light_environment);
                         }).else_([&] {
                         if_(mode == 2u, [&] { rgb = albedo; }).else_([&] {
                             Float rough = ite(override_roughness != 0u, roughness, mat.w);
@@ -1986,6 +2017,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _probes[_active] = _pending;
                 _geometry_published = true;
                 _gi_ready[_active] = false;
+                _baked_bounces[_active]=0u;
                 return;
             }
             if (_light_offset < RECEIVERS)
@@ -2073,7 +2105,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 U count=batch(ReceiverGather,RECEIVERS-_receiver_offset,64u);
                 mark(ReceiverGather,count);
-                stream << _receiver_gather(_receiver_offset,_pending.origin).dispatch(count);
+                stream << _receiver_gather(_receiver_offset,_pending.origin,_active,_gi_bounces-1u).dispatch(count);
                 _receiver_offset+=count;return;
             }
             if (_gi_stage == 4u)
@@ -2130,8 +2162,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_lit_offset == total) { ++_lit_level; _lit_offset = 0u; }
                 return;
             }
-            // Commit the entire transport generation on the same stream,
-            // only after every filtered reflection level is complete.
+            // Diffuse data was published earlier. Commit the complete lit
+            // reflection chain independently, after all of its mips are ready.
             mark(PublishGI);
             stream << _lit_publish(_active).dispatch(TEXELS)
                 << _mark_lit(_active).dispatch(1u);
