@@ -186,8 +186,71 @@ namespace research
                                 });
                             }
                             Bool complete = false;
+                            UInt previous_brick = SoftwareScene::invalid, empty_distance = 0u;
                             for (auto iter : dynamic_range(3u * dim + 8u))
                             {
+                                if (scene.distance_skip)
+                                {
+                                    constexpr int bs = int(SoftwareScene::brick_size), bd = int(SoftwareScene::brick_dim);
+                                    Int3 brick = make_int3(cell.x / bs, cell.y / bs, cell.z / bs);
+                                    UInt brick_id = cast<uint32_t>(brick.x + brick.y * bd + brick.z * bd * bd);
+                                    if_(brick_id != previous_brick, [&] {
+                                        empty_distance = scene.brick_distance->read(brick_id);
+                                        previous_brick = brick_id;
+                                    });
+                                    if_(empty_distance > 0u, [&] {
+                                        Int radius = cast<int>(empty_distance) - 1;
+                                        Int3 low = max((brick - radius) * bs, make_int3(0));
+                                        Int3 high = min((brick + radius + 1) * bs - 1, make_int3(int(dim) - 1));
+                                        Int3 crossings = make_int3(0);
+                                        Float3 boundary = make_float3(1e30f);
+                                        for (uint32_t a = 0u; a < 3u; ++a)
+                                        {
+                                            if_(stride[a] != 0, [&] {
+                                                crossings[a] = select(cell[a] - low[a] + 1,
+                                                    high[a] - cell[a] + 1, stride[a] > 0);
+                                                boundary[a] = next[a] + cast<float>(crossings[a] - 1) * delta[a];
+                                            });
+                                        }
+                                        UInt axis = 0u;
+                                        if_(boundary.y < boundary.x, [&] { axis = 1u; });
+                                        if_(boundary.z < boundary[axis], [&] { axis = 2u; });
+                                        Float end = boundary[axis];
+                                        Float guard = max(abs(end) * 4e-6f, 1e-7f);
+                                        if_((best < end - guard) | (exit < end - guard), [&] {
+                                            complete = true; break_();
+                                        });
+                                        Bool safe_skip = (stride[axis] != 0) & (end < 1e29f);
+                                        Int3 advance = make_int3(0);
+                                        for (uint32_t a = 0u; a < 3u; ++a)
+                                        {
+                                            if_(axis == a, [&] { advance[a] = crossings[a]; })
+                                                .else_([&] {
+                                                    if_(stride[a] != 0, [&] {
+                                                        Float q = (end - next[a]) / delta[a];
+                                                        // If the exit intersects a fine-cell edge
+                                                        // within numerical uncertainty, use DDA.
+                                                        Float tolerance = min(.25f, max(1e-4f,
+                                                            guard / delta[a]));
+                                                        if_(abs(q - floor(q + .5f)) <= tolerance, [&] {
+                                                            safe_skip = false;
+                                                        });
+                                                        advance[a] = cast<int>(clamp(floor(q) + 1.f, 0.f, float(dim)));
+                                                        if_(advance[a] >= crossings[a], [&] { safe_skip = false; });
+                                                    });
+                                                });
+                                        }
+                                        if_(safe_skip, [&] {
+                                            cell += stride * advance;
+                                            if_((cell[axis] < 0) | (cell[axis] >= int(dim)), [&] {
+                                                complete = true; break_();
+                                            });
+                                            for (uint32_t a = 0u; a < 3u; ++a)
+                                                next[a] += cast<float>(advance[a]) * delta[a];
+                                            continue_();
+                                        });
+                                    });
+                                }
                                 UInt index = cast<uint32_t>(cell.x + cell.y * int(dim) + cell.z * int(dim * dim));
                                 UInt offset = index * SoftwareScene::voxel_stride;
                                 UInt count = scene.voxel_cells->read(offset);
