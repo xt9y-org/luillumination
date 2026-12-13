@@ -2,6 +2,7 @@
 #include "sources/model.h"
 #include "sources/cam.h"
 #include "sources/experiment.h"
+#include "sources/interactive_path.h"
 #include "sources/research_metrics.h"
 #include "sources/ray_benchmark.h"
 #include <luisa/gui/imgui_window.h>
@@ -57,7 +58,7 @@ typedef struct Reference {
     int target = 2048;
     int per_frame = 1;
     int depth = 3;
-    bool paused = false;
+    bool paused = true;
     double milliseconds = 0.0;
 
 } Reference;
@@ -205,7 +206,10 @@ namespace renderer
     static bool SURFACE_PROBES = false, PROBE_RECONSTRUCT = true;
     static bool SPLIT_PATH = true;
     static int SPLIT_SPP = 16;
-    static bool PERFORMANCE_ONLY = false;
+    static bool PERFORMANCE_ONLY = true;
+    static bool RESPONSIVE_SPLIT = true, GPU_PAUSED = false;
+    static int REGION_SIDE = 32;
+    static std::unique_ptr<research::InteractiveSplit> INTERACTIVE;
     static bool DEFERRED_PATH = false, RADIANCE_CACHE = false, COMPACT_BVH = false, RASTER_PRIMARY = false, VOXEL_DDA = false;
     static int DEFERRED_DIRECT = 2, DEFERRED_INDIRECT = 2, DIRECT_PROPOSALS = 4, DEFERRED_COVERAGE = 1;
     static bool NORMAL_LIGHTS = false, DEFERRED_ADAPTIVE = false, PACKET_SHADOWS = false, PERSISTENT_WAVEFRONT = false, FAR_CONES = false;
@@ -254,8 +258,28 @@ namespace renderer
         ImGui::SetNextWindowSize({400, 370}, ImGuiCond_FirstUseEver);
         if (ImGui::Begin("Research controls"))
         {
+            if (ImGui::Button(GPU_PAUSED ? "Resume rendering (F8)" : "Pause all rendering (F8)"))
+                GPU_PAUSED = !GPU_PAUSED;
+            ImGui::SameLine();
+            if (ImGui::Button("Reset camera to spawn")) { CAMERA->reset_spawn(); reset(); }
+            if (ImGui::Button("Frame model")) { CAMERA->frame_scene(); reset(); }
+            if (ImGui::Checkbox("Responsive split scheduling", &RESPONSIVE_SPLIT))
+            {
+                if (INTERACTIVE) INTERACTIVE->cancel();
+                reset();
+            }
+            if (RESPONSIVE_SPLIT)
+            {
+                ImGui::SliderInt("Render region edge (px)", &REGION_SIDE, 8, 64);
+                ImGui::TextWrapped("One region per UI frame. Move camera for a geometry preview. Full image is published at the selected SPP; no image history.");
+                if (!SPLIT_PATH || DEFERRED_PATH || WAVEFRONT || DENOISE || SURFACE_PROBES ||
+                    ADAPTIVE || SOLID_ANGLE || ENVIRONMENT_NEE || REFERENCE.depth != 3 || PROFILE || PROFILE_RAYS)
+                    ImGui::TextWrapped("Selected mode requires full-frame scheduling. Disable responsive scheduling to run it (may stall UI).");
+                ImGui::TextWrapped("Reference rendering is paused in responsive mode. Disable responsive scheduling to compare live.");
+            }
+            else ImGui::TextWrapped("Full-frame scheduling can block input until GPU work finishes.");
             ImGui::TextWrapped("%s", init::MODEL_PATH);
-            ImGui::Text("%u x %u | %.1f FPS",
+            ImGui::Text("%u x %u | %.1f UI FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
             ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
@@ -494,7 +518,9 @@ namespace renderer
     static void update()
     {
         update_camera();
+        if (ImGui::IsKeyPressed(ImGuiKey_F8, false)) GPU_PAUSED = !GPU_PAUSED;
         controls();
+        if (RESPONSIVE_SPLIT) REFERENCE.paused = true;
         if (PERFORMANCE_ONLY)
         {
             REFERENCE.paused = true; SELF_CHECK = false; SHOW_NANITE = false;
@@ -588,6 +614,24 @@ namespace renderer
         auto &target = init::WINDOW->framebuffer();
         init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
 
+        if (GPU_PAUSED) return;
+
+        if (RESPONSIVE_SPLIT && INTERACTIVE)
+        {
+            if (EXPERIMENTS.size() <= 1u) return;
+            auto &experiment = *EXPERIMENTS[1];
+            auto input = frame(CANDIDATE_SEED + 0x9e3779b9u);
+            if (!research::InteractiveSplit::compatible(input))
+            {
+                INTERACTIVE->cancel(); experiment.valid = false;
+                return;
+            }
+            if (RUN_EXPERIMENTS)
+                experiment.valid = INTERACTIVE->step(init::STREAM, input, experiment.image,
+                    static_cast<uint32_t>(REGION_SIDE));
+            return;
+        }
+
         path_trace(REFERENCE.image, REFERENCE.spp, REFERENCE_SEED, REFERENCE.milliseconds);
 
         if (SELF_CHECK)
@@ -678,6 +722,35 @@ namespace renderer
 
             if (opened)
             {
+                if (i == 1 && RESPONSIVE_SPLIT && INTERACTIVE)
+                {
+                    ImGui::Text("Responsive split | %u SPP target | no history", INTERACTIVE->samples());
+                    ImGui::Text("Software | %u sample groups | %.1f MiB scratch",
+                        INTERACTIVE->sample_groups(), INTERACTIVE->bytes() / 1048576.0);
+                    if (GPU_PAUSED || !RUN_EXPERIMENTS) ImGui::TextUnformatted("Rendering paused.");
+                    else if (!research::InteractiveSplit::compatible(frame(CANDIDATE_SEED)))
+                        ImGui::TextUnformatted("Mode incompatible with responsive split scheduling.");
+                    else
+                    {
+                        ImGui::Text("Regions: %u / %u", INTERACTIVE->completed_regions(), INTERACTIVE->total_regions());
+                        if (INTERACTIVE->frame_ms() > 0.)
+                            ImGui::Text("Last full-image build: %.1f ms (wall)", INTERACTIVE->frame_ms());
+                    }
+                    if (experiment.valid)
+                    {
+                        init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
+                        image(shader);
+                    }
+                    else if (INTERACTIVE->has_preview())
+                    {
+                        ImGui::TextUnformatted("Navigation preview (geometry only; not path-traced lighting)");
+                        INTERACTIVE->show_preview(init::STREAM, shader.viewport_image, EXPOSURE);
+                        image(shader);
+                    }
+                    else ImGui::TextUnformatted("No current output.");
+                    ImGui::End();
+                    continue;
+                }
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
                 else if (experiment.valid)
                     ImGui::Text("%u %s/frame | no history%s", experiment.algorithm->samples(),
@@ -1170,7 +1243,7 @@ namespace renderer
         CAMERA_HOVERED = false;
         if (!PERFORMANCE_ONLY) reference();
         experiments();
-        if (!PERFORMANCE_ONLY) { error(); nanite(); }
+        if (!PERFORMANCE_ONLY && !RESPONSIVE_SPLIT && !GPU_PAUSED) { error(); nanite(); }
     }
 }
 
@@ -1190,6 +1263,7 @@ namespace init
                 experiment->shader.unregister(WINDOW);
         }
 
+        ::renderer::INTERACTIVE.reset();
         ::renderer::EXPERIMENTS.clear();
         for (auto &shader : SHADERS) shader = {};
         REFERENCE_SHADER = {};
@@ -1259,6 +1333,9 @@ int main(int argc, char **argv)
             init::shutdown();
             return 0;
         }
+
+        renderer::INTERACTIVE = std::make_unique<research::InteractiveSplit>(init::GPU,
+            *renderer::SOFTWARE_GEOMETRY, init::RESOLUTION);
 
         while (!init::WINDOW->should_close())
         {
