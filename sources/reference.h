@@ -21,7 +21,7 @@ namespace research
         lcompute::Buffer<luisa::float4> triangles, bounds, materials;
         lcompute::Buffer<luisa::uint4> nodes, texture_info;
         lcompute::Buffer<luisa::float4> triangle_uv;
-        lcompute::Buffer<uint32_t> texture_pixels;
+        lcompute::Buffer<uint32_t> texture_pixels, corner_normals;
         uint32_t texture_count = 0u, mesh_count = 0u;
         lcompute::Buffer<uint32_t> lights;
         uint32_t node_count{}, light_count{}, material_count{};
@@ -34,7 +34,7 @@ namespace research
             std::vector<luisa::float4> t, b;
             std::vector<luisa::uint4> n, texture_desc;
             std::vector<luisa::float4> uv;
-            std::vector<uint32_t> pixels;
+            std::vector<uint32_t> pixels, normals;
             std::vector<uint32_t> material_textures(geometry.materials.size(), UINT32_MAX);
             std::unordered_map<std::string, uint32_t> loaded_textures;
 
@@ -118,11 +118,13 @@ namespace research
             texture_count = uint32_t(texture_desc.size());
             if (texture_count) uv.reserve(geometry.triangles.size() * 2u);
             t.reserve(geometry.triangles.size() * 5);
+            normals.reserve(geometry.triangles.size()*3u);
 
             for (const auto &triangle : geometry.triangles)
             {
                 // Stable mesh identity survives the BVH triangle reorder.
                 t.push_back(pack(triangle.a, float(triangle.mesh_id)));
+                normals.insert(normals.end(),triangle.normals.begin(),triangle.normals.end());
                 t.push_back(pack(sub(triangle.b, triangle.a)));
                 t.push_back(pack(sub(triangle.c, triangle.a)));
                 t.push_back(pack(triangle.color, triangle.metallic));
@@ -174,15 +176,16 @@ namespace research
             std::fprintf(stderr, "[materials] %u diffuse textures, %.1f MiB texels\n",
                 texture_count, double(pixels.size() * sizeof(uint32_t)) / 1048576.0);
             triangles = gpu.create_buffer<luisa::float4>(t.size());
+            corner_normals = gpu.create_buffer<uint32_t>(normals.size());
             bounds = gpu.create_buffer<luisa::float4>(b.size());
             nodes = gpu.create_buffer<luisa::uint4>(n.size());
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
                 n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
-                uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
+                normals.size()*sizeof(uint32_t) + uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
 
-            stream << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
+            stream << corner_normals.copy_from(normals.data()) << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
                 << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
