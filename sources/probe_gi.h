@@ -590,6 +590,12 @@ void main() {
 )";
             constexpr char pixel[] = R"(
 #version 450
+layout(push_constant) uniform Camera {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+} camera;
 layout(location=0) flat in uint triangle_id;
 layout(location=1) in float camera_z;
 layout(location=0) out uvec2 visibility;
