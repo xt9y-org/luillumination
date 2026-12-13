@@ -66,7 +66,7 @@ namespace research
         lcompute::Buffer<uint32_t> owners;
         lcompute::Buffer<luisa::uint2> cache_stats;
         lcompute::Shader2D<Image, F3, F3, F3, F3, float, uint32_t, uint32_t, bool, bool> visibility;
-        lcompute::Shader2D<Image, uint32_t, uint32_t, bool> direct;
+        lcompute::Shader2D<Image, uint32_t, uint32_t, bool, uint32_t, bool> direct;
         lcompute::Shader2D<Image, uint32_t, uint32_t, float, bool, bool, uint32_t, bool> indirect;
         lcompute::Shader1D<bool> clear;
         lcompute::Shader1D<uint32_t, uint32_t, float, bool> update;
@@ -216,7 +216,7 @@ namespace research
                 position->write(xy, P); normal->write(xy, N);
                 output.write(xy, make_float4(L, 1.f));
             });
-            direct = gpu.compile<2>([&](ImageFloat output, UInt spp, UInt seed, Bool spatial) {
+            direct = gpu.compile<2>([&](ImageFloat output, UInt spp, UInt seed, Bool spatial, UInt proposals, Bool oriented) {
                 auto xy = dispatch_id().xy(), wh = dispatch_size().xy();
                 auto p = position->read(xy);
                 if_(p.w > 0.f, [&] {
@@ -227,7 +227,7 @@ namespace research
                         UInt h = sample_hash(xy.y * wh.x + xy.x) ^ seed ^ 0x8c4a351du;
                         Float3 sum = make_float3(0.f);
                         for (auto i : dynamic_range(spp))
-                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel);
+                            sum += probe_primary_direct(scene, p.xyz(), n, i, h, spatial, nullptr, compact, voxel, proposals, oriented);
                         output.write(xy, make_float4(output.read(xy).xyz() + a * sum / cast<float>(spp), 1.f));
                     });
                 });
@@ -326,7 +326,7 @@ namespace research
         void render(lcompute::Stream &stream, Image &output, F3 camera, F3 forward, F3 right, F3 up,
             float fov, uint32_t seed, float environment, bool spatial, uint32_t tile, bool beams,
             uint32_t direct_spp, uint32_t indirect_spp, bool cache, bool profile,
-            bool raster, uint64_t revision, bool report)
+            bool raster, uint64_t revision, bool report, uint32_t proposals, bool oriented)
         {
             timings = {}; hit_miss = {};
             auto start = std::chrono::steady_clock::now();
@@ -345,7 +345,7 @@ namespace research
             }
             stream << visibility(output, camera, forward, right, up, fov, seed, tile, beams, raster).dispatch(size);
             finish(0);
-            stream << direct(output, direct_spp, seed, spatial).dispatch(size);
+            stream << direct(output, direct_spp, seed, spatial, proposals, oriented).dispatch(size);
             finish(1);
             if (cache)
             {
