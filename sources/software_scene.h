@@ -4,6 +4,7 @@
 #include <chrono>
 #include <numeric>
 #include <map>
+#include <cstring>
 
 namespace research
 {
@@ -39,10 +40,10 @@ namespace research
         lcompute::Buffer<luisa::uint2> light_alias;
         lcompute::Buffer<float> light_probability;
         lcompute::Buffer<uint32_t> directions;
-        lcompute::Buffer<luisa::float4> light_bounds;
-        lcompute::Buffer<luisa::uint4> light_nodes;
-        lcompute::Buffer<uint32_t> light_leaves;
-        uint32_t light_node_count = 0;
+        lcompute::Buffer<luisa::uint4> spatial_alias;
+        lcompute::Buffer<uint32_t> emitter_indices;
+        V light_grid_min{}, light_grid_scale{};
+        uint32_t light_grid_dim = 1u;
         uint32_t light_count = 0, wide_count = 0, binary_count = 0;
         size_t bytes = 0;
         double build_ms = 0.0;
@@ -250,60 +251,83 @@ namespace research
                 }
             }
 
-            // Spatial emitter hierarchy. Leaves reference the reordered
-            // triangle IDs; a reverse map evaluates the exact tree selection
-            // probability for BSDF light hits.
-            std::vector<luisa::float4> light_b;
-            std::vector<luisa::uint4> light_n;
-            std::vector<uint32_t> leaf_of(primitives.size(), invalid);
+            // Precompute a spatially varying distribution in each grid cell.
+            // Every cell has full emitter support, with a global-power mixture.
+            // Store actual quantized PMFs, including the alias contribution.
+            constexpr size_t spatial_budget = 16u * 1024u * 1024u;
+            if (light_count > 1u)
+            {
+                for (uint32_t d : {8u, 4u, 2u})
+                    if (size_t(d) * d * d * light_count * sizeof(luisa::uint4) <= spatial_budget)
+                    { light_grid_dim = d; break; }
+            }
+            light_grid_min = geometry.lo;
+            auto grid_extent = sub(geometry.hi, geometry.lo);
+            for (int a = 0; a < 3; ++a)
+                light_grid_scale[a] = float(light_grid_dim) / std::max(grid_extent[a], 1e-6f);
+            std::vector<uint32_t> emitter_map(primitives.size(), invalid);
+            for (uint32_t i = 0; i < light_count; ++i) emitter_map[emitters[i]] = i;
+
+            uint32_t cells = light_grid_dim * light_grid_dim * light_grid_dim;
+            std::vector<luisa::uint4> spatial(std::max(size_t(1), size_t(cells) * light_count));
             if (light_count)
             {
-                std::vector<uint32_t> order(light_count);
-                std::iota(order.begin(), order.end(), 0u);
-                double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-                auto build_light = [&](auto &&self, uint32_t first, uint32_t end, uint32_t parent) -> uint32_t {
-                    Bounds bounds, centers;
-                    double power = 0.0;
-                    for (uint32_t j = first; j < end; ++j)
+                double global_sum = std::accumulate(weights.begin(), weights.end(), 0.0);
+                std::vector<double> local(light_count), scaled(light_count), pmf(light_count);
+                std::vector<uint32_t> small, large, other(light_count), threshold(light_count);
+                small.reserve(light_count); large.reserve(light_count);
+                for (uint32_t cell = 0; cell < cells; ++cell)
+                {
+                    uint32_t coords[3]{cell % light_grid_dim, (cell / light_grid_dim) % light_grid_dim,
+                        cell / (light_grid_dim * light_grid_dim)};
+                    V center{}, half{};
+                    for (int a = 0; a < 3; ++a)
                     {
-                        uint32_t e = order[j];
-                        const auto &p = primitives[emitters[e]];
-                        bounds.grow(p.bounds); centers.grow(p.center);
-                        power += weights[e];
+                        half[a] = .5f * grid_extent[a] / float(light_grid_dim);
+                        center[a] = geometry.lo[a] + (float(coords[a]) + .5f) * 2.f * half[a];
                     }
-                    uint32_t id = uint32_t(light_n.size());
-                    light_n.push_back(luisa::make_uint4(parent, invalid, invalid, invalid));
-                    V center = scale(add(bounds.lo, bounds.hi), .5f);
-                    auto d = sub(bounds.hi, center);
-                    light_b.push_back(pack(center, std::sqrt(dot(d, d))));
-                    light_b.push_back(luisa::make_float4(float(power / total), 0.f, 0.f, 0.f));
-                    if (end - first == 1u)
+                    double floor_dist2 = std::max(double(dot(half, half)) * .0625, 1e-12);
+                    double sum = 0.0;
+                    for (uint32_t i = 0; i < light_count; ++i)
                     {
-                        uint32_t triangle = emitters[order[first]];
-                        light_n[id] = luisa::make_uint4(parent, invalid, invalid, triangle);
-                        leaf_of[triangle] = id;
-                        return id;
+                        const auto &p = primitives[emitters[i]];
+                        auto delta = sub(p.center, center);
+                        local[i] = weights[i] / std::max(double(dot(delta, delta)), floor_dist2);
+                        sum += local[i];
                     }
-                    auto extent = sub(centers.hi, centers.lo);
-                    int axis = extent[1] > extent[0] ? 1 : 0;
-                    if (extent[2] > extent[axis]) axis = 2;
-                    uint32_t mid = first + (end - first) / 2u;
-                    std::nth_element(order.begin() + first, order.begin() + mid, order.begin() + end,
-                        [&](uint32_t a, uint32_t b) {
-                            return primitives[emitters[a]].center[axis] < primitives[emitters[b]].center[axis];
-                        });
-                    uint32_t left = self(self, first, mid, id);
-                    uint32_t right = self(self, mid, end, id);
-                    light_n[id] = luisa::make_uint4(parent, left, right, invalid);
-                    return id;
-                };
-                build_light(build_light, 0u, light_count, invalid);
-            }
-            light_node_count = uint32_t(light_n.size());
-            if (light_n.empty())
-            {
-                light_n.push_back(luisa::make_uint4(invalid));
-                light_b.resize(2, luisa::make_float4(0.f));
+                    small.clear(); large.clear();
+                    std::fill(pmf.begin(), pmf.end(), 0.0);
+                    std::fill(threshold.begin(), threshold.end(), 16777216u);
+                    std::iota(other.begin(), other.end(), 0u);
+                    for (uint32_t i = 0; i < light_count; ++i)
+                    {
+                        scaled[i] = light_count * (.95 * local[i] / sum + .05 * weights[i] / global_sum);
+                        (scaled[i] < 1.0 ? small : large).push_back(i);
+                    }
+                    while (!small.empty() && !large.empty())
+                    {
+                        uint32_t s = small.back(), l = large.back();
+                        small.pop_back(); large.pop_back();
+                        threshold[s] = uint32_t(std::clamp(std::round(scaled[s] * 16777216.0), 1.0, 16777216.0));
+                        other[s] = l;
+                        scaled[l] += scaled[s] - 1.0;
+                        (scaled[l] < 1.0 ? small : large).push_back(l);
+                    }
+                    for (uint32_t i = 0; i < light_count; ++i)
+                    {
+                        double q = double(threshold[i]) / 16777216.0;
+                        pmf[i] += q / light_count;
+                        pmf[other[i]] += (1.0 - q) / light_count;
+                    }
+                    for (uint32_t i = 0; i < light_count; ++i)
+                    {
+                        float probability = float(pmf[i]);
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &probability, sizeof(bits));
+                        spatial[size_t(cell) * light_count + i] =
+                            luisa::make_uint4(other[i], threshold[i], bits, emitters[i]);
+                    }
+                }
             }
 
             vertices = gpu.create_buffer<luisa::float4>(v.size());
@@ -316,19 +340,18 @@ namespace research
             light_alias = gpu.create_buffer<luisa::uint2>(alias.size());
             light_probability = gpu.create_buffer<float>(probability.size());
             directions = gpu.create_buffer<uint32_t>(sobol_table.size());
-            light_bounds = gpu.create_buffer<luisa::float4>(light_b.size());
-            light_nodes = gpu.create_buffer<luisa::uint4>(light_n.size());
-            light_leaves = gpu.create_buffer<uint32_t>(leaf_of.size());
+            spatial_alias = gpu.create_buffer<luisa::uint4>(spatial.size());
+            emitter_indices = gpu.create_buffer<uint32_t>(emitter_map.size());
             bytes = sizeof(sobol_table) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
-                material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + light_b.size() * sizeof(luisa::float4) +
-                light_n.size() * sizeof(luisa::uint4) + leaf_of.size() * sizeof(uint32_t);
+                material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + spatial.size() * sizeof(luisa::uint4) +
+                emitter_map.size() * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
                 << material_ids.copy_from(material_index.data()) << normals.copy_from(normals_cpu.data()) << boxes.copy_from(b.data())
                 << children.copy_from(c.data()) << parents.copy_from(p.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
-                << directions.copy_from(sobol_table.data()) << light_bounds.copy_from(light_b.data())
-                << light_nodes.copy_from(light_n.data()) << light_leaves.copy_from(leaf_of.data())
+                << directions.copy_from(sobol_table.data()) << spatial_alias.copy_from(spatial.data())
+                << emitter_indices.copy_from(emitter_map.data())
                 << lcompute::synchronize();
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
