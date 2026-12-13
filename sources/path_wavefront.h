@@ -26,13 +26,14 @@ namespace research
         UBuffer queues[2], shadows, counts;
         UBuffer sorted, histogram, offsets, sort_entries;
         bool compact_mode, voxel_mode, fused_mode, dense_mode;
+        lcompute::Shader1D<UBuffer, uint32_t> histogram_shadows;
 
         using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
         using Reset = lcompute::Shader1D<uint32_t, uint32_t>;
         using Shade = lcompute::Shader1D<UBuffer, UBuffer, uint32_t, uint32_t, uint32_t,
             uint32_t, uint32_t, uint32_t, float, bool, bool, bool, bool>;
-        using Shadow = lcompute::Shader1D<bool, bool>;
+        using Shadow = lcompute::Shader1D<UBuffer, bool, bool>;
         using Resolve = lcompute::Shader1D<Image, uint32_t, uint32_t, uint32_t, bool, lcompute::Buffer<U4>>;
 
         Generate generate;
@@ -244,10 +245,10 @@ namespace research
                 });
             });
 
-            if (!fused) shadow = gpu.compile<1>([&](Bool profile, Bool env_nee) {
+            if (!fused) shadow = gpu.compile<1>([&](BufferUInt queue, Bool profile, Bool env_nee) {
                 UInt index = dispatch_id().x;
                 if_(index < counts->read(2u), [&] {
-                    UInt slot = shadows->read(index);
+                    UInt slot = queue.read(index);
                     auto d = shadow_direction->read(slot);
                     UInt4 counter = make_uint4(0u);
                     if_(profile, [&] { counter = stats->read(slot); });
@@ -291,6 +292,27 @@ namespace research
                     UInt slot = queue.read(index);
                     auto o = origin->read(slot).xyz();
                     auto d = direction->read(slot).xyz();
+                    auto base = scene.boxes->read(0u).xyz();
+                    auto extent = scene.boxes->read(1u).xyz() * 65535.f;
+                    auto f = clamp((o - base) / max(extent, make_float3(1e-6f)),
+                        make_float3(0.f), make_float3(.999999f)) * 4.f;
+                    UInt key = (cast<uint32_t>(f.x) | (cast<uint32_t>(f.y) << 2u) |
+                        (cast<uint32_t>(f.z) << 4u)) << 3u;
+                    if_(d.x < 0.f, [&] { key |= 1u; });
+                    if_(d.y < 0.f, [&] { key |= 2u; });
+                    if_(d.z < 0.f, [&] { key |= 4u; });
+                    UInt rank = histogram->atomic(key).fetch_add(1u);
+                    sort_entries->write(index, (key << 19u) | rank);
+                });
+            });
+            if (!fused) histogram_shadows = gpu.compile<1>([&](BufferUInt queue, UInt count_slot) {
+                UInt index = dispatch_id().x;
+                if_(index < counts->read(count_slot), [&] {
+                    UInt slot = queue.read(index);
+                    auto o = shadow_origin->read(slot).xyz();
+                    auto sd = shadow_direction->read(slot);
+                    Float3 d = sd.xyz();
+                    if_(sd.w < 0.f, [&] { d = environment_direction->read(slot).xyz(); });
                     auto base = scene.boxes->read(0u).xyz();
                     auto extent = scene.boxes->read(1u).xyz() * 65535.f;
                     auto f = clamp((o - base) / max(extent, make_float3(1e-6f)),
@@ -372,7 +394,17 @@ namespace research
                     auto &active = reorder && bounce > 0u ? sorted : queues[in];
                     if (!dense_mode) commands << reset(out, 0u).dispatch(1u);
                     commands << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths);
-                    if (!fused_mode) commands << shadow(profile, env_nee).dispatch(paths);
+                    if (!fused_mode)
+                    {
+                        if (reorder)
+                        {
+                            commands << clear_histogram().dispatch(sort_bins)
+                                << histogram_shadows(shadows, 2u).dispatch(paths)
+                                << prefix().dispatch(1u)
+                                << scatter_paths(shadows, 2u).dispatch(paths);
+                        }
+                        commands << shadow(reorder ? sorted : shadows, profile, env_nee).dispatch(paths);
+                    }
                     if (reorder && bounce + 1u < max_depth)
                     {
                         commands << clear_histogram().dispatch(sort_bins)
