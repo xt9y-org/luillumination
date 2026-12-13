@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/path_sampling.h"
+#include "sources/instance_bvh.h"
 #include <chrono>
 #include <numeric>
 #include <map>
@@ -56,6 +57,7 @@ namespace research
         lcompute::Buffer<luisa::uint4> children, compact_nodes;
         lcompute::Buffer<uint32_t> compact_leaves;
         uint32_t compact_count = 0u;
+        InstanceBvh instance_bvh;
         static constexpr uint32_t voxel_dim = 48u, voxel_capacity = 16u, voxel_stride = voxel_capacity + 1u;
         static constexpr uint32_t brick_size = 4u, brick_dim = voxel_dim / brick_size;
         lcompute::Buffer<uint32_t> voxel_cells, brick_distance;
@@ -76,7 +78,8 @@ namespace research
         size_t bytes = 0;
         double build_ms = 0.0;
 
-        SoftwareScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
+        SoftwareScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry,
+            const scene::Data *source = nullptr)
         {
             auto start = std::chrono::steady_clock::now();
             std::vector<Primitive> primitives;
@@ -732,6 +735,8 @@ namespace research
                 << normal_alias.copy_from(oriented.data())
                 << emitter_indices.copy_from(emitter_map.data())
                 << lcompute::synchronize();
+            if (source) instance_bvh.build(gpu, stream, *source, geometry, primitives);
+            bytes += instance_bvh.bytes;
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         }
     };
