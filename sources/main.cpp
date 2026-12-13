@@ -47,7 +47,6 @@ typedef struct Nanite {
     nanite_scene_info info{};
     nanite_config config{};
     nanite_renderer *renderer = nullptr;
-    nanite_renderer *capture = nullptr;
 
 } Nanite;
 
@@ -271,14 +270,14 @@ namespace renderer
 
             if (ImGui::SliderFloat("Scene reflectivity", &REFLECTIVITY, 0.f, 1.f))
                 COMPARISON.measured = false;
-            ImGui::Checkbox("Rasterized primary visibility", &RASTER);
+            ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
             ImGui::Checkbox("Rasterized probe captures", &RASTER_CAPTURE);
             if (EXPERIMENTS.size() > 1)
             {
                 auto &gi = *EXPERIMENTS[1]->algorithm;
                 ImGui::Text("Radiance probes: %u / %u", gi.ready_probes(), gi.capacity_probes());
                 ImGui::TextUnformatted(RASTER_CAPTURE && gi.raster_probes() ?
-                    "Probe capture: raster + exact fallback" : "Probe capture: software BVH");
+                    "Probe capture: full geometry raster + exact fallback" : "Probe capture: software BVH");
             }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
@@ -314,7 +313,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER_FRAME, RASTER_CAPTURE
+            REFLECTIVITY, RASTER, RASTER_CAPTURE
         };
     }
 
@@ -363,35 +362,15 @@ namespace renderer
         init::STREAM << init::SHADERS[0].viewport_shader(target).dispatch(target.size());
 
         RASTER_FRAME = false;
-        if ((RASTER || RASTER_CAPTURE || SHOW_NANITE) && NANITE_ERROR.empty())
+        if (SHOW_NANITE && NANITE_ERROR.empty())
         {
             try
             {
                 if (!init::NANITE)
                 {
                     init::nanite();
-                    auto v = nanite_get_buffers(init::NANITE->renderer);
-                    auto bindings = [](nanite_buffers v) {
-                        return research::Visibility{
-                            static_cast<lcompute::Buffer<uint32_t> *>(v.depth),
-                            static_cast<lcompute::Buffer<uint32_t> *>(v.id),
-                            static_cast<lcompute::Buffer<uint32_t> *>(v.page_table),
-                            static_cast<lcompute::Buffer<luisa::uint4> *>(v.clusters),
-                            static_cast<lcompute::Buffer<luisa::uint4> *>(v.cluster_info),
-                            static_cast<lcompute::Buffer<luisa::uint4> *>(v.page_pool),
-                            static_cast<lcompute::Buffer<luisa::float4> *>(v.transforms),
-                            static_cast<lcompute::Buffer<luisa::float4> *>(v.colors)
-                        };
-                    };
-                    for (size_t i = 1; i < EXPERIMENTS.size(); ++i)
-                    {
-                        EXPERIMENTS[i]->algorithm->set_visibility(bindings(v));
-                        if (init::NANITE->capture)
-                            EXPERIMENTS[i]->algorithm->set_capture(init::NANITE->capture,
-                                bindings(nanite_get_buffers(init::NANITE->capture)));
-                    }
                 }
-                if (RASTER || SHOW_NANITE)
+                if (SHOW_NANITE)
                 {
                     auto view = CAMERA->view();
                     model::check(nanite_render(init::NANITE->renderer, &view));
@@ -419,7 +398,7 @@ namespace renderer
 
             timed(experiment.milliseconds, [&] {
                 auto input = frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u);
-                input.raster = RASTER && RASTER_FRAME;
+                input.raster = RASTER;
                 experiment.valid = experiment.algorithm->render(
                     init::STREAM, input,
                     experiment.image
@@ -669,11 +648,6 @@ namespace init
 
         NANITE->renderer = nanite_create(scene, &GPU, &STREAM, &config);
         model::check(bool(NANITE->renderer));
-        auto capture = config;
-        capture.width = capture.height = research::probes::SIDE;
-        capture.page_pool_mib = 32u;
-        capture.lod_pixels = 1.f;
-        NANITE->capture = nanite_create(scene, &GPU, &STREAM, &capture);
         ::renderer::SCENE->reset();
 
         auto buffers = nanite_get_buffers(NANITE->renderer);
@@ -779,7 +753,6 @@ namespace init
 
         if (NANITE)
         {
-            if (NANITE->capture) nanite_destroy(NANITE->capture);
             if (NANITE->renderer) nanite_destroy(NANITE->renderer);
             delete NANITE;
             NANITE = nullptr;
