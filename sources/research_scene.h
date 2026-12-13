@@ -72,6 +72,7 @@ namespace research
         float metallic{}, roughness{1.f};
         std::array<float, 6> uv{};
         uint32_t material_id = UINT32_MAX;
+        uint32_t mesh_id = 0u;
 
         V center() const
         {
@@ -138,10 +139,12 @@ namespace research
         V lo{}, hi{};
         std::vector<scene::Material> materials;
         size_t unsupported_material_triangles = 0;
+        uint32_t mesh_count = 0u;
 
         explicit Geometry(const scene::Data &data, size_t limit = 4000000)
         {
             materials = data.materials;
+            mesh_count = static_cast<uint32_t>(data.meshes.size());
             if (!limit || limit > 10000000)
                 throw std::runtime_error("Invalid reference triangle limit");
 
@@ -194,6 +197,7 @@ namespace research
                         std::clamp(mat.roughness, .04f, 1.f)
                     };
 
+                    t.mesh_id = instance.mesh_id;
                     if (mesh.uvs.size() == mesh.positions.size() / 3u * 2u)
                     {
                         t.material_id = mesh.material_id;
