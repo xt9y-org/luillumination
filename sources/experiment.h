@@ -4,6 +4,7 @@
 #include "sources/path_fast.h"
 #include "sources/path_wavefront.h"
 #include "sources/surface_probes.h"
+#include "sources/path_split.h"
 #include <memory>
 #include <vector>
 
@@ -18,6 +19,8 @@ namespace research
         uint32_t group_limit;
         bool surface_probes, probe_reconstruct;
         uint32_t probe_spacing, direct_spp;
+        bool split_path;
+        uint32_t split_spp;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -62,6 +65,9 @@ namespace research
             std::declval<SoftwareScene &>(), std::declval<lcompute::Buffer<uint32_t> &>()));
         using ResolveFast = decltype(resolve_fast_path_shader(std::declval<lcompute::Device &>()));
         Fast fast, fast_profile;
+        using Split = decltype(split_path_shader(std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>()));
+        Split split;
+        bool split_ready = false;
         ResolveFast resolve_fast;
         Cache build_cache;
         lcompute::Buffer<uint32_t> primary_cache;
@@ -127,6 +133,10 @@ namespace research
             spp = std::clamp(frame.samples_per_frame, 1u, 64u);
             uint32_t seed = frame.seed ^ ((frame.frame + 1u) * 0x85ebca6bu);
             bool use_probes = frame.surface_probes && frame.max_depth == 3u;
+            bool use_split = frame.split_path && frame.max_depth == 3u && !use_probes &&
+                !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
+                !frame.environment_nee && !frame.profile_rays;
+            if (use_split) spp = std::clamp(std::min(frame.split_spp, spp), 1u, 64u);
             bool denoise = frame.denoise && !frame.wavefront && !use_probes;
             size_t counter_count = pixels;
             if (frame.profile_rays && !use_probes) buffers.allocate_counters(gpu, pixels);
@@ -165,7 +175,7 @@ namespace research
                     frame.up, frame.tan_half_fov, spp, seed, frame.environment,
                     frame.hierarchical_lights, std::clamp(frame.direct_spp, 1u, 16u), frame.probe_reconstruct);
             }
-            else if (use_fast)
+            else if (use_split || use_fast)
             {
                 constexpr size_t budget = 32u * 1024u * 1024u;
                 for (uint32_t group : {16u, 8u, 4u, 2u})
@@ -179,7 +189,7 @@ namespace research
                     partial_capacity = needed;
                 }
                 auto size = output.size();
-                if (frame.primary_beams && cache_revision != frame.revision)
+                if (!use_split && frame.primary_beams && cache_revision != frame.revision)
                 {
                     if (frame.profile_time) stream.synchronize();
                     auto start = std::chrono::steady_clock::now();
@@ -204,11 +214,25 @@ namespace research
                         fast_profile_ready = true;
                     }
                 }
-                auto &kernel = frame.profile_rays ? fast_profile : fast;
-                stream << kernel(output, partial, frame.position, frame.forward, frame.right,
-                    frame.up, frame.tan_half_fov, spp, active_groups, seed,
-                    frame.environment, frame.hierarchical_lights, tile_size,
-                    frame.primary_beams, buffers.counters).dispatch(size.x * active_groups, size.y);
+                if (use_split)
+                {
+                    if (!split_ready)
+                    {
+                        split = split_path_shader(gpu, scene);
+                        split_ready = true;
+                    }
+                    stream << split(output, partial, frame.position, frame.forward, frame.right,
+                        frame.up, frame.tan_half_fov, spp, active_groups, seed,
+                        frame.environment, frame.hierarchical_lights).dispatch(size.x * active_groups, size.y);
+                }
+                else
+                {
+                    auto &kernel = frame.profile_rays ? fast_profile : fast;
+                    stream << kernel(output, partial, frame.position, frame.forward, frame.right,
+                        frame.up, frame.tan_half_fov, spp, active_groups, seed,
+                        frame.environment, frame.hierarchical_lights, tile_size,
+                        frame.primary_beams, buffers.counters).dispatch(size.x * active_groups, size.y);
+                }
                 if (active_groups > 1u)
                     stream << resolve_fast(output, partial, active_groups).dispatch(size);
             }
