@@ -45,7 +45,8 @@ namespace research
         lcompute::Buffer<luisa::uint2> light_alias;
         lcompute::Buffer<float> light_probability;
         lcompute::Buffer<uint32_t> directions;
-        lcompute::Buffer<luisa::uint4> spatial_alias;
+        lcompute::Buffer<luisa::uint4> spatial_alias, normal_alias;
+        uint32_t normal_grid_dim = 0u;
         lcompute::Buffer<uint32_t> emitter_indices;
         V light_grid_min{}, light_grid_scale{};
         uint32_t light_grid_dim = 1u;
@@ -453,6 +454,78 @@ namespace research
                 }
             }
 
+            // Receiver-normal-aware light proposals. Six axis lobes in a
+            // coarse spatial grid, with a nonzero global power mixture.
+            // This table is used for primary direct NEE only; its own PMF is
+            // returned with every sample, so no change to secondary MIS.
+            constexpr size_t normal_budget = 8u * 1024u * 1024u;
+            if (light_count > 1u)
+                for (uint32_t d : {4u, 2u, 1u})
+                    if (size_t(d) * d * d * 6u * light_count * sizeof(luisa::uint4) <= normal_budget)
+                    { normal_grid_dim = d; break; }
+            std::vector<luisa::uint4> oriented(normal_grid_dim ?
+                size_t(normal_grid_dim) * normal_grid_dim * normal_grid_dim * 6u * light_count : 1u);
+            if (normal_grid_dim)
+            {
+                double global_sum = std::accumulate(weights.begin(), weights.end(), 0.0);
+                std::vector<double> local(light_count), scaled(light_count), pmf(light_count);
+                std::vector<uint32_t> small, large, other(light_count), threshold(light_count);
+                small.reserve(light_count); large.reserve(light_count);
+                uint32_t d = normal_grid_dim;
+                for (uint32_t cell = 0u; cell < d * d * d; ++cell)
+                {
+                    uint32_t xyz[3]{cell % d, (cell / d) % d, cell / (d * d)};
+                    V center{}, half{};
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        half[a] = (geometry.hi[a] - geometry.lo[a]) / (2.f * float(d));
+                        center[a] = geometry.lo[a] + (float(xyz[a]) + .5f) * 2.f * half[a];
+                    }
+                    double floor_dist2 = std::max(double(dot(half, half)) * .0625, 1e-12);
+                    for (uint32_t face = 0; face < 6u; ++face)
+                    {
+                        uint32_t axis = face / 2u;
+                        float sign = face % 2u ? -1.f : 1.f;
+                        double sum = 0.0;
+                        for (uint32_t i = 0u; i < light_count; ++i)
+                        {
+                            auto delta = sub(primitives[emitters[i]].center, center);
+                            double dist2 = std::max(double(dot(delta, delta)), floor_dist2);
+                            double cosine = std::max(0.0, double(sign * delta[axis]) / std::sqrt(dist2));
+                            local[i] = weights[i] * (.05 + .95 * cosine) / dist2;
+                            sum += local[i];
+                        }
+                        small.clear(); large.clear();
+                        std::fill(pmf.begin(), pmf.end(), 0.0);
+                        std::fill(threshold.begin(), threshold.end(), 16777216u);
+                        std::iota(other.begin(), other.end(), 0u);
+                        for (uint32_t i = 0u; i < light_count; ++i)
+                        {
+                            scaled[i] = light_count * (.95 * local[i] / sum + .05 * weights[i] / global_sum);
+                            (scaled[i] < 1.0 ? small : large).push_back(i);
+                        }
+                        while (!small.empty() && !large.empty())
+                        {
+                            uint32_t s = small.back(), l = large.back();
+                            small.pop_back(); large.pop_back();
+                            threshold[s] = uint32_t(std::clamp(std::round(scaled[s] * 16777216.0), 1.0, 16777216.0));
+                            other[s] = l; scaled[l] += scaled[s] - 1.0;
+                            (scaled[l] < 1.0 ? small : large).push_back(l);
+                        }
+                        for (uint32_t i = 0u; i < light_count; ++i)
+                        {
+                            double q = double(threshold[i]) / 16777216.0;
+                            pmf[i] += q / light_count;
+                            pmf[other[i]] += (1.0 - q) / light_count;
+                        }
+                        size_t base = (size_t(cell) * 6u + face) * light_count;
+                        for (uint32_t i = 0u; i < light_count; ++i)
+                            oriented[base + i] = luisa::make_uint4(other[i], threshold[i],
+                                bits(float(pmf[i])), emitters[i]);
+                    }
+                }
+            }
+
             vertices = gpu.create_buffer<luisa::float4>(v.size());
             materials = gpu.create_buffer<luisa::float4>(m.size());
             material_ids = gpu.create_buffer<uint32_t>(material_index.size());
@@ -467,10 +540,11 @@ namespace research
             light_probability = gpu.create_buffer<float>(probability.size());
             directions = gpu.create_buffer<uint32_t>(sobol_table.size());
             spatial_alias = gpu.create_buffer<luisa::uint4>(spatial.size());
+            normal_alias = gpu.create_buffer<luisa::uint4>(oriented.size());
             emitter_indices = gpu.create_buffer<uint32_t>(emitter_map.size());
             bytes = sizeof(sobol_table) + (v.size() + m.size() + normals_cpu.size() + b.size()) * sizeof(luisa::float4) +
                 c.size() * sizeof(luisa::uint4) + (p.size() + alias.size()) * sizeof(luisa::uint2) +
-                material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + spatial.size() * sizeof(luisa::uint4) +
+                material_index.size() * sizeof(uint32_t) + probability.size() * sizeof(float) + (spatial.size() + oriented.size()) * sizeof(luisa::uint4) +
                 emitter_map.size() * sizeof(uint32_t) + compact.size() * sizeof(luisa::uint4) +
                 (leaf_refs.size() + voxels.size()) * sizeof(uint32_t);
             stream << vertices.copy_from(v.data()) << materials.copy_from(m.data())
@@ -480,6 +554,7 @@ namespace research
                 << voxel_cells.copy_from(voxels.data())
                 << light_alias.copy_from(alias.data()) << light_probability.copy_from(probability.data())
                 << directions.copy_from(sobol_table.data()) << spatial_alias.copy_from(spatial.data())
+                << normal_alias.copy_from(oriented.data())
                 << emitter_indices.copy_from(emitter_map.data())
                 << lcompute::synchronize();
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
