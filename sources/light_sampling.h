@@ -51,6 +51,47 @@ namespace research
         return std::pair{id, probability};
     }
 
+    static auto select_primary_light(SoftwareScene &scene, lcompute::Float3 point,
+        lcompute::Float3 normal, lcompute::Float u, lcompute::Float v,
+        lcompute::Bool spatial, lcompute::Bool oriented)
+    {
+        using namespace lcompute;
+        UInt id = 0u; Float pmf = 0.f;
+        if (scene.normal_grid_dim != 0u)
+        {
+            if_(oriented, [&] {
+                const auto &lo = scene.light_grid_min;
+                const auto &scale = scene.light_grid_scale;
+                uint32_t d = scene.normal_grid_dim;
+                float ratio = float(d) / float(scene.light_grid_dim);
+                auto q = clamp((point - make_float3(lo[0], lo[1], lo[2])) *
+                    make_float3(scale[0], scale[1], scale[2]) * ratio,
+                    make_float3(0.f), make_float3(float(d) - .0001f));
+                UInt cell = cast<uint32_t>(q.x) + d * cast<uint32_t>(q.y) + d * d * cast<uint32_t>(q.z);
+                UInt axis = 0u;
+                if_(abs(normal.y) > abs(normal.x), [&] { axis = 1u; });
+                if_(abs(normal.z) > abs(normal[axis]), [&] { axis = 2u; });
+                UInt face = axis * 2u + select(0u, 1u, normal[axis] < 0.f);
+                UInt offset = (cell * 6u + face) * scene.light_count;
+                UInt column = min(cast<uint32_t>(u * float(scene.light_count)), scene.light_count - 1u);
+                auto entry = scene.normal_alias->read(offset + column);
+                if_(v >= cast<float>(entry.y) * (1.f / 16777216.f), [&] {
+                    entry = scene.normal_alias->read(offset + entry.x);
+                });
+                id = entry.w; pmf = as<float>(entry.z);
+            }).else_([&] {
+                auto [light, p] = select_light(scene, point, u, v, spatial);
+                id = light; pmf = p;
+            });
+        }
+        else
+        {
+            auto [light, p] = select_light(scene, point, u, v, spatial);
+            id = light; pmf = p;
+        }
+        return std::pair{id, pmf};
+    }
+
     static lcompute::Float light_selection_pdf(SoftwareScene &scene, lcompute::UInt triangle,
         lcompute::Float3 point, lcompute::Bool hierarchical)
     {
