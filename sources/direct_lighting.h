@@ -129,7 +129,7 @@ void main() {
         const vec2 corners[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
         triangle_id = 0xffffffffu;
         camera_z = 1e30;
-        gl_Position = vec4(corners[index], camera.forward.w > 0.0 ? 0.999999 : 0.00000000001, 1.0);
+        gl_Position = vec4(corners[index], 0.00000000001, 1.0);
         return;
     }
     uint id = (index - 3u) / 3u;
@@ -140,14 +140,9 @@ void main() {
     float z = dot(d, camera.forward.xyz);
     camera_z = z;
     triangle_id = id;
-    if (camera.forward.w > 0.0)
-        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
-            -dot(d, camera.up.xyz) / camera.up.w, z / camera.forward.w, 1.0);
-    else
-        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
-            -dot(d, camera.up.xyz) / camera.up.w, 0.0001, z);
     // Reverse-Z perspective: near maps to one, infinity to zero.
-    if (camera.forward.w <= 0.0) gl_Position.z = camera.eye.w;
+    gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
+        -dot(d, camera.up.xyz) / camera.up.w, camera.eye.w, z);
 }
 )";
             constexpr char pixel[] = R"(
@@ -183,16 +178,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
             lcompute::DepthBuffer &depth, F3 eye, F3 forward, F3 right, F3 up,
-            float tan_fov, float near_plane, U width, U height, float ortho_range = 0.f)
+            float tan_fov, float near_plane, U width, U height)
         {
             using namespace lcompute;
             RasterCamera camera{
                 {eye.x, eye.y, eye.z, near_plane},
-                {forward.x, forward.y, forward.z, ortho_range},
+                {forward.x, forward.y, forward.z, 0.f},
                 {right.x, right.y, right.z, tan_fov * float(width) / float(height)},
                 {up.x, up.y, up.z, tan_fov}
             };
-            stream << depth.clear(ortho_range > 0.f ? 1.f : 0.f);
+            stream << depth.clear(0.f);
             auto launcher = _static_raster->launcher();
             auto bindings = _static_raster->bindings();
             for (U i = 0; i < bindings.size(); ++i)
@@ -209,7 +204,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             MeshFormat format;
             RasterState state{
                 .cull_mode = CullMode::None,
-                .depth_state = DepthState{true, ortho_range > 0.f ? Comparison::Less : Comparison::Greater, true}
+                .depth_state = DepthState{true, Comparison::Greater, true}
             };
             stream << std::move(launcher).draw(std::move(geometry), format,
                 Viewport{0u, 0u, width, height}, state, &depth, visibility.view());
@@ -218,7 +213,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         // Validate attachment IDs and reconstruct distance from the actual
         // triangle plane. Depth from the attachment is only a consistency check.
         std::pair<lcompute::Float,lcompute::UInt> resolved_hit(lcompute::UInt id, lcompute::Float stored,
-            lcompute::Float3 origin, lcompute::Float3 dir, bool recover = true)
+            lcompute::Float3 origin, lcompute::Float3 dir)
         {
             using namespace lcompute;
             UInt result = INVALID;
@@ -244,22 +239,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             });
             // A bad non-background record is not a sky pixel: recover the
             // exact surface without accessing any out-of-range triangle.
-            if (recover)
-            {
-                if_((result == INVALID) & (id != INVALID), [&] {
-                    auto exact = reference_trace(_scene, origin, dir, 1e30f);
-                    distance = exact.first; result = exact.second;
-                });
-            }
-            else
-            {
-                // The raster owns visibility. If plane reconstruction fails,
-                // the interpolated forward depth still supplies a bounded hit.
-                if_((result == INVALID) & (id < U(_scene.triangles.size() / 5u)) &
-                    finite_scalar(stored) & (stored > 0.f) & (stored < 1e29f), [&] {
-                    result = id; distance = stored;
-                });
-            }
+            if_((result == INVALID) & (id != INVALID), [&] {
+                auto exact = reference_trace(_scene, origin, dir, 1e30f);
+                distance = exact.first; result = exact.second;
+            });
             return std::pair{distance, result};
         }
 
@@ -276,7 +259,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Float t=1e30f;UInt id=INVALID;
                 if(visibility){
                     auto v=(*visibility)->read(xy);
-                    auto hit=resolved_hit(v.x,as<float>(v.y)/max(dot(d,forward),1e-6f),eye,d,true);
+                    auto hit=resolved_hit(v.x,as<float>(v.y)/max(dot(d,forward),1e-6f),eye,d);
                     t=hit.first;id=hit.second;
                 }else{
                     auto hit=reference_trace(_scene,eye,d,1e30f);
