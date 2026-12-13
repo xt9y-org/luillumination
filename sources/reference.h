@@ -10,10 +10,11 @@ namespace research
     namespace lcompute = luisa::compute;
 
     struct GpuScene {
-        lcompute::Buffer<luisa::float4> triangles, bounds;
+        lcompute::Buffer<luisa::float4> triangles, bounds, materials;
         lcompute::Buffer<luisa::uint4> nodes;
         lcompute::Buffer<uint32_t> lights;
-        uint32_t node_count{}, light_count{};
+        uint32_t node_count{}, light_count{}, material_count{};
+        float extent{};
         size_t bytes{};
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
@@ -32,8 +33,8 @@ namespace research
                 t.push_back(pack(triangle.a));
                 t.push_back(pack(sub(triangle.b, triangle.a)));
                 t.push_back(pack(sub(triangle.c, triangle.a)));
-                t.push_back(pack(triangle.color));
-                t.push_back(pack(triangle.emission));
+                t.push_back(pack(triangle.color, triangle.metallic));
+                t.push_back(pack(triangle.emission, triangle.roughness));
             }
 
             for (const auto &node : geometry.nodes)
@@ -42,6 +43,18 @@ namespace research
                 b.push_back(pack(node.hi));
                 n.push_back(luisa::make_uint4(node.escape, node.first, node.count, 0u));
             }
+
+            std::vector<luisa::float4> m;
+            for (const auto &material : geometry.materials)
+            {
+                m.push_back(pack(material.emission, std::clamp(material.roughness, .04f, 1.f)));
+                m.push_back(luisa::make_float4(std::clamp(material.metallic, 0.f, 1.f), 0.f, 0.f, 0.f));
+            }
+            material_count = static_cast<uint32_t>(geometry.materials.size());
+            if (m.empty()) m.resize(2);
+            materials = gpu.create_buffer<luisa::float4>(m.size());
+            extent = std::max({geometry.hi[0] - geometry.lo[0],
+                geometry.hi[1] - geometry.lo[1], geometry.hi[2] - geometry.lo[2]});
 
             node_count = static_cast<uint32_t>(n.size());
             light_count = static_cast<uint32_t>(geometry.lights.size());
@@ -55,10 +68,11 @@ namespace research
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
 
             bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
-                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t);
+                n.size() * sizeof(n[0]) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]);
 
             stream << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
+                << materials.copy_from(m.data())
                 << lcompute::synchronize();
         }
     };
