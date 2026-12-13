@@ -345,9 +345,11 @@ namespace renderer
             {
                 if(ImGui::Button("Configure diffuse reference comparison")){
                     SHOW_REFERENCE=true; REFERENCE.paused=false; REFLECTION_MODE=8; REFLECTIVITY=0.f;
-                    GI_INTENSITY=1.f; AUTO_COMPARE=true; reset();
+                    GI_INTENSITY=1.f; AUTO_COMPARE=true;
+                    COMPARISON.selected=EXPERIMENTS.size()>1?1:0; reset();
                 }
                 ImGui::Checkbox("Automatic energy comparison at target SPP", &AUTO_COMPARE);
+                if(AUTO_COMPARE&&COMPARISON.measured)ImGui::Text("Reference-relative energy bias: %.2f%%",COMPARISON.metrics.relative_bias*100.0);
                 ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
                 ImGui::Checkbox("Pause reference", &REFERENCE.paused);
                 ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
@@ -605,6 +607,11 @@ namespace renderer
     static void error()
     {
         auto &shader = init::ERROR_SHADER;
+        if(AUTO_COMPARE&&!COMPARISON.measured&&REFERENCE.spp>=uint32_t(REFERENCE.target)&&
+            COMPARISON.selected>0&&REFLECTION_MODE==8&&REFLECTIVITY<=.0001f&&std::abs(GI_INTENSITY-1.f)<=.0001f){
+            auto &candidate=*EXPERIMENTS[COMPARISON.selected];
+            if(candidate.valid&&candidate.algorithm&&candidate.algorithm->ready_gi()>0u&&!candidate.algorithm->baking())compare(candidate);
+        }
 
         ImGui::SetNextWindowPos({410, 345}, ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize({865, 370}, ImGuiCond_FirstUseEver);
@@ -632,10 +639,7 @@ namespace renderer
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
 
-                if (ImGui::Button("Measure current images") ||
-                    (AUTO_COMPARE && !COMPARISON.measured && REFERENCE.spp>=uint32_t(REFERENCE.target) &&
-                    (!experiment.algorithm || !experiment.algorithm->baking())))
-                    compare(experiment);
+                if (ImGui::Button("Measure current images")) compare(experiment);
 
                 if (COMPARISON.measured)
                 {
@@ -751,7 +755,13 @@ namespace init
                 auto n=research::cross(research::sub(t.b,t.a),research::sub(t.c,t.a));
                 float l=std::sqrt(research::dot(n,n));
                 if(l<=1e-12f)break;
-                targets.push_back({t.center(),research::scale(n,1.f/l)});
+                // Sample distinct barycentric points even when a large
+                // triangle spans several area strata.
+                unsigned k=unsigned(targets.size())+1u;
+                auto radical=[](unsigned v,unsigned base){float r=0.f,f=1.f/float(base);while(v){r+=float(v%base)*f;v/=base;f/=float(base);}return r;};
+                float u=std::sqrt(radical(k,2u)),v=radical(k,3u);
+                auto point=research::add(t.a,research::add(research::scale(research::sub(t.b,t.a),u*(1.f-v)),research::scale(research::sub(t.c,t.a),u*v)));
+                targets.push_back({point,research::scale(n,1.f/l)});
             }
         }
         if(targets.empty())return;
