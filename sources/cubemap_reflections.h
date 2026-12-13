@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <memory>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -251,6 +254,77 @@ namespace research
         float _capture_env = .025f, _capture_light_env = .3f;
         bool _capture_materials = false;
         bool _capture_raster = false;
+
+        enum Stage : U { Idle, Setup, Capture, RadianceMips, GGX, PublishGeometry,
+            Direct, PublishDirect, Restore, Leaves, Hierarchy, Reduce, Bounce,
+            ConeBase, ConeMips, LitSource, LitMips, LitGGX, PublishGI, Primary, Shade, StageCount };
+        struct Feedback {
+            std::atomic<bool> pending{false};
+            std::atomic<double> elapsed{0.0};
+        };
+        std::shared_ptr<Feedback> _feedback = std::make_shared<Feedback>();
+        std::array<double, StageCount> _timings{};
+        std::array<U, StageCount> _batch{};
+        Stage _submitted = Idle, _pending_stage = Idle;
+        U _submitted_count = 0u, _pending_count = 0u;
+        float _budget_ms = 3.f;
+        using Clock = std::chrono::steady_clock;
+
+        void mark(Stage stage, U count = 0u)
+        {
+            _submitted = stage; _submitted_count = count;
+        }
+        U batch(Stage stage, U remaining, U initial)
+        {
+            if (!_batch[stage]) _batch[stage] = initial;
+            U minimum = stage == Bounce ? 8u : 128u;
+            U maximum = stage == Bounce ? 128u : 4096u;
+            return std::min(remaining, std::clamp(_batch[stage], minimum, maximum));
+        }
+        void record(Stage stage, double ms, U count)
+        {
+            _timings[stage] = ms;
+            if (!count) return;
+            // Submission-to-completion latency includes queue delay. It is
+            // deliberately conservative for pacing, not a GPU timestamp.
+            double ratio = std::clamp(double(_budget_ms) / std::max(ms, .1), .25, 2.0);
+            U minimum = stage == Bounce ? 8u : 128u;
+            U maximum = stage == Bounce ? 128u : 4096u;
+            _batch[stage] = std::clamp(U(double(count) * ratio), minimum, maximum);
+        }
+        void pace_update(lcompute::Stream &stream, const Frame &frame)
+        {
+            _budget_ms = std::clamp(frame.bake_budget_ms, .5f, 16.f);
+            if (_feedback->pending.load(std::memory_order_acquire)) return;
+            if (_pending_stage != Idle)
+            {
+                record(_pending_stage, _feedback->elapsed.load(std::memory_order_relaxed), _pending_count);
+                _pending_stage = Idle;
+            }
+            // Initialization is required even if baking has been paused.
+            if (frame.bake_paused && _initialized) return;
+            _submitted = Idle; _submitted_count = 0u;
+            if (frame.profile_stages) stream.synchronize();
+            auto start = Clock::now();
+            update(stream, frame);
+            if (_submitted == Idle) return;
+            if (frame.profile_stages)
+            {
+                stream.synchronize();
+                record(_submitted, std::chrono::duration<double, std::milli>(Clock::now() - start).count(), _submitted_count);
+            }
+            else
+            {
+                _pending_stage = _submitted; _pending_count = _submitted_count;
+                auto feedback = _feedback;
+                feedback->pending.store(true, std::memory_order_release);
+                luisa::move_only_function<void()> completed = [feedback, start] {
+                    feedback->elapsed.store(std::chrono::duration<double, std::milli>(Clock::now() - start).count(), std::memory_order_relaxed);
+                    feedback->pending.store(false, std::memory_order_release);
+                };
+                stream << std::move(completed);
+            }
+        }
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
@@ -1601,6 +1675,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (!_initialized)
             {
+                mark(Setup);
                 stream << _clear().dispatch(COUNT) << _build_lut().dispatch(64u * 64u)
                     << _assign(0u, 0u, 1u).dispatch(std::max(_scene.mesh_count, 1u));
                 _initialized = true;
@@ -1616,6 +1691,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _gi_ready[selected] = false;
                 _baked_bounces[selected] = 0u;
                 _needs_refresh[selected] = false;
+                mark(Setup);
                 stream << _remove(selected).dispatch(1u);
                 _refresh_passes = _gi_bounces;
                 for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready;
@@ -1624,6 +1700,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 _assignment_serial = frame.assignment_serial;
                 U mesh = std::min(frame.mesh_id, std::max(_scene.mesh_count, 1u) - 1u);
+                mark(Setup);
                 stream << _assign(selected, mesh, U(frame.assign_all))
                     .dispatch(frame.assign_all ? std::max(_scene.mesh_count, 1u) : 1u);
             }
@@ -1632,6 +1709,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 if (frame.light_environment != _capture_light_env)
                 {
+                    mark(Setup);
                     stream << _invalidate_lighting().dispatch(COUNT);
                     _gi_ready.fill(false);
                 }
@@ -1661,6 +1739,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (changed)
                 {
                     probe.lo = lo; probe.hi = hi;
+                    mark(Setup);
                     stream << _box(selected, lo, hi).dispatch(1u);
                 }
             }
@@ -1683,6 +1762,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     // inter-probe exchange can reuse all the static data.
                     if (_baked_bounces[k] != 0u && _baked_environment[k] == frame.light_environment)
                     {
+                        mark(Restore);
                         stream << _restore_capture(k).dispatch(CAPTURE_TEXELS);
                         _refresh = true;
                         _face = 6u; _source_level = LEVELS; _level = LEVELS;
@@ -1690,12 +1770,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         _light_offset = CAPTURE_TEXELS;
                         stream << _mark_light(k).dispatch(1u);
                     }
+                    // Restoring a capture is a separate submission, not
+                    // combined with the next hierarchy build.
+                    if (_refresh) return;
                     break;
                 }
                 if (!_baking) return;
             }
+            if (frame.bake_paused) return;
             if (_face < 6u)
             {
+                mark(Capture);
                 if (!_capture_raster || !raster_capture(stream, _pending.origin, _face, _capture_env, U(_capture_materials)))
                     stream << _capture(_face, _pending.origin, _capture_env, U(_capture_materials)).dispatch(SIDE * SIDE);
                 ++_face;
@@ -1704,6 +1789,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (_source_level < LEVELS)
             {
                 U w = SIDE >> _source_level;
+                mark(RadianceMips);
                 stream << _downsample(_source_level).dispatch(6u * w * w);
                 ++_source_level;
                 return;
@@ -1711,7 +1797,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (_level < LEVELS)
             {
                 U w = SIDE >> _level, total = 6u * w * w;
-                U count = std::min(4096u, total - _offset);
+                U count = batch(GGX, total - _offset, 512u);
+                mark(GGX, count);
                 stream << _filter(_level, _offset, 128u).dispatch(count);
                 _offset += count;
                 if (_offset == total) { ++_level; _offset = 0u; }
@@ -1721,6 +1808,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // lighting bake. Publish its geometry and GGX chain first.
             if (!_geometry_published)
             {
+                mark(PublishGeometry);
                 stream << _publish(_active).dispatch(TEXELS)
                     << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
                 _pending.ready = true;
@@ -1731,13 +1819,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (_light_offset < CAPTURE_TEXELS)
             {
-                U count = std::min(4096u, CAPTURE_TEXELS - _light_offset);
+                U count = batch(Direct, CAPTURE_TEXELS - _light_offset, 512u);
+                mark(Direct, count);
                 stream << _light_capture(_light_offset, _pending.origin, _capture_light_env).dispatch(count);
                 _light_offset += count;
                 return;
             }
             if (!_light_published)
             {
+                mark(PublishDirect);
                 stream << _publish_light(_active).dispatch(CAPTURE_TEXELS)
                     << _mark_light(_active).dispatch(1u);
                 _light_published = true;
@@ -1753,12 +1843,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Jacobi iterations. Each stage is bounded and camera-independent.
             if (_gi_stage == 0u)
             {
+                mark(Leaves);
                 stream << _gi_leaves(_pending.origin).dispatch(GI_LEAVES);
                 _gi_level = GI_SIDE / 2u; _gi_stage = 1u; return;
             }
             if (_gi_stage == 1u)
             {
                 U w = _gi_level;
+                mark(Hierarchy);
                 stream << _gi_parents(w).dispatch(6u * w * w);
                 _gi_level >>= 1u;
                 if (!_gi_level) { _gi_stage = 2u; _gi_level = GI_SIDE / 2u; }
@@ -1767,6 +1859,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (_gi_stage == 2u)
             {
                 U w = _gi_level;
+                mark(Reduce);
                 stream << _gi_reduce(w).dispatch(6u * w * w);
                 _gi_level >>= 1u;
                 if (!_gi_level)
@@ -1778,7 +1871,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (_gi_stage == 3u)
             {
-                U count = std::min(128u, GI_LEAVES - _gi_offset);
+                U count = batch(Bounce, GI_LEAVES - _gi_offset, 32u);
+                mark(Bounce, count);
                 stream << _gi_bounce(_gi_offset, _active, _gi_iteration).dispatch(count);
                 _gi_offset += count;
                 if (_gi_offset == GI_LEAVES)
@@ -1795,12 +1889,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (_gi_stage == 4u)
             {
+                mark(ConeBase);
                 stream << _gi_cone_base().dispatch(GI_LEAVES);
                 _gi_level = GI_SIDE / 2u; _gi_stage = 5u; return;
             }
             if (_gi_stage == 5u)
             {
                 U w = _gi_level;
+                mark(ConeMips);
                 stream << _gi_cone_mip(w).dispatch(6u * w * w);
                 _gi_level >>= 1u;
                 if (!_gi_level) _gi_stage = 6u;
@@ -1810,6 +1906,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 // Fill unused history levels with the last available field so
                 // another probe with a higher bounce count cannot read garbage.
+                mark(LitSource);
                 for (U j = _gi_bounces; j < 4u; ++j)
                     stream << _gi_store_history(j).dispatch(GI_NODES);
                 stream << _lit_source().dispatch(CAPTURE_TEXELS);
@@ -1818,13 +1915,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (_lit_source_level < LEVELS)
             {
                 U w = SIDE >> _lit_source_level;
+                mark(LitMips);
                 stream << _downsample(_lit_source_level).dispatch(6u * w * w);
                 ++_lit_source_level; return;
             }
             if (_lit_level < LEVELS)
             {
                 U w = SIDE >> _lit_level, total = 6u * w * w;
-                U count = std::min(4096u, total - _lit_offset);
+                U count = batch(LitGGX, total - _lit_offset, 512u);
+                mark(LitGGX, count);
                 stream << _filter(_lit_level, _lit_offset, 128u).dispatch(count);
                 _lit_offset += count;
                 if (_lit_offset == total) { ++_lit_level; _lit_offset = 0u; }
@@ -1832,6 +1931,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             // Commit the entire transport generation on the same stream,
             // only after every filtered reflection level is complete.
+            mark(PublishGI);
             stream << _gi_publish(_active).dispatch(GI_NODES)
                 << _gi_publish_receivers(_active).dispatch(GI_LEAVES)
                 << _gi_publish_cones(_active).dispatch(GI_MIPS)
@@ -1903,6 +2003,18 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         U capacity_probes() const override { return probes::COUNT; }
         bool raster_probes() const override { return bool(_static_raster); }
         bool baking() const override { return _baking || _refresh_passes != 0u; }
+        const char *bake_stage() const override
+        {
+            return stage_name(_pending_stage != Idle ? _pending_stage : (_baking ? _submitted : Idle));
+        }
+        U timing_count() const override { return StageCount - 1u; }
+        const char *timing_name(U index) const override { return stage_name(Stage(index + 1u)); }
+        double timing_ms(U index) const override { return index + 1u < StageCount ? _timings[index + 1u] : 0.0; }
+        static const char *stage_name(Stage stage)
+        {
+            static constexpr const char *names[] = {"Idle", "Setup", "Cube visibility", "Radiance mips", "Unlit GGX", "Publish geometry", "Direct radiance", "Publish direct", "Restore capture", "Build leaves", "Build hierarchy", "Reduce radiance", "Bounce transport", "Cone base", "Cone mips", "Lit source", "Lit mips", "Lit GGX", "Publish GI", "Primary raster", "Screen shading"};
+            return U(stage) < StageCount ? names[U(stage)] : "Unknown";
+        }
         U ready_gi() const override { U count = 0u; for (bool v : _gi_ready) count += v; return count; }
         F3 probe_position(U slot) const override
         {
@@ -1911,13 +2023,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         }
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
-            update(stream, frame);
+            pace_update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
             if (raster && (frame.reflection_mode < 3u || frame.reflection_mode > 6u) && frame.reflection_mode != 11u)
             {
+                if (frame.profile_stages) stream.synchronize();
+                auto start = Clock::now();
                 auto size = output.size();
                 draw(stream, _primary_visibility, _primary_depth, frame.position,
                     frame.forward, frame.right, frame.up, frame.tan_half_fov, .0001f, size.x, size.y);
+                if (frame.profile_stages)
+                {
+                    stream.synchronize();
+                    _timings[Primary] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                }
             }
             auto &shader = raster ? _raster : _main;
             if (frame.reflection_mode == 10u)
@@ -1936,10 +2055,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
     private:
         void dispatch_view(lcompute::Stream &stream, const Frame &frame, Image &output, MainShader &shader, U mode)
         {
+            if (frame.profile_stages) stream.synchronize();
+            auto start = Clock::now();
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
                 frame.tan_half_fov, frame.environment, frame.reflectivity, mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
                 std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override), frame.light_environment, frame.gi_intensity).dispatch(output.size());
+            if (frame.profile_stages)
+            {
+                stream.synchronize();
+                _timings[Shade] = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            }
         }
     };
 }
