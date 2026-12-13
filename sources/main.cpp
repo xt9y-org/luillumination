@@ -196,6 +196,9 @@ namespace renderer
     static bool RASTER = true;
     static bool RASTER_CAPTURE = false;
     static bool PARALLAX = true;
+    static bool ROUGHNESS_OVERRIDE = false, ASSIGN_ALL = false;
+    static int REFLECTION_MESH = 0;
+    static uint32_t ASSIGNMENT_SERIAL = 0u, REBAKE_SERIAL = 0u;
     static int REFLECTION_MODE = 0, REFLECTION_SLOT = 0;
     static float REFLECTION_ROUGHNESS = .15f;
     static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
@@ -282,10 +285,14 @@ namespace renderer
             ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
             ImGui::Checkbox("Rasterized cubemap capture", &RASTER_CAPTURE);
             ImGui::Checkbox("Parallax correction", &PARALLAX);
-            ImGui::SliderFloat("Reflection roughness", &REFLECTION_ROUGHNESS, 0.f, 1.f);
+            ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
+            ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
                 "PBR composite\0Reflections only\0Unlit materials\0Cubemap faces\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
+            ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
+            if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
+            if (ImGui::Button("Assign all meshes to selected cubemap")) { ASSIGN_ALL = true; ++ASSIGNMENT_SERIAL; }
             ImGui::DragFloat3("Proxy box min", BOX_MIN[REFLECTION_SLOT], .1f);
             ImGui::DragFloat3("Proxy box max", BOX_MAX[REFLECTION_SLOT], .1f);
             if (ImGui::Button("Reset proxy to scene bounds"))
@@ -297,6 +304,7 @@ namespace renderer
                 }
             }
             if (ImGui::Button("Capture at camera")) ++CAPTURE_SERIAL;
+            if (ImGui::Button("Rebake selected cubemap")) ++REBAKE_SERIAL;
             ImGui::SameLine();
             if (ImGui::Button("Remove cubemap")) ++REMOVE_SERIAL;
             if (EXPERIMENTS.size() > 1)
@@ -354,7 +362,8 @@ namespace renderer
             REFLECTIVITY, RASTER, RASTER_CAPTURE, SUN, REFLECTION_ROUGHNESS, PARALLAX,
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
-            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2])
+            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL
         };
     }
 
