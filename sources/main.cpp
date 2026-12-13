@@ -235,6 +235,23 @@ namespace renderer
         COMPARISON.measured = false;
     }
 
+    // Actual full-frame path tracing preset, not the navigation preview.
+    static void performance_preset(int spp = 16)
+    {
+        PERFORMANCE_ONLY = true; REFERENCE.paused = true; RUN_EXPERIMENTS = true;
+        RESPONSIVE_SPLIT = false;
+        if (INTERACTIVE) INTERACTIVE->cancel();
+        SELF_CHECK = SHOW_NANITE = PROFILE_RAYS = PROFILE = false;
+        WAVEFRONT = DENOISE = ADAPTIVE = SOLID_ANGLE = ENVIRONMENT_NEE = false;
+        DEFERRED_PATH = SURFACE_PROBES = RADIANCE_CACHE = FAR_CONES = RASTER_PRIMARY = false;
+        SPLIT_PATH = FAST_RAW = PRIMARY_BEAMS = COMPACT_BVH = NORMAL_LIGHTS = HIERARCHICAL_LIGHTS = true;
+        VOXEL_DDA = DYNAMIC_BUDGET = false;
+        DIRECT_PROPOSALS = 2; SAMPLE_GROUP_LIMIT = 4;
+        SPLIT_SPP = CANDIDATE_SPP = ACTIVE_SPP = spp;
+        REFERENCE.depth = 3;
+        reset();
+    }
+
     static void update_camera()
     {
         if (!CAMERA_HOVERED) return;
@@ -313,20 +330,7 @@ namespace renderer
                 SMOOTHED_MS = 0.f;
             }
             if (ImGui::Button("Full-resolution performance preset"))
-            {
-                PERFORMANCE_ONLY = true; REFERENCE.paused = true; RUN_EXPERIMENTS = true;
-                RESPONSIVE_SPLIT = true;
-                if (INTERACTIVE) INTERACTIVE->cancel();
-                SELF_CHECK = SHOW_NANITE = PROFILE_RAYS = PROFILE = false;
-                WAVEFRONT = DENOISE = ADAPTIVE = SOLID_ANGLE = ENVIRONMENT_NEE = false;
-                DEFERRED_PATH = SURFACE_PROBES = false;
-                SPLIT_PATH = FAST_RAW = PRIMARY_BEAMS = COMPACT_BVH = NORMAL_LIGHTS = HIERARCHICAL_LIGHTS = true;
-                VOXEL_DDA = DYNAMIC_BUDGET = false;
-                DIRECT_PROPOSALS = 2; SAMPLE_GROUP_LIMIT = 4;
-                SPLIT_SPP = CANDIDATE_SPP = ACTIVE_SPP = 16;
-                if (REFERENCE.depth != 3) { REFERENCE.depth = 3; reset(); }
-                COMPARISON.measured = false;
-            }
+                performance_preset();
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
             ImGui::Checkbox("Run realtime path tracer", &RUN_EXPERIMENTS);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
@@ -1340,6 +1344,16 @@ int main(int argc, char **argv)
         renderer::INTERACTIVE = std::make_unique<research::InteractiveSplit>(init::GPU,
             *renderer::SOFTWARE_GEOMETRY, init::RESOLUTION);
 
+        if (init::env_uint("LUILLUMINATION_REALTIME", 0u, 0u, 1u))
+        {
+            renderer::performance_preset(int(init::env_uint("LUILLUMINATION_SPP", 16u, 1u, 16u)));
+            renderer::COMPACT_BVH = init::env_uint("LUILLUMINATION_BVH8", 1u, 0u, 1u) != 0u;
+            renderer::PRIMARY_BEAMS = init::env_uint("LUILLUMINATION_BEAMS", 1u, 0u, 1u) != 0u;
+            renderer::NORMAL_LIGHTS = init::env_uint("LUILLUMINATION_NORMAL_LIGHTS", 1u, 0u, 1u) != 0u;
+            renderer::VOXEL_DDA = init::env_uint("LUILLUMINATION_VOXEL_DDA", 0u, 0u, 1u) != 0u;
+            renderer::DIRECT_PROPOSALS = int(init::env_uint("LUILLUMINATION_LIGHT_PROPOSALS", 2u, 1u, 4u));
+            renderer::SAMPLE_GROUP_LIMIT = int(init::env_uint("LUILLUMINATION_SAMPLE_GROUPS", 4u, 1u, 16u));
+        }
         renderer::GPU_PAUSED = init::env_uint("LUILLUMINATION_START_PAUSED", 0u, 0u, 1u) != 0u;
 
         while (!init::WINDOW->should_close())
@@ -1354,7 +1368,8 @@ int main(int argc, char **argv)
             // Bound queued work as well as dispatch size. At most one
             // responsive region and its GUI presentation may be in flight.
             // Never wait on an entire path-traced image in this mode.
-            if (renderer::RESPONSIVE_SPLIT || renderer::GPU_PAUSED) init::STREAM.synchronize();
+            if (renderer::RESPONSIVE_SPLIT || renderer::GPU_PAUSED || renderer::PERFORMANCE_ONLY)
+                init::STREAM.synchronize();
             ++renderer::FRAME;
         }
 
