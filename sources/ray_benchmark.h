@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sources/surface_probes.h"
+#include "sources/packet_trace.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -65,7 +66,7 @@ namespace research
         });
 
         const char *names[] = {"primary", "diffuse", "shadow"};
-        const char *backends[] = {"bvh4", "bvh8", "voxel4", "voxel8", "instance"};
+        const char *backends[] = {"bvh4", "bvh8", "voxel4", "voxel8", "instance", "packet4"};
         std::printf("[ray-bench] %u rays/batch | packed=%u | voxel=%u | distance-skip=%u\n",
             count, unsigned(scene.packed_vertices), unsigned(scene.voxel_ready), unsigned(scene.distance_skip));
         if (scene.instance_bvh.ready)
@@ -80,15 +81,43 @@ namespace research
             uint32_t valid_count = 0u;
             for (const auto &o : input_origins) if (o.w > .5f) ++valid_count;
             if (!valid_count) { std::printf("[ray-bench] %s: no valid rays\n", names[kind]); continue; }
-            for (uint32_t backend = 0u; backend < 5u; ++backend)
+            for (uint32_t backend = 0u; backend < 6u; ++backend)
             {
-                bool instance = backend == 4u;
-                bool shadow = kind == 2u, compact = !instance && (backend & 1u) != 0u,
-                    voxel = !instance && backend >= 2u;
+                bool instance = backend == 4u, packet = backend == 5u;
+                bool shadow = kind == 2u, compact = backend < 4u && (backend & 1u) != 0u,
+                    voxel = backend >= 2u && backend < 4u;
+                uint32_t dispatch_count = packet ? (count + 3u) / 4u : count;
                 if (voxel && !scene.voxel_ready) continue;
                 if (instance && !scene.instance_bvh.ready) continue;
                 auto query = gpu.compile<1>([&](Bool profile) {
                     UInt i = dispatch_id().x;
+                    if (packet)
+                    {
+                        std::array<Float3, 4> o{make_float3(0.f), make_float3(0.f), make_float3(0.f), make_float3(0.f)};
+                        std::array<Float3, 4> d{make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 1.f),
+                            make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, 1.f)};
+                        Float4 limit = make_float4(0.f);
+                        UInt active = 0u;
+                        for (uint32_t lane = 0u; lane < 4u; ++lane)
+                        {
+                            UInt index = i * 4u + lane;
+                            if_(index < count, [&] {
+                                auto ray_o = origins->read(index), ray_d = directions->read(index);
+                                if_(ray_o.w > .5f, [&] {
+                                    o[lane] = ray_o.xyz(); d[lane] = ray_d.xyz();
+                                    limit[lane] = ray_d.w; active |= 1u << lane;
+                                });
+                            });
+                        }
+                        UInt4 boxes = make_uint4(0u), triangles = make_uint4(0u);
+                        auto [t, hit] = trace_packet4(scene, o, d, limit, active, shadow, profile, boxes, triangles);
+                        for (uint32_t lane = 0u; lane < 4u; ++lane)
+                            if_(i * 4u + lane < count, [&] {
+                                result->write(i * 4u + lane, make_uint4(hit[lane],
+                                    as<uint32_t>(t[lane]), boxes[lane], triangles[lane]));
+                            });
+                        return;
+                    }
                     auto o = origins->read(i), d = directions->read(i);
                     UInt hit = SoftwareScene::invalid, boxes = 0u, triangles = 0u, paths = 0u, shadows = 0u;
                     Float t = d.w;
@@ -100,13 +129,13 @@ namespace research
                     });
                     result->write(i, make_uint4(hit, as<uint32_t>(t), boxes, triangles));
                 });
-                stream << query(false).dispatch(count) << synchronize();
+                stream << query(false).dispatch(dispatch_count) << synchronize();
                 std::vector<double> times;
                 times.reserve(repeats);
                 for (uint32_t k = 0u; k < repeats; ++k)
                 {
                     auto start = std::chrono::steady_clock::now();
-                    stream << query(false).dispatch(count) << synchronize();
+                    stream << query(false).dispatch(dispatch_count) << synchronize();
                     times.push_back(std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - start).count());
                 }
@@ -130,7 +159,7 @@ namespace research
                         if (baseline[i].x != readback[i].x) ++id_difference;
                     }
                 }
-                stream << query(true).dispatch(count) << result.copy_to(readback.data()) << synchronize();
+                stream << query(true).dispatch(dispatch_count) << result.copy_to(readback.data()) << synchronize();
                 uint64_t boxes = 0u, triangles = 0u;
                 for (const auto &v : readback) { boxes += v.z; triangles += v.w; }
                 double total = 0.;
