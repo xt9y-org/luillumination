@@ -39,7 +39,7 @@ namespace research
         lcompute::UInt &box_tests, lcompute::UInt &triangle_tests,
         lcompute::UInt candidate = 0xffffffffu,
         lcompute::Buffer<uint32_t> *primary_cache = nullptr,
-        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false, bool voxel = false)
+        lcompute::UInt cache_offset = 0u, lcompute::Bool primary = false, bool compact = false, bool voxel = false, bool force_flat = false)
     {
         using namespace lcompute;
         auto &boxes = scene.boxes;
@@ -136,6 +136,100 @@ namespace research
                     // A complete conservative list replaces root traversal.
                     group = SoftwareScene::invalid;
                 });
+            });
+        }
+        if (any_hit)
+            if_(hit != SoftwareScene::invalid, [&] { group = SoftwareScene::invalid; });
+
+        if (scene.instance_bvh.ready && !compact && !voxel && !force_flat)
+        {
+            auto &ib = scene.instance_bvh;
+            // Keep the ray and final triangle tests in world space. Transform
+            // each shared local node's interval rather than risk inverse-ray
+            // rounding errors at thin geometry or singular instance transforms.
+            auto intersects = [&](Float3 lo, Float3 hi) {
+                if_(profile, [&] { box_tests += 1u; });
+                Float near_t = 0.f, end_t = best;
+                Bool valid = true;
+                for (uint32_t a = 0u; a < 3u; ++a)
+                {
+                    if_((abs(lo[a]) < 1e30f) & (abs(hi[a]) < 1e30f), [&] {
+                        Float pad = max(1e-7f, (abs(lo[a]) + abs(hi[a]) + abs(origin[a])) * 3.814697265625e-6f);
+                        Float l = lo[a] - pad, h = hi[a] + pad;
+                        if_(parallel[a], [&] {
+                            valid = valid & (origin[a] >= l) & (origin[a] <= h);
+                        }).else_([&] {
+                            Float t0 = (l - origin[a]) * safe_inverse[a];
+                            Float t1 = (h - origin[a]) * safe_inverse[a];
+                            Float guard = max(abs(t0), abs(t1)) * 3.814697265625e-6f;
+                            near_t = max(near_t, min(t0, t1) - guard);
+                            end_t = min(end_t, max(t0, t1) + guard);
+                        });
+                    });
+                }
+                return valid & (near_t <= end_t);
+            };
+            if_(group != SoftwareScene::invalid, [&] {
+                UInt top = 0u;
+                loop([&] {
+                    if_(top >= ib.tlas_end, [&] { break_(); });
+                    if (any_hit) if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                    auto m = ib.nodes->read(top);
+                    auto lo = ib.bounds->read(top * 2u).xyz();
+                    auto hi = ib.bounds->read(top * 2u + 1u).xyz();
+                    if_(!intersects(lo, hi), [&] { top = m.x; })
+                        .else_([&] {
+                            if_(m.z == 0u, [&] { top += 1u; })
+                                .else_([&] {
+                                    for (auto k : dynamic_range(m.z))
+                                    {
+                                        UInt instance = ib.leaves->read(m.y + k);
+                                        auto info = ib.instances->read(instance);
+                                        auto r0 = ib.transforms->read(instance * 3u);
+                                        auto r1 = ib.transforms->read(instance * 3u + 1u);
+                                        auto r2 = ib.transforms->read(instance * 3u + 2u);
+                                        UInt node = info.x;
+                                        loop([&] {
+                                            if_(node >= info.y, [&] { break_(); });
+                                            if (any_hit) if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                                            auto n = ib.nodes->read(node);
+                                            auto a = ib.bounds->read(node * 2u).xyz();
+                                            auto b = ib.bounds->read(node * 2u + 1u).xyz();
+                                            Float3 world_lo = make_float3(0.f), world_hi = make_float3(0.f);
+                                            for (uint32_t axis = 0u; axis < 3u; ++axis)
+                                            {
+                                                auto &row = axis == 0u ? r0 : (axis == 1u ? r1 : r2);
+                                                auto pa = a * row.xyz(), pb = b * row.xyz();
+                                                auto mn = min(pa, pb), mx = max(pa, pb);
+                                                auto magnitude = max(abs(pa), abs(pb));
+                                                Float error = max(1e-7f, (magnitude.x + magnitude.y +
+                                                    magnitude.z + abs(row.w)) * 7.62939453125e-6f);
+                                                world_lo[axis] = mn.x + mn.y + mn.z + row.w - error;
+                                                world_hi[axis] = mx.x + mx.y + mx.z + row.w + error;
+                                            }
+                                            if_(!intersects(world_lo, world_hi), [&] { node = n.x; })
+                                                .else_([&] {
+                                                    if_(n.z == 0u, [&] { node += 1u; })
+                                                        .else_([&] {
+                                                            for (auto j : dynamic_range(n.z))
+                                                            {
+                                                                UInt local = ib.leaves->read(n.y + j);
+                                                                UInt id = ib.mapping->read(info.z + local);
+                                                                if_(id != SoftwareScene::invalid, [&] { test_triangle(id); });
+                                                                if (any_hit)
+                                                                    if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                                                            }
+                                                            node = n.x;
+                                                        });
+                                                });
+                                        });
+                                        if (any_hit) if_(hit != SoftwareScene::invalid, [&] { break_(); });
+                                    }
+                                    top = m.x;
+                                });
+                        });
+                });
+                group = SoftwareScene::invalid;
             });
         }
         if (voxel && scene.voxel_ready)
