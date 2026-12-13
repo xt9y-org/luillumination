@@ -373,7 +373,7 @@ namespace renderer
                 if (!REFERENCE.paused || PROFILE || PROFILE_RAYS || SHOW_NANITE || SELF_CHECK)
                     ImGui::TextWrapped("Budget adjustment requires paused reference and diagnostics off.");
             }
-            ImGui::Checkbox("Read back ray counters (slow)", &PROFILE_RAYS);
+            ImGui::Checkbox(DEFERRED_PATH ? "Read back cache counters (slow)" : "Read back ray counters (slow)", &PROFILE_RAYS);
 
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
             changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
@@ -589,7 +589,7 @@ namespace renderer
                 if (i != 0)
                 {
                     bool deferred_active = DEFERRED_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
-                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE && !PROFILE_RAYS;
+                        !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE;
                     bool split_active = !deferred_active && SPLIT_PATH && REFERENCE.depth == 3 && !SURFACE_PROBES &&
                         !WAVEFRONT && !DENOISE && !ADAPTIVE && !SOLID_ANGLE && !ENVIRONMENT_NEE;
                     ImGui::Text("Software | %s | %.1f MiB scratch",
@@ -610,7 +610,13 @@ namespace renderer
                                 experiment.algorithm->cache_time(), experiment.algorithm->cache_tile_size());
                         if (PROFILE_RAYS) ImGui::Text("Counter readback %.2f ms", ms[3]);
                     }
-                    if (PROFILE_RAYS && experiment.valid && !(SURFACE_PROBES && REFERENCE.depth == 3))
+                    if (PROFILE_RAYS && experiment.valid && deferred_active)
+                    {
+                        auto r = experiment.algorithm->radiance_cache_counts();
+                        ImGui::Text("Secondary cache: %.1f%% hits (%llu / %llu)", r[0] + r[1] ? 100. * r[0] / (r[0] + r[1]) : 0.,
+                            (unsigned long long)r[0], (unsigned long long)(r[0] + r[1]));
+                    }
+                    else if (PROFILE_RAYS && experiment.valid && !(SURFACE_PROBES && REFERENCE.depth == 3))
                     {
                         auto counts = experiment.algorithm->ray_counts();
                         ImGui::Text("Path %.2f M | shadow %.2f M",
@@ -921,9 +927,12 @@ namespace renderer
             init::STREAM << REFERENCE.image.copy_to(truth.data()) << lcompute::synchronize();
             std::printf("[path-bench] quality reference: %u SPP (finite-sample reference)\n", reference_spp);
         }
+        const char *case_filter = std::getenv("LUILLUMINATION_BENCHMARK_CASE");
+        uint32_t cache_warmup = init::env_uint("LUILLUMINATION_CACHE_WARMUP", 48u, 3u, 512u);
         for (uint32_t k = 0u; k < sizeof(cases) / sizeof(cases[0]); ++k)
         {
             const auto &test = cases[k];
+            if (case_filter && *case_filter && std::string(test.name).find(case_filter) == std::string::npos) continue;
             input.primary_beams = test.beams;
             input.group_limit = test.groups;
             input.surface_probes = test.spacing != 0u;
@@ -945,7 +954,8 @@ namespace renderer
             size_t invalid = 0u, quality_count = 0u;
             std::vector<double> times;
             times.reserve(samples);
-            for (uint32_t i = 0u; i < samples + 3u; ++i)
+            uint32_t warmup = test.cache ? cache_warmup : 3u;
+            for (uint32_t i = 0u; i < samples + warmup; ++i)
             {
                 input.frame = i;
                 input.revision = 1000000ull + uint64_t(k) * 10000ull + (test.rebuild ? i : 0u);
@@ -954,7 +964,7 @@ namespace renderer
                 experiment.algorithm->render(init::STREAM, input, experiment.image);
                 init::STREAM.synchronize();
                 auto end = std::chrono::steady_clock::now();
-                if (i >= 3u)
+                if (i >= warmup)
                 {
                     times.push_back(std::chrono::duration<double, std::milli>(end - start).count());
                     if (reference_spp && test.stage == 3u)
@@ -996,6 +1006,16 @@ namespace renderer
                     test.name, (unsigned long long)r[0], (unsigned long long)r[1],
                     (unsigned long long)r[2], (unsigned long long)r[3],
                     rays ? r[2] / rays : 0., rays ? r[3] / rays : 0.);
+            }
+            if (test.cache)
+            {
+                input.profile_rays = true;
+                experiment.algorithm->render(init::STREAM, input, experiment.image);
+                auto r = experiment.algorithm->radiance_cache_counts();
+                input.profile_rays = false;
+                std::printf("[path-cache] %-14s hits=%llu misses=%llu hit-rate=%.2f%% warmup=%u\n",
+                    test.name, (unsigned long long)r[0], (unsigned long long)r[1],
+                    r[0] + r[1] ? 100. * r[0] / (r[0] + r[1]) : 0., warmup);
             }
             std::fflush(stdout);
         }
