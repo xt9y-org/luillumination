@@ -80,6 +80,7 @@ namespace research
         }
 
         size_t bytes() const { return size_t(entries) * sizeof(F4); }
+        void invalidate() { initialized = false; }
         float near_distance() const { return 4.f * std::max(step[0], std::max(step[1], step[2])); }
 
         void prepare(lcompute::Stream &stream, uint32_t seed, bool spatial)
@@ -133,8 +134,11 @@ namespace research
                         {
                             auto q = clamp(low + make_int3(int(x), int(y), int(z)),
                                 make_int3(0), make_int3(cast<int>(d) - 1));
-                            Float w = (x ? f.x : 1.f - f.x) * (y ? f.y : 1.f - f.y) *
-                                (z ? f.z : 1.f - f.z);
+                            Float wx = f.x, wy = f.y, wz = f.z;
+                            if (!x) wx = 1.f - wx;
+                            if (!y) wy = 1.f - wy;
+                            if (!z) wz = 1.f - wz;
+                            Float w = wx * wy * wz;
                             UInt index = cast<uint32_t>(q.x) + cast<uint32_t>(q.y) * d +
                                 cast<uint32_t>(q.z) * d * d;
                             value += volume->read(base + index) * w;
