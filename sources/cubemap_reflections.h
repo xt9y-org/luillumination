@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -213,7 +214,7 @@ namespace research
         S1 _gi_cone_base;
         lcompute::Buffer<U> _mesh_probes;
         lcompute::Shader1D<U, U, U> _assign;
-        S1 _clear, _build_lut;
+        S1 _clear, _build_lut, _invalidate_lighting;
         lcompute::Shader1D<U, U, U> _filter;
         lcompute::Shader1D<U> _downsample;
         lcompute::Shader1D<U> _publish, _publish_light, _mark_light;
@@ -330,6 +331,11 @@ namespace research
                 _metadata->write(dispatch_id().x * 3u, make_float4(0.f));
                 _light_valid->write(dispatch_id().x, 0u);
                 _gi_valid->write(dispatch_id().x, 0u);
+            });
+            _invalidate_lighting = _gpu.compile<1>([&] {
+                UInt slot = dispatch_id().x;
+                _light_valid->write(slot, 0u);
+                _gi_valid->write(slot, 0u);
             });
             _build_lut = _gpu.compile<1>([&] {
                 UInt i = dispatch_id().x;
@@ -760,13 +766,15 @@ namespace research
                 UInt2 start = xy * step;
                 // Find a representative actual hit; the raw depth and IDs
                 // remain available at full 256 resolution for visibility.
-                Float4 ref = make_float4(0.f);
-                Float3 refp = make_float3(0.f);
+                UInt center_index = face * SIDE * SIDE + (start.y + step / 2u) * SIDE + start.x + step / 2u;
+                Float4 ref = _geometry_scratch->read(center_index);
+                Float3 refp = center + raw_direction(center_index) * ref.w;
+                Bool center_valid = ref.w > 0.f;
                 for (auto j : dynamic_range(step * step))
                 {
                     UInt index = face * SIDE * SIDE + (start.y + j / step) * SIDE + start.x + j % step;
                     auto g = _geometry_scratch->read(index);
-                    if_((g.w > 0.f) & ((ref.w == 0.f) | (g.w < ref.w)), [&] {
+                    if_(!center_valid & (g.w > 0.f) & ((ref.w == 0.f) | (g.w < ref.w)), [&] {
                         ref = g; refp = center + raw_direction(index) * g.w;
                     });
                 }
@@ -784,7 +792,7 @@ namespace research
                         auto p = center + d * g.w;
                         Float delta = length(p - refp);
                         Float limit = max(.025f, ref.w * .32f);
-                        if_(delta <= limit, [&] {
+                        if_((delta <= limit) & (abs(dot(p - refp, ref.xyz())) < max(.02f, ref.w * .04f)), [&] {
                             Float u = (cast<float>(x) + .5f) * 2.f / float(SIDE) - 1.f;
                             Float v = (cast<float>(y) + .5f) * 2.f / float(SIDE) - 1.f;
                             Float q = 1.f + u*u + v*v;
@@ -1506,6 +1514,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_baking && _active == selected) _baking = false;
                 _probes[selected].ready = false;
                 _gi_ready[selected] = false;
+                _baked_bounces[selected] = 0u;
                 _needs_refresh[selected] = false;
                 stream << _remove(selected).dispatch(1u);
                 _refresh_passes = _gi_bounces;
@@ -1521,6 +1530,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (frame.material_colors != _capture_materials || frame.environment != _capture_env ||
                 frame.light_environment != _capture_light_env || frame.gi_bounces != _gi_bounces)
             {
+                if (frame.light_environment != _capture_light_env)
+                {
+                    stream << _invalidate_lighting().dispatch(COUNT);
+                    _gi_ready.fill(false);
+                }
                 _refresh_passes = std::clamp(frame.gi_bounces, 1u, 4u);
                 for (U k = 0u; k < COUNT; ++k) _needs_refresh[k] = _probes[k].ready && k != selected;
                 // Rebuild the selected cube explicitly when its unlit source changes.
@@ -1567,7 +1581,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     begin(k, previous.origin, previous.lo, previous.hi, frame);
                     // Environment changes need a new direct bake; ordinary
                     // inter-probe exchange can reuse all the static data.
-                    if (_baked_environment[k] == frame.light_environment)
+                    if (_baked_bounces[k] != 0u && _baked_environment[k] == frame.light_environment)
                     {
                         stream << _restore_capture(k).dispatch(CAPTURE_TEXELS);
                         _refresh = true;
@@ -1693,15 +1707,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if (_gi_stage == 6u)
             {
-                stream << _gi_publish(_active).dispatch(GI_NODES)
-                    << _gi_publish_receivers(_active).dispatch(GI_LEAVES)
-                    << _gi_publish_cones(_active).dispatch(GI_MIPS);
                 // Fill unused history levels with the last available field so
                 // another probe with a higher bounce count cannot read garbage.
                 for (U j = _gi_bounces; j < 4u; ++j)
                     stream << _gi_store_history(j).dispatch(GI_NODES);
-                stream << _gi_publish_history(_active).dispatch(4u * GI_NODES)
-                    << _lit_source().dispatch(CAPTURE_TEXELS);
+                stream << _lit_source().dispatch(CAPTURE_TEXELS);
                 _gi_stage = 7u; return;
             }
             if (_lit_source_level < LEVELS)
@@ -1719,7 +1729,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_lit_offset == total) { ++_lit_level; _lit_offset = 0u; }
                 return;
             }
-            stream << _lit_publish(_active).dispatch(TEXELS) << _gi_mark(_active).dispatch(1u);
+            // Commit the entire transport generation on the same stream,
+            // only after every filtered reflection level is complete.
+            stream << _gi_publish(_active).dispatch(GI_NODES)
+                << _gi_publish_receivers(_active).dispatch(GI_LEAVES)
+                << _gi_publish_cones(_active).dispatch(GI_MIPS)
+                << _gi_publish_history(_active).dispatch(4u * GI_NODES)
+                << _lit_publish(_active).dispatch(TEXELS)
+                << _gi_mark(_active).dispatch(1u);
             _gi_ready[_active] = true;
             _baked_environment[_active] = _capture_light_env;
             _baked_bounces[_active] = _gi_bounces;
