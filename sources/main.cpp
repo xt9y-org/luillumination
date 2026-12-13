@@ -220,7 +220,7 @@ namespace renderer
     static float ENVIRONMENT = .025f;
     static float LIGHT_ENVIRONMENT = .3f;
     static luisa::float3 INITIAL_PROBE{};
-    static bool AUTO_COVERAGE=true;
+    static bool AUTO_COVERAGE=true,TRACE_UNCOVERED=true;
     static uint32_t COVERAGE_COUNT=0u;
     static std::array<luisa::float3,3> COVERAGE_ORIGINS{};
     static research::EnergyStats ENERGY_STATS{};
@@ -277,6 +277,7 @@ namespace renderer
             ImGui::SliderFloat("Bake budget (ms, adaptive)", &BAKE_BUDGET, .5f, 16.f);
             ImGui::Checkbox("Pause cubemap baking", &BAKE_PAUSED);
             ImGui::Checkbox("Automatic stationary coverage", &AUTO_COVERAGE);
+            ImGui::Checkbox("Trace uncovered receivers (slower)", &TRACE_UNCOVERED);
             ImGui::Text("Coverage-selected probes: %u", COVERAGE_COUNT);
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             if (ImGui::SliderFloat("Environment radiance (main)", &LIGHT_ENVIRONMENT, 0.f, 4.f)) reset();
@@ -291,7 +292,7 @@ namespace renderer
             ImGui::Checkbox("Override material roughness", &ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Reflection roughness (override / cube preview)", &REFLECTION_ROUGHNESS, 0.f, 1.f);
             ImGui::Combo("Reflection view", &REFLECTION_MODE,
-                "Unlit + filtered reflections\0Reflections only\0Unlit geometry\0Filtered radiance cube\0Cubemap radial depth\0Cubemap geometric normals\0Direct radiance cube\0Direct lighting only\0Path-traced cubemap GI + reflections\0Indirect lighting only\0Indirect lighting (cache + fallback)\0Total radiance cube\0Cubemap lighting only (no fallback)\0Receiver coverage\0Cubemap coverage only\0Cubemap material albedo\0Cubemap mesh IDs\0");
+                "Unlit + filtered reflections\0Reflections only\0Unlit geometry\0Filtered radiance cube\0Cubemap radial depth\0Cubemap geometric normals\0Direct radiance cube\0Direct lighting only\0Path-traced cubemap GI + reflections\0Indirect lighting (cube only)\0Indirect lighting (cache + fallback)\0Total radiance cube\0Cubemap lighting only (no fallback)\0Receiver coverage\0Cubemap coverage only\0Cubemap material albedo\0Cubemap mesh IDs\0");
             ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
             ImGui::SliderInt("Source mesh ID", &REFLECTION_MESH, 0, int(std::max(1u, GEOMETRY->mesh_count) - 1u));
             if (ImGui::Button("Assign mesh to selected cubemap")) { ASSIGN_ALL = false; ++ASSIGNMENT_SERIAL; }
@@ -403,7 +404,7 @@ namespace renderer
             uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2]),
-            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE, AUTO_COVERAGE, COVERAGE_COUNT, COVERAGE_ORIGINS
+            ROUGHNESS_OVERRIDE, uint32_t(REFLECTION_MESH), ASSIGNMENT_SERIAL, REBAKE_SERIAL, ASSIGN_ALL, INITIAL_PROBE, LIGHT_ENVIRONMENT, GI_INTENSITY, uint32_t(GI_BOUNCES), BAKE_BUDGET, BAKE_PAUSED, PROFILE, AUTO_COVERAGE, COVERAGE_COUNT, COVERAGE_ORIGINS, TRACE_UNCOVERED
         };
     }
 
