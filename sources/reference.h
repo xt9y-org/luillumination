@@ -361,6 +361,29 @@ namespace research
         const auto &tris=scene.triangles;
         const auto &lights=scene.lights;
         const uint32_t nl=scene.light_count;
+        auto probability=[&](UInt index){
+            Float previous=0.f;
+            if_(index>0u,[&]{previous=scene.light_cdf->read(index-1u);});
+            return max(scene.light_cdf->read(index)-previous,1e-30f);
+        };
+        auto light_index=[&](UInt triangle){
+            UInt lo=0u,hi=nl;
+            loop([&]{
+                if_(lo>=hi,[&]{break_();});
+                UInt mid=lo+(hi-lo)/2u;
+                if_(lights->read(mid)<triangle,[&]{lo=mid+1u;}).else_([&]{hi=mid;});
+            });
+            return min(lo,nl-1u);
+        };
+        auto choose_light=[&](Float u){
+            UInt lo=0u,hi=nl-1u;
+            loop([&]{
+                if_(lo>=hi,[&]{break_();});
+                UInt mid=lo+(hi-lo)/2u;
+                if_(u<scene.light_cdf->read(mid),[&]{hi=mid;}).else_([&]{lo=mid+1u;});
+            });
+            return lo;
+        };
             auto rng = [&]() {
                 state = state * 747796405u + 2891336453u;
                 UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -413,8 +436,8 @@ namespace research
                     if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
                         auto delta = point - previous_point;
                         Float area = .5f * length(cross(e1, e2));
-                        Float pdf = dot(delta, delta) /
-                            (float(nl) * area * max(abs(dot(n, dir)), 1e-12f));
+                        Float pdf=dot(delta,delta)*probability(light_index(id))/
+                             max(area*abs(dot(n,dir)),1e-30f);
 
                         weight = power(previous_pdf, pdf);
                     });
@@ -429,7 +452,8 @@ namespace research
                 // Next-event estimation and power-heuristic MIS.
                 if (nl > 0)
                 {
-                    UInt light_id = lights->read(min(cast<uint32_t>(rng() * float(nl)), nl - 1u));
+                    UInt index=choose_light(rng());
+                     UInt light_id=lights->read(index);
                     auto la = tris->read(light_id * 5u).xyz();
                     auto le1 = tris->read(light_id * 5u + 1u).xyz();
                     auto le2 = tris->read(light_id * 5u + 2u).xyz();
@@ -446,8 +470,8 @@ namespace research
                     Float cos_l = abs(dot(normalize(cross(le1, le2)), -ldir));
                     Float area = .5f * length(cross(le1, le2));
 
-                    if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps), [&] {
-                        Float pdf = dist2 / (float(nl) * area * cos_l);
+                    if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) & (area>1e-12f), [&] {
+                        Float pdf=dist2*probability(index)/max(area*cos_l,1e-30f);
                         Float bsdf = cos_s * .31830988618f;
 
                         auto shadow_o = point + n * eps;
