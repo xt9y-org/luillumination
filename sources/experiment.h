@@ -27,7 +27,7 @@ namespace research
         luisa::float3 initial_probe{};
         float light_environment = .3f;
         float gi_intensity = 1.f;
-        uint32_t gi_bounces = 3u;
+        uint32_t gi_bounces = 2u;
         float bake_budget_ms = 3.f;
         bool bake_paused = false, profile_stages = false;
         bool auto_coverage = true;
@@ -53,6 +53,7 @@ namespace research
         virtual bool raster_probes() const { return false; }
         virtual bool baking() const { return false; }
         virtual uint32_t ready_gi() const { return 0u; }
+        virtual bool ready_direct() const { return false; }
         virtual float bake_progress() const { return 1.f; }
         virtual uint32_t active_probe() const { return 0u; }
         virtual bool measure_energy(lcompute::Stream &, uint32_t, EnergyStats &) { return false; }
