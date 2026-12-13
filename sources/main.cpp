@@ -194,17 +194,21 @@ namespace renderer
     static bool SELF_CHECK = false;
     static bool SHOW_NANITE = false;
     static bool RASTER = true;
-    static bool RASTER_CAPTURE = true;
-    static bool GEOMETRY_ONLY = false;
+    static bool RASTER_CAPTURE = false;
+    static bool PARALLAX = true;
+    static int REFLECTION_MODE = 0, REFLECTION_SLOT = 0;
+    static float REFLECTION_ROUGHNESS = .15f;
+    static uint32_t CAPTURE_SERIAL = 0u, REMOVE_SERIAL = 0u;
+    static float BOX_MIN[4][3]{}, BOX_MAX[4][3]{};
+    static bool BOX_INITIALIZED = false;
     static bool RASTER_FRAME = false;
-    static float REFLECTIVITY = 0.f;
+    static float REFLECTIVITY = .75f;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
     static float EXPOSURE = 0.0f;
     static float ERROR_GAIN = 2.0f;
     static float ENVIRONMENT = .3f;
     static float SUN = 2.f;
-    static float PROBE_BUDGET = 3.f;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -270,23 +274,38 @@ namespace renderer
             bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
             changed |= ImGui::SliderFloat("Environment radiance", &ENVIRONMENT, 0.f, 4.f);
             ImGui::SliderFloat("Sun intensity", &SUN, 0.f, 8.f);
-            ImGui::SliderFloat("GI update budget (ms)", &PROBE_BUDGET, .5f, 12.f);
             changed |= ImGui::Button("Reset reference and experiment");
             if (changed) reset();
 
             if (ImGui::SliderFloat("Scene reflectivity", &REFLECTIVITY, 0.f, 1.f))
                 COMPARISON.measured = false;
             ImGui::Checkbox("Rasterized primary visibility (full geometry)", &RASTER);
-            ImGui::Checkbox("Rasterized probe captures", &RASTER_CAPTURE);
-            ImGui::Checkbox("Unlit geometry (pause GI)", &GEOMETRY_ONLY);
+            ImGui::Checkbox("Rasterized cubemap capture", &RASTER_CAPTURE);
+            ImGui::Checkbox("Parallax correction", &PARALLAX);
+            ImGui::SliderFloat("Reflection roughness", &REFLECTION_ROUGHNESS, 0.f, 1.f);
+            ImGui::Combo("Reflection view", &REFLECTION_MODE,
+                "PBR composite\0Reflections only\0Unlit materials\0Cubemap faces\0");
+            ImGui::SliderInt("Cubemap slot", &REFLECTION_SLOT, 0, 3);
+            ImGui::DragFloat3("Proxy box min", BOX_MIN[REFLECTION_SLOT], .1f);
+            ImGui::DragFloat3("Proxy box max", BOX_MAX[REFLECTION_SLOT], .1f);
+            if (ImGui::Button("Reset proxy to scene bounds"))
+            {
+                for (int a = 0; a < 3; ++a)
+                {
+                    BOX_MIN[REFLECTION_SLOT][a] = GEOMETRY->scene_min[a] - GEOMETRY->extent * .025f;
+                    BOX_MAX[REFLECTION_SLOT][a] = GEOMETRY->scene_max[a] + GEOMETRY->extent * .025f;
+                }
+            }
+            if (ImGui::Button("Capture at camera")) ++CAPTURE_SERIAL;
+            ImGui::SameLine();
+            if (ImGui::Button("Remove cubemap")) ++REMOVE_SERIAL;
             if (EXPERIMENTS.size() > 1)
             {
-                auto &gi = *EXPERIMENTS[1]->algorithm;
-                ImGui::Text("Radiance probes: %u / %u", gi.ready_probes(), gi.capacity_probes());
-                ImGui::Text("Scene fallback: %u / 64 | retained: %u", gi.coarse_probes(), gi.cached_probes());
-                ImGui::Text("Last update completion: %.2f ms", gi.probe_batch_ms());
-                ImGui::TextUnformatted(RASTER_CAPTURE && gi.raster_probes() ?
-                    "Probe capture: full geometry raster + exact fallback" : "Probe capture: software BVH");
+                auto &reflection = *EXPERIMENTS[1]->algorithm;
+                auto p = reflection.probe_position(uint32_t(REFLECTION_SLOT));
+                ImGui::Text("Capture origin: %.2f %.2f %.2f", p.x, p.y, p.z);
+                ImGui::Text("Cubemaps: %u / %u | 256 x 256 x 6", reflection.ready_probes(), reflection.capacity_probes());
+                ImGui::TextUnformatted(reflection.baking() ? "Capturing / GGX prefiltering..." : "Static captures ready");
             }
             if (!NANITE_ERROR.empty())
                 ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
@@ -315,6 +334,16 @@ namespace renderer
 
     static research::Frame frame(uint32_t seed)
     {
+        if (!BOX_INITIALIZED)
+        {
+            for (int slot = 0; slot < 4; ++slot)
+                for (int a = 0; a < 3; ++a)
+                {
+                    BOX_MIN[slot][a] = GEOMETRY->scene_min[a] - GEOMETRY->extent * .025f;
+                    BOX_MAX[slot][a] = GEOMETRY->scene_max[a] + GEOMETRY->extent * .025f;
+                }
+            BOX_INITIALIZED = true;
+        }
         auto forward = CAMERA->forward();
         auto right = CAMERA->right();
 
@@ -322,7 +351,10 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            REFLECTIVITY, RASTER, RASTER_CAPTURE, GEOMETRY_ONLY, SUN, PROBE_BUDGET
+            REFLECTIVITY, RASTER, RASTER_CAPTURE, SUN, REFLECTION_ROUGHNESS, PARALLAX,
+            uint32_t(REFLECTION_MODE), uint32_t(REFLECTION_SLOT), CAPTURE_SERIAL, REMOVE_SERIAL,
+            luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0], BOX_MIN[REFLECTION_SLOT][1], BOX_MIN[REFLECTION_SLOT][2]),
+            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0], BOX_MAX[REFLECTION_SLOT][1], BOX_MAX[REFLECTION_SLOT][2])
         };
     }
 
@@ -464,7 +496,7 @@ namespace renderer
             ImGui::SetNextWindowPos({630, 5}, ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowSize({645, 335}, ImGuiCond_FirstUseEver);
             if (ImGui::Begin("Realtime | Experiment"))
-                ImGui::TextUnformatted("No experimental GI on main.");
+                ImGui::TextUnformatted("No reflection experiment available.");
             ImGui::End();
         }
 
@@ -536,8 +568,8 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if ((REFLECTIVITY > 0.f || GEOMETRY_ONLY || SUN > 0.f) && COMPARISON.selected != 0)
-                ImGui::TextWrapped("Disable sun, reflectivity override and unlit geometry for reference comparisons.");
+            if (COMPARISON.selected != 0)
+                ImGui::TextWrapped("Reflection-only experiment is not a diffuse transport reference comparison.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
