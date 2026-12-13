@@ -240,7 +240,7 @@ namespace research
         F3 _scene_center;
         struct LightView { F3 eye, forward, right, up; float span, range; };
         LightView _sun_view{}, _sky_view{};
-        static constexpr U SHADOW_SIZE = 1024u;
+        static constexpr U SHADOW_SIZE = 2048u;
         B4 _atlas, _metadata, _coefficients, _scratch, _scratch_sh, _scratch_meta, _lut, _sh_partial;
         S1 _clear, _build_lut, _fade;
         lcompute::Shader1D<F3, float> _relocate;
@@ -332,7 +332,7 @@ namespace research
             UInt h = min(l + 1u, last);
             auto a = sample(_atlas, base, side, side >> l, d).xyz();
             auto b = sample(_atlas, base, side, side >> h, d).xyz();
-            return a + (b - a) * (mip - cast<float>(l));
+            return safe_radiance(a + (b - a) * (mip - cast<float>(l)), make_float3(0.f));
         }
 
         auto indirect(lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 r,
@@ -390,7 +390,7 @@ namespace research
                         Float3 e = make_float3(0.f);
                         for (auto j : dynamic_range(9u))
                             e += _coefficients->read(slot * 9u + j).xyz() * sh(j, n);
-                        sum += max(e, make_float3(0.f)) * w;
+                        sum += safe_radiance(e, make_float3(0.f)) * w;
                         weight += w;
                         if (specular)
                         {
@@ -417,7 +417,8 @@ namespace research
             }
             diffuse += make_float3(environment * PI * remaining * .08f);
             if (specular) reflected += make_float3(environment * remaining * .08f);
-            return std::pair{diffuse, reflected};
+            return std::pair{safe_radiance(diffuse, make_float3(0.f)),
+                safe_radiance(reflected, make_float3(0.f))};
         }
 
         void compile()
@@ -699,7 +700,8 @@ namespace research
                 diffuse = make_float3(1.f, .96f, .89f) * (intensity * nl * visible);
                 Float3 h = (l + v) / max(length(l + v), 1e-6f);
                 Float nh = max(dot(n, h), 0.f), vh = max(dot(v, h), 0.f);
-                Float a = max(roughness * roughness, .0025f);
+                // Finite angular source width prevents singular mirror highlights.
+                Float a = max(roughness * roughness, .0064f);
                 Float a2 = a * a;
                 Float denominator = nh * nh * (a2 - 1.f) + 1.f;
                 Float distribution = a2 / max(probes::PI * denominator * denominator, 1e-8f);
@@ -733,8 +735,9 @@ namespace research
             auto kd = color * (1.f - metal) * (make_float3(1.f) - f);
             auto diffuse = kd * irradiance / probes::PI;
             auto [direct_diffuse, direct_specular] = direct_sun(p, n, -d, f0, roughness, sun);
-            return emission + diffuse + kd * direct_diffuse / probes::PI +
-                direct_specular + radiance * (f0 * lut.x + lut.y);
+            auto baseline = emission + kd * (sky + direct_diffuse) / probes::PI;
+            return safe_radiance(emission + diffuse + kd * direct_diffuse / probes::PI +
+                direct_specular + radiance * (f0 * lut.x + lut.y), safe_radiance(baseline, make_float3(0.f)));
         }
 
         struct RasterCamera {
@@ -758,8 +761,18 @@ layout(set=0, binding=0, std430) readonly buffer Triangles { vec4 values[]; } tr
 layout(location=0) flat out uint triangle_id;
 layout(location=1) out float camera_z;
 void main() {
-    uint id = uint(gl_VertexIndex) / 3u;
-    uint corner = uint(gl_VertexIndex) % 3u;
+    uint index = uint(gl_VertexIndex);
+    // The background is written by the same graphics pass as the geometry.
+    // Do not depend on preservation of a compute-cleared attachment.
+    if (index < 3u) {
+        const vec2 corners[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
+        triangle_id = 0xffffffffu;
+        camera_z = uintBitsToFloat(0x7f800000u);
+        gl_Position = vec4(corners[index], camera.forward.w > 0.0 ? 0.999999 : 0.00000000001, 1.0);
+        return;
+    }
+    uint id = (index - 3u) / 3u;
+    uint corner = (index - 3u) % 3u;
     vec3 p = triangles.values[id * 5u].xyz;
     if (corner != 0u) p += triangles.values[id * 5u + corner].xyz;
     vec3 d = p - camera.eye.xyz;
@@ -845,7 +858,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             launcher.add_uniform(camera);
             luisa::vector<RasterMesh> geometry;
             geometry.emplace_back(luisa::span<VertexBufferView const>{},
-                U(_scene.triangles.size() / 5u * 3u), 1u, 0u);
+                U(_scene.triangles.size() / 5u * 3u + 3u), 1u, 0u);
             MeshFormat format;
             RasterState state{
                 .cull_mode = CullMode::None,
@@ -853,6 +866,43 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             };
             stream << std::move(launcher).draw(std::move(geometry), format,
                 Viewport{0u, 0u, width, height}, state, &depth, visibility.view());
+        }
+
+        // Validate attachment IDs and reconstruct distance from the actual
+        // triangle plane. Depth from the attachment is only a consistency check.
+        auto resolved_hit(lcompute::UInt id, lcompute::Float stored,
+            lcompute::Float3 origin, lcompute::Float3 dir)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            UInt result = INVALID;
+            Float distance = 1e30f;
+            if_((id < U(_scene.triangles.size() / 5u)) & finite_scalar(stored) & (stored > 0.f), [&] {
+                auto a = _scene.triangles->read(id * 5u).xyz();
+                auto e1 = _scene.triangles->read(id * 5u + 1u).xyz();
+                auto e2 = _scene.triangles->read(id * 5u + 2u).xyz();
+                auto q = cross(dir, e2);
+                Float det = dot(e1, q);
+                if_(abs(det) > 1e-20f, [&] {
+                    auto delta = origin - a;
+                    auto cross_delta = cross(delta, e1);
+                    Float u = dot(delta, q) / det;
+                    Float v = dot(dir, cross_delta) / det;
+                    Float t = dot(e2, cross_delta) / det;
+                    Float tolerance = max(1e-4f, abs(stored) * .002f);
+                    if_((u >= -.002f) & (v >= -.002f) & (u + v <= 1.002f) &
+                        (t > 0.f) & finite_scalar(t) & (abs(t - stored) <= tolerance), [&] {
+                        result = id; distance = t;
+                    });
+                });
+            });
+            // A bad non-background record is not a sky pixel: recover the
+            // exact surface without accessing any out-of-range triangle.
+            if_((result == INVALID) & (id != INVALID), [&] {
+                auto exact = trace(_scene, origin, dir, 1e30f);
+                distance = exact.first; result = exact.second;
+            });
+            return std::pair{distance, result};
         }
 
         CaptureShader make_capture(const lcompute::Image<uint32_t> *visibility_buffer)
@@ -875,9 +925,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto key = _scratch_meta->read(0u).xyz();
                     if_(length(center - key) < step * .0001f, [&] {
                         auto v = (*visibility_buffer)->read(xy);
-                        id = v.x;
-                        // The raster stores forward-axis depth, not radial distance.
-                        t = as<float>(v.y) * sqrt(1.f + u * u + w * w);
+                        auto exact = resolved_hit(v.x, as<float>(v.y) * sqrt(1.f + u * u + w * w), center, d);
+                        t = exact.first; id = exact.second;
                     }).else_([&] {
                         auto exact = trace(_scene, center, d, 1e30f);
                         t = exact.first; id = exact.second;
@@ -894,14 +943,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto p = center + t * d;
                     auto n = normal(_scene, id, d);
                     auto mat = _scene.triangles->read(id * 5u + 3u);
+                    auto albedo = base_color(_scene, id, p);
                     auto emission = _scene.triangles->read(id * 5u + 4u).xyz();
                     auto [irradiance, unused] = indirect(p, n, n, Float(1.f), Float(0.f), false);
                     auto sky = sky_irradiance(p, n, environment);
                     auto [direct_diffuse, ignored] = direct_sun(p, n, -d, make_float3(.04f), Float(1.f), sun);
-                    radiance = emission + clamp(mat.xyz(), make_float3(0.f), make_float3(.96f)) *
+                    radiance = emission + clamp(albedo, make_float3(0.f), make_float3(.96f)) *
                         (1.f - mat.w) * (max(irradiance, sky) + direct_diffuse) / PI;
                 });
-                _bootstrap->write(capture_face * side * side + i, make_float4(radiance, depth));
+                _bootstrap->write(capture_face * side * side + i,
+                    make_float4(safe_radiance(radiance, make_float3(environment)), depth));
             });
         }
 
@@ -943,8 +994,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (visibility_buffer)
                 {
                     auto v = (*visibility_buffer)->read(xy);
-                    id = v.x;
-                    t = as<float>(v.y) / max(dot(d, forward), 1e-6f);
+                    auto exact = resolved_hit(v.x, as<float>(v.y) / max(dot(d, forward), 1e-6f), eye, d);
+                    id = exact.second; t = exact.first;
                 }
                 else
                 {
@@ -956,14 +1007,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto p = eye + d * t;
                     auto n = normal(_scene, id, d);
                     auto color = _scene.triangles->read(id * 5u + 3u);
+                    auto albedo = base_color(_scene, id, p);
                     auto mat = _scene.triangles->read(id * 5u + 4u);
                     if_(geometry_only != 0u, [&] {
-                        rgb = color.xyz();
+                        rgb = albedo;
                     }).else_([&] {
-                        rgb = shade(p, n, d, color.xyz(), mat.xyz(), color.w, mat.w, environment, mirror, sun);
+                        rgb = shade(p, n, d, albedo, mat.xyz(), color.w, mat.w, environment, mirror, sun);
                     });
                 });
-                output.write(xy, make_float4(rgb, 1.f));
+                output.write(xy, make_float4(safe_radiance(rgb, make_float3(environment)), 1.f));
             });
         }
 
