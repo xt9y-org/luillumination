@@ -220,12 +220,12 @@ namespace research
         B4 _direct_receiver, _direct_samples, _receiver_samples;
         lcompute::Buffer<U> _receiver_indices, _receiver_indices_atlas, _lit_valid;
         lcompute::Shader1D<U, F3> _receiver_gather;
-        lcompute::Shader1D<F3, float> _direct_reconstruct;
+        lcompute::Shader1D<U, F3, float> _direct_reconstruct;
         lcompute::Shader1D<U> _publish_receiver_geometry, _publish_direct_samples, _mark_lit;
         B4 _gi_history, _gi_history_atlas;
         lcompute::Shader1D<U> _gi_store_history, _gi_publish_history;
         B4 _lit_atlas;
-        lcompute::Shader1D<F3> _lit_source;
+        lcompute::Shader1D<U, F3> _lit_source;
         lcompute::Shader1D<U> _lit_publish, _gi_publish_cones, _gi_publish_receivers;
         lcompute::Buffer<U> _gi_valid;
         lcompute::Shader1D<F3> _gi_leaves;
@@ -257,6 +257,8 @@ namespace research
         U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
         U _light_offset = 0u, _receiver_offset = 0u;
         bool _direct_reconstructed = false;
+        U _reconstruct_offset=0u,_lit_source_offset=0u;
+        std::array<bool,probes::COUNT> _auto_attempted{};
         U _gi_stage = 0u, _gi_level = 0u, _gi_iteration = 0u, _gi_offset = 0u;
         U _gi_bounces = 3u;
         bool _light_published = false;
@@ -297,7 +299,8 @@ namespace research
         {
             if (!_batch[stage]) _batch[stage] = initial;
             U minimum = (stage == Bounce || stage == ReceiverGather) ? 8u : 128u;
-            U maximum = (stage == Bounce || stage == ReceiverGather) ? 256u : 4096u;
+            U maximum = (stage == Bounce || stage == ReceiverGather) ? 256u :
+                ((stage==DirectReconstruct||stage==LitSource)?32768u:4096u);
             return std::min(remaining, std::clamp(_batch[stage], minimum, maximum));
         }
         void record(Stage stage, double ms, U count)
@@ -308,7 +311,8 @@ namespace research
             // deliberately conservative for pacing, not a GPU timestamp.
             double ratio = std::clamp(double(_budget_ms) / std::max(ms, .1), .25, 2.0);
             U minimum = (stage == Bounce || stage == ReceiverGather) ? 8u : 128u;
-            U maximum = (stage == Bounce || stage == ReceiverGather) ? 256u : 4096u;
+            U maximum = (stage == Bounce || stage == ReceiverGather) ? 256u :
+                ((stage==DirectReconstruct||stage==LitSource)?32768u:4096u);
             _batch[stage] = std::clamp(U(double(count) * ratio), minimum, maximum);
         }
         void pace_update(lcompute::Stream &stream, const Frame &frame)
@@ -549,8 +553,8 @@ namespace research
                 });
                 _direct_samples->write(i,make_float4(incident,0.f));
             });
-            _direct_reconstruct = _gpu.compile<1>([&](Float3 center, Float environment) {
-                UInt i=dispatch_id().x;
+            _direct_reconstruct = _gpu.compile<1>([&](UInt start, Float3 center, Float environment) {
+                UInt i=start+dispatch_id().x;
                 UInt id=_id_scratch->read(i);
                 Float3 rgb=make_float3(environment);
                 if_(id!=INVALID,[&]{
@@ -1100,8 +1104,8 @@ namespace research
                 UInt i=dispatch_id().x;
                 _gi_receiver->write(slot*RECEIVERS+i,_receiver_samples->read(i));
             });
-            _lit_source = _gpu.compile<1>([&](Float3 center) {
-                UInt i = dispatch_id().x, face = i / (SIDE * SIDE), pixel = i % (SIDE * SIDE);
+            _lit_source = _gpu.compile<1>([&](UInt start, Float3 center) {
+                UInt i = start+dispatch_id().x;
                 UInt id = _id_scratch->read(i);
                 Float3 rgb = _radiance_scratch->read(i).xyz();
                 if_(id != INVALID, [&] {
@@ -1119,6 +1123,7 @@ namespace research
             });
             _gi_mark = _gpu.compile<1>([&](UInt slot) {
                 _gi_valid->write(slot, 1u);
+                _lit_valid->write(slot,0u);
             });
         }
 
@@ -1153,6 +1158,12 @@ namespace research
                     });
                 });
             }
+            if_(!found,[&]{
+                // Prefer any valid capture to an uninitialized assigned slot.
+                for(auto k:dynamic_range(COUNT)){
+                    if_((valid->read(chosen)==0u)&(valid->read(k)!=0u),[&]{chosen=k;});
+                }
+            });
             return chosen;
         }
 
@@ -1784,6 +1795,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _pending = {p, lo, hi, false};
             _face = 0u; _source_level = 1u; _level = 1u; _offset = 0u; _light_offset = 0u;
             _receiver_offset=0u; _direct_reconstructed=false;
+            _reconstruct_offset=0u; _lit_source_offset=0u;
             _capture_env = frame.environment;
             _capture_light_env = frame.light_environment;
             _capture_materials = frame.material_colors;
@@ -1824,6 +1836,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 _remove_serial = frame.remove_serial;
                 if (_baking && _active == selected) _baking = false;
+                _auto_attempted[selected]=true;
                 _probes[selected].ready = false;
                 _gi_ready[selected] = false;
                 _baked_bounces[selected] = 0u;
@@ -1865,6 +1878,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (frame.capture_serial != _capture_serial)
             {
                 _capture_serial = frame.capture_serial;
+                _auto_attempted[selected]=true;
                 begin(selected, frame.position, lo, hi, frame);
             }
             auto &probe = _probes[selected];
@@ -1881,6 +1895,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
             }
             if (_baking && _active == selected) { _pending.lo = lo; _pending.hi = hi; }
+            if (!_baking && frame.auto_coverage)
+            {
+                for(U k=1u;k<=std::min(frame.coverage_count,COUNT-1u);++k)
+                {
+                    if(_auto_attempted[k]||_probes[k].ready)continue;
+                    _auto_attempted[k]=true;
+                    auto padding=luisa::make_float3(_scene.extent*.025f);
+                    begin(k,frame.coverage_origins[k-1u],_scene.scene_min-padding,_scene.scene_max+padding,frame);
+                    break;
+                }
+            }
             if (!_baking)
             {
                 if (_refresh_passes && std::none_of(_needs_refresh.begin(), _needs_refresh.end(), [](bool v) { return v; }))
@@ -1965,8 +1990,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (!_direct_reconstructed)
             {
                 mark(DirectReconstruct);
-                stream << _direct_reconstruct(_pending.origin,_capture_light_env).dispatch(CAPTURE_TEXELS);
-                _direct_reconstructed=true; return;
+                U count=batch(DirectReconstruct,CAPTURE_TEXELS-_reconstruct_offset,4096u);
+                mark(DirectReconstruct,count);
+                stream << _direct_reconstruct(_reconstruct_offset,_pending.origin,_capture_light_env).dispatch(count);
+                _reconstruct_offset+=count;
+                _direct_reconstructed=_reconstruct_offset==CAPTURE_TEXELS; return;
             }
             if (!_light_published)
             {
@@ -2067,8 +2095,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     << _gi_publish_history(_active).dispatch(4u*GI_NODES)
                     << _gi_mark(_active).dispatch(1u);
                 _gi_ready[_active]=true;
-                stream << _lit_source(_pending.origin).dispatch(CAPTURE_TEXELS);
                 _gi_stage = 7u; return;
+            }
+            if (_lit_source_offset<CAPTURE_TEXELS)
+            {
+                U count=batch(LitSource,CAPTURE_TEXELS-_lit_source_offset,4096u);
+                mark(LitSource,count);
+                stream << _lit_source(_lit_source_offset,_pending.origin).dispatch(count);
+                _lit_source_offset+=count;return;
             }
             if (_lit_source_level < LEVELS)
             {
@@ -2167,6 +2201,24 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             return stage_name(_pending_stage != Idle ? _pending_stage : (_baking ? _submitted : Idle));
         }
+        float bake_progress() const override
+        {
+            using namespace probes;
+            if(!_baking)return 1.f;
+            if(_face<6u)return float(_face)/6.f;
+            if(_source_level<LEVELS)return float(_source_level-1u)/float(LEVELS-1u);
+            if(_level<LEVELS)return (float(_level-1u)+float(_offset)/float(6u*(SIDE>>_level)*(SIDE>>_level)))/float(LEVELS-1u);
+            if(_light_offset<RECEIVERS)return float(_light_offset)/float(RECEIVERS);
+            if(!_direct_reconstructed)return float(_reconstruct_offset)/float(CAPTURE_TEXELS);
+            if(_gi_stage<4u)return (float(_gi_iteration)+float(_gi_offset)/float(GI_LEAVES))/float(_gi_bounces);
+            if(_receiver_offset<RECEIVERS)return float(_receiver_offset)/float(RECEIVERS);
+            if(_gi_stage<7u)return float(_gi_stage-4u)/3.f;
+            if(_lit_source_offset<CAPTURE_TEXELS)return float(_lit_source_offset)/float(CAPTURE_TEXELS);
+            if(_lit_source_level<LEVELS)return float(_lit_source_level-1u)/float(LEVELS-1u);
+            if(_lit_level<LEVELS)return (float(_lit_level-1u)+float(_lit_offset)/float(6u*(SIDE>>_lit_level)*(SIDE>>_lit_level)))/float(LEVELS-1u);
+            return 1.f;
+        }
+        U active_probe() const override{return _active;}
         U timing_count() const override { return StageCount - 1u; }
         const char *timing_name(U index) const override { return stage_name(Stage(index + 1u)); }
         double timing_ms(U index) const override { return index + 1u < StageCount ? _timings[index + 1u] : 0.0; }
@@ -2174,6 +2226,29 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             static constexpr const char *names[] = {"Idle", "Setup", "Cube visibility", "Radiance mips", "Unlit GGX", "Publish geometry", "Direct radiance", "Publish direct", "Restore capture", "Build leaves", "Build hierarchy", "Reduce radiance", "Bounce transport", "Cone base", "Cone mips", "Lit source", "Lit mips", "Lit GGX", "Publish GI", "Primary raster", "Screen shading", "Receiver gather", "Direct reconstruction"};
             return U(stage) < StageCount ? names[U(stage)] : "Unknown";
+        }
+        bool measure_energy(lcompute::Stream &stream,U slot,EnergyStats &stats) override
+        {
+            using namespace probes;
+            if(slot>=COUNT||!_gi_ready[slot])return false;
+            std::vector<F4> direct(RECEIVERS), indirect(RECEIVERS), geometry(CAPTURE_TEXELS);
+            std::vector<U> indices(RECEIVERS);
+            stream << _direct_receiver.view(slot*RECEIVERS,RECEIVERS).copy_to(direct.data())
+                << _gi_receiver.view(slot*RECEIVERS,RECEIVERS).copy_to(indirect.data())
+                << _receiver_indices_atlas.view(slot*RECEIVERS,RECEIVERS).copy_to(indices.data())
+                << _geometry_atlas.view(slot*CAPTURE_TEXELS,CAPTURE_TEXELS).copy_to(geometry.data())
+                << lcompute::synchronize();
+            stats={};
+            auto luminance=[](F4 v){return .2126*double(v.x)+.7152*double(v.y)+.0722*double(v.z);};
+            for(U k=0;k<RECEIVERS;++k){
+                if(indices[k]>=CAPTURE_TEXELS||geometry[indices[k]].w<=0.f)continue;
+                double d=luminance(direct[k]),g=luminance(indirect[k]);
+                if(!std::isfinite(d)||!std::isfinite(g)||d<0.0||g<0.0){++stats.invalid;continue;}
+                ++stats.samples;stats.direct_mean+=d;stats.indirect_mean+=g;
+                stats.direct_peak=std::max(stats.direct_peak,d);stats.indirect_peak=std::max(stats.indirect_peak,g);
+            }
+            if(stats.samples){stats.direct_mean/=stats.samples;stats.indirect_mean/=stats.samples;}
+            return true;
         }
         U ready_gi() const override { U count = 0u; for (bool v : _gi_ready) count += v; return count; }
         F3 probe_position(U slot) const override
