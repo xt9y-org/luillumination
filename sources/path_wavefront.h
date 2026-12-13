@@ -25,7 +25,7 @@ namespace research
         lcompute::Buffer<U4> stats;
         UBuffer queues[2], shadows, counts;
         UBuffer sorted, histogram, offsets, sort_entries;
-        bool compact_mode, voxel_mode, fused_mode;
+        bool compact_mode, voxel_mode, fused_mode, dense_mode;
 
         using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
@@ -44,10 +44,11 @@ namespace research
         lcompute::Shader1D<UBuffer, uint32_t> histogram_paths, scatter_paths;
 
     public:
-        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, bool compact, bool voxel, bool fused)
-            : compact_mode(compact), voxel_mode(voxel), fused_mode(fused)
+        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, bool compact, bool voxel, bool fused, bool dense)
+            : compact_mode(compact), voxel_mode(voxel), fused_mode(fused || dense), dense_mode(dense)
         {
             using namespace lcompute;
+            fused = fused || dense;
             auto f4 = [&] { return gpu.create_buffer<F4>(capacity); };
             auto u32 = [&] { return gpu.create_buffer<uint32_t>(capacity); };
             origin = f4(); direction = f4(); throughput = f4(); radiance = f4(); previous = f4();
@@ -55,9 +56,12 @@ namespace research
             shadow_origin = optional(); shadow_direction = optional(); shadow_value = optional();
             environment_direction = optional(); environment_value = optional();
             stats = gpu.create_buffer<U4>(capacity);
-            queues[0] = u32(); queues[1] = u32(); shadows = gpu.create_buffer<uint32_t>(fused ? 1u : capacity);
+            queues[0] = gpu.create_buffer<uint32_t>(dense ? 1u : capacity);
+            queues[1] = gpu.create_buffer<uint32_t>(dense ? 1u : capacity);
+            shadows = gpu.create_buffer<uint32_t>(fused ? 1u : capacity);
             counts = gpu.create_buffer<uint32_t>(3u);
-            sorted = u32(); sort_entries = u32();
+            sorted = gpu.create_buffer<uint32_t>(dense ? 1u : capacity);
+            sort_entries = gpu.create_buffer<uint32_t>(dense ? 1u : capacity);
             histogram = gpu.create_buffer<uint32_t>(sort_bins);
             offsets = gpu.create_buffer<uint32_t>(sort_bins);
 
@@ -84,7 +88,7 @@ namespace research
                 throughput->write(slot, make_float4(1.f));
                 radiance->write(slot, make_float4(0.f));
                 previous->write(slot, make_float4(camera, 0.f));
-                queues[0]->write(slot, slot);
+                if (!dense) queues[0]->write(slot, slot);
                 if_(profile, [&] { stats->write(slot, make_uint4(0u)); });
             });
 
@@ -96,8 +100,12 @@ namespace research
             shade = gpu.compile<1>([&](BufferUInt active, BufferUInt next, UInt active_count,
                 UInt base, UInt spp, UInt seed, UInt bounce, UInt max_depth, Float environment, Bool profile, Bool hierarchical, Bool solid, Bool env_nee) {
                 UInt index = dispatch_id().x;
-                if_(index < counts->read(active_count), [&] {
-                    UInt slot = active.read(index);
+                Bool live = false;
+                if (dense) live = throughput->read(index).w > 0.f;
+                else live = index < counts->read(active_count);
+                if_(live, [&] {
+                    UInt slot = index;
+                    if (!dense) slot = active.read(index);
                     UInt pixel = base + slot / spp;
                     UInt sample = slot % spp;
                     UInt pixel_seed = sample_hash(pixel) ^ seed;
@@ -107,6 +115,7 @@ namespace research
                     Float3 o = origin->read(slot).xyz();
                     Float3 d = direction->read(slot).xyz();
                     Float3 beta = throughput->read(slot).xyz();
+                    if (dense) throughput->write(slot, make_float4(0.f));
                     Float3 L = radiance->read(slot).xyz();
                     auto prev = previous->read(slot);
                     Bool pending = false;
@@ -214,10 +223,13 @@ namespace research
                                     Float3 nd = sample_cosine(n, rng(dim + 5u), rng(dim + 6u));
                                     origin->write(slot, make_float4(offset_ray(point, n), 0.f));
                                     direction->write(slot, make_float4(nd, 0.f));
-                                    throughput->write(slot, make_float4(beta, 0.f));
+                                    throughput->write(slot, make_float4(beta, dense ? 1.f : 0.f));
                                     previous->write(slot, make_float4(point, max(dot(n, nd), 0.f) * .31830988618f));
-                                    UInt queue_index = counts->atomic(active_count ^ 1u).fetch_add(1u);
-                                    next.write(queue_index, slot);
+                                    if (!dense)
+                                    {
+                                        UInt queue_index = counts->atomic(active_count ^ 1u).fetch_add(1u);
+                                        next.write(queue_index, slot);
+                                    }
                                 });
                             });
                         });
@@ -269,6 +281,7 @@ namespace research
 
             // Coarse 4x4x4 origin cells and eight direction octants. Counting
             // sort uses bounded GPU buffers and never reads queue sizes on CPU.
+            if (!dense) {
             clear_histogram = gpu.compile<1>([&] {
                 histogram->write(dispatch_id().x, 0u);
             });
@@ -308,6 +321,8 @@ namespace research
                 });
             });
 
+            }
+
             resolve = gpu.compile<1>([&](ImageFloat output, UInt base, UInt width, UInt spp, Bool profile, BufferUInt4 pixel_counters) {
                 UInt pixel = dispatch_id().x;
                 Float3 sum = make_float3(0.f);
@@ -328,9 +343,11 @@ namespace research
         bool compact() const { return compact_mode; }
         bool voxel() const { return voxel_mode; }
         bool fused() const { return fused_mode; }
+        bool dense() const { return dense_mode; }
         size_t working_bytes() const
         {
-            return size_t(capacity) * (sizeof(F4) * 5 + sizeof(U4) + sizeof(uint32_t) * 4) +
+            return size_t(capacity) * (sizeof(F4) * 5 + sizeof(U4)) +
+                (dense_mode ? 1u : capacity) * sizeof(uint32_t) * 4 +
                 (fused_mode ? 1u : capacity) * (sizeof(F4) * 5 + sizeof(uint32_t)) +
                 (3 + 2 * sort_bins) * sizeof(uint32_t);
         }
@@ -342,18 +359,19 @@ namespace research
             auto size = output.size();
             uint32_t total = size.x * size.y;
             uint32_t batch = capacity / spp;
+            reorder = reorder && !dense_mode;
             auto commands = lcompute::CommandList::create();
             for (uint32_t base = 0; base < total; base += batch)
             {
                 uint32_t pixels = std::min(batch, total - base), paths = pixels * spp;
-                commands << generate(base, size.x, size.y, spp, seed, camera, forward, right, up, tan_fov, profile).dispatch(paths)
-                    << reset(0u, paths).dispatch(1u);
+                commands << generate(base, size.x, size.y, spp, seed, camera, forward, right, up, tan_fov, profile).dispatch(paths);
+                if (!dense_mode) commands << reset(0u, paths).dispatch(1u);
                 for (uint32_t bounce = 0; bounce < max_depth; ++bounce)
                 {
                     uint32_t in = bounce & 1u, out = in ^ 1u;
                     auto &active = reorder && bounce > 0u ? sorted : queues[in];
-                    commands << reset(out, 0u).dispatch(1u)
-                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths);
+                    if (!dense_mode) commands << reset(out, 0u).dispatch(1u);
+                    commands << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths);
                     if (!fused_mode) commands << shadow(profile, env_nee).dispatch(paths);
                     if (reorder && bounce + 1u < max_depth)
                     {
