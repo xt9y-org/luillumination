@@ -375,11 +375,16 @@ namespace openusd
                 UsdShadeShader shader(child);
                 if (!shader) continue;
                 TfToken shaderId;
-                if (!shader.GetIdAttr().Get(&shaderId) ||
-                    shaderId != TfToken("UsdPreviewSurface")) continue;
+                if (!shader.GetIdAttr().Get(&shaderId)) continue;
+                if (shaderId != TfToken("UsdPreviewSurface") &&
+                    shaderId != TfToken("ND_UsdPreviewSurface_surfaceshader") &&
+                    shaderId != TfToken("ND_standard_surface_surfaceshader") &&
+                    shaderId != TfToken("ND_gltf_pbr_surfaceshader")) continue;
 
                 GfVec3f color;
                 auto diffuse = shader.GetInput(TfToken("diffuseColor"));
+                if (!diffuse) diffuse = shader.GetInput(TfToken("base_color"));
+                if (!diffuse) diffuse = shader.GetInput(TfToken("baseColor"));
                 if (diffuse && diffuse.Get(&color))
                 {
                     imported.base_color[0] = color[0];
@@ -392,9 +397,22 @@ namespace openusd
                 UsdShadeAttributeType sourceType;
                 if (diffuse && diffuse.GetConnectedSource(&source, &output, &sourceType))
                 {
+                    for (int hop = 0; hop < 8; ++hop)
+                    {
+                        UsdShadeShader texture(source.GetPrim());
+                        if (texture && (texture.GetInput(TfToken("file")) ||
+                            texture.GetInput(TfToken("filename")))) break;
+                        auto port = source.GetOutput(output);
+                        UsdShadeConnectableAPI next;
+                        TfToken nextOutput;
+                        UsdShadeAttributeType nextType;
+                        if (!port || !port.GetConnectedSource(&next, &nextOutput, &nextType)) break;
+                        source = next; output = nextOutput; sourceType = nextType;
+                    }
                     UsdShadeShader texture(source.GetPrim());
                     SdfAssetPath file;
                     auto fileInput = texture.GetInput(TfToken("file"));
+                    if (!fileInput) fileInput = texture.GetInput(TfToken("filename"));
                     if (fileInput && fileInput.Get(&file))
                     {
                         imported.albedo_path = file.GetResolvedPath();
