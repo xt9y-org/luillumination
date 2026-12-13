@@ -25,6 +25,7 @@ namespace research
         uint32_t mesh_id = 0u, assignment_serial = 0u, rebake_serial = 0u;
         bool assign_all = false;
         luisa::float3 initial_probe{};
+        float light_environment = .3f;
     };
 
     // Each experiment owns its history and writes a complete linear HDR image.
