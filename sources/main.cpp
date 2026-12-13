@@ -199,6 +199,7 @@ namespace renderer
     static bool DENOISE = false, PROFILE_RAYS = false, WAVEFRONT = false;
     static bool HIERARCHICAL_LIGHTS = true, ADAPTIVE = false, REORDER = false;
     static bool SOLID_ANGLE = false, ENVIRONMENT_NEE = false;
+    static bool FAST_RAW = true;
     static bool SHOW_NANITE = false;
     static bool CAMERA_HOVERED = false;
     static bool PROFILE = false;
@@ -283,7 +284,9 @@ namespace renderer
             }
             if (WAVEFRONT && ImGui::Checkbox("Sort wavefront rays (origin + direction)", &REORDER))
                 COMPARISON.measured = false;
-            if (ImGui::Checkbox("Spatial light hierarchy", &HIERARCHICAL_LIGHTS))
+            if (ImGui::Checkbox("Spatial light cache", &HIERARCHICAL_LIGHTS))
+                COMPARISON.measured = false;
+            if (ImGui::Checkbox("Fast raw kernel (3 bounces)", &FAST_RAW))
                 COMPARISON.measured = false;
             if (ImGui::Checkbox("Solid-angle emitter sampling", &SOLID_ANGLE))
                 COMPARISON.measured = false;
@@ -371,7 +374,7 @@ namespace renderer
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
             static_cast<uint32_t>(ACTIVE_SPP), DENOISE, PROFILE_RAYS, WAVEFRONT,
-            HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE
+            HIERARCHICAL_LIGHTS, ADAPTIVE, REORDER, SOLID_ANGLE, ENVIRONMENT_NEE, PROFILE, FAST_RAW
         };
     }
 
@@ -520,6 +523,7 @@ namespace renderer
                 {
                     ImGui::Text("Software | %s | %.1f MiB scratch",
                         WAVEFRONT ? "wavefront" : (DENOISE ? "spatial denoise" : "raw HDR"), experiment.algorithm->working_bytes() / 1048576.0);
+                    ImGui::Text("Sample groups: %u", experiment.algorithm->sample_groups());
                     if (PROFILE && experiment.valid)
                     {
                         auto ms = experiment.algorithm->pass_times();
