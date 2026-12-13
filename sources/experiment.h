@@ -21,6 +21,7 @@ namespace research
         uint32_t probe_spacing, direct_spp;
         bool split_path;
         uint32_t split_spp;
+        uint32_t split_stage = 3u;
     };
 
     // Each experiment owns its resources and writes a complete linear HDR image.
@@ -65,9 +66,10 @@ namespace research
             std::declval<SoftwareScene &>(), std::declval<lcompute::Buffer<uint32_t> &>()));
         using ResolveFast = decltype(resolve_fast_path_shader(std::declval<lcompute::Device &>()));
         Fast fast, fast_profile;
-        using Split = decltype(split_path_shader(std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>()));
-        Split split;
-        bool split_ready = false;
+        using Split = decltype(split_path_shader(std::declval<lcompute::Device &>(), std::declval<SoftwareScene &>(),
+            std::declval<lcompute::Buffer<uint32_t> &>(), false));
+        Split split, split_profile;
+        bool split_ready = false, split_profile_ready = false;
         ResolveFast resolve_fast;
         Cache build_cache;
         lcompute::Buffer<uint32_t> primary_cache;
@@ -135,7 +137,7 @@ namespace research
             bool use_probes = frame.surface_probes && frame.max_depth == 3u;
             bool use_split = frame.split_path && frame.max_depth == 3u && !use_probes &&
                 !frame.wavefront && !frame.denoise && !frame.adaptive && !frame.solid_angle &&
-                !frame.environment_nee && !frame.profile_rays;
+                !frame.environment_nee;
             if (use_split) spp = std::clamp(std::min(frame.split_spp, spp), 1u, 64u);
             bool denoise = frame.denoise && !frame.wavefront && !use_probes;
             size_t counter_count = pixels;
@@ -189,7 +191,7 @@ namespace research
                     partial_capacity = needed;
                 }
                 auto size = output.size();
-                if (!use_split && frame.primary_beams && cache_revision != frame.revision)
+                if (frame.primary_beams && cache_revision != frame.revision)
                 {
                     if (frame.profile_time) stream.synchronize();
                     auto start = std::chrono::steady_clock::now();
@@ -208,7 +210,7 @@ namespace research
                 {
                     counter_count = pixels * active_groups;
                     buffers.allocate_counters(gpu, counter_count);
-                    if (!fast_profile_ready)
+                    if (!use_split && !fast_profile_ready)
                     {
                         fast_profile = fast_path_shader(gpu, scene, primary_cache, true);
                         fast_profile_ready = true;
@@ -216,14 +218,21 @@ namespace research
                 }
                 if (use_split)
                 {
-                    if (!split_ready)
+                    if (!split_ready && !frame.profile_rays)
                     {
-                        split = split_path_shader(gpu, scene);
+                        split = split_path_shader(gpu, scene, primary_cache, false);
                         split_ready = true;
                     }
-                    stream << split(output, partial, frame.position, frame.forward, frame.right,
+                    if (!split_profile_ready && frame.profile_rays)
+                    {
+                        split_profile = split_path_shader(gpu, scene, primary_cache, true);
+                        split_profile_ready = true;
+                    }
+                    auto &kernel = frame.profile_rays ? split_profile : split;
+                    stream << kernel(output, partial, frame.position, frame.forward, frame.right,
                         frame.up, frame.tan_half_fov, spp, active_groups, seed,
-                        frame.environment, frame.hierarchical_lights).dispatch(size.x * active_groups, size.y);
+                        frame.environment, frame.hierarchical_lights, frame.split_stage, tile_size,
+                        frame.primary_beams, buffers.counters).dispatch(size.x * active_groups, size.y);
                 }
                 else
                 {
