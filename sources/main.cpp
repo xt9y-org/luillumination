@@ -288,6 +288,19 @@ namespace renderer
                 }
                 SMOOTHED_MS = 0.f;
             }
+            if (ImGui::Button("Full-resolution performance preset"))
+            {
+                PERFORMANCE_ONLY = true; REFERENCE.paused = true; RUN_EXPERIMENTS = true;
+                SELF_CHECK = SHOW_NANITE = PROFILE_RAYS = PROFILE = false;
+                WAVEFRONT = DENOISE = ADAPTIVE = SOLID_ANGLE = ENVIRONMENT_NEE = false;
+                DEFERRED_PATH = SURFACE_PROBES = false;
+                SPLIT_PATH = FAST_RAW = PRIMARY_BEAMS = COMPACT_BVH = NORMAL_LIGHTS = HIERARCHICAL_LIGHTS = true;
+                VOXEL_DDA = DYNAMIC_BUDGET = false;
+                DIRECT_PROPOSALS = 2; SAMPLE_GROUP_LIMIT = 4;
+                SPLIT_SPP = CANDIDATE_SPP = ACTIVE_SPP = 16;
+                if (REFERENCE.depth != 3) { REFERENCE.depth = 3; reset(); }
+                COMPARISON.measured = false;
+            }
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
             ImGui::Checkbox("Run realtime path tracer", &RUN_EXPERIMENTS);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
@@ -729,7 +742,7 @@ namespace renderer
         init::STREAM << REFERENCE.image.copy_to(reference.data())
             << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
 
-        COMPARISON.metrics = research::compare(reference.data(), candidate.data(), count);
+        COMPARISON.metrics = research::compare(reference.data(), candidate.data(), count, init::RESOLUTION.x);
         COMPARISON.frame = FRAME;
         COMPARISON.spp = REFERENCE.spp;
         COMPARISON.measured = true;
@@ -772,6 +785,8 @@ namespace renderer
                     ImGui::Text("Measured frame %u | reference %u SPP", COMPARISON.frame, COMPARISON.spp);
                     ImGui::Text("RMSE %.6g | MSE %.6g", m.rmse, m.mse);
                     ImGui::Text("Relative RMSE %.3f%% | bias %.3f%%", m.relative_rmse * 100., m.relative_bias * 100.);
+                    ImGui::Text("Gradient error %.2f%% | energy %.2f x", m.gradient_rmse * 100., m.gradient_energy_ratio);
+                    ImGui::Text("16px block lighting error %.2f%%", m.block_rmse * 100.);
                     ImGui::Text("Invalid pixels: %zu / %zu", m.invalid, m.valid + m.invalid);
                 }
                 image(shader);
@@ -1063,7 +1078,7 @@ namespace renderer
             input.direct_spp = test.direct;
             input.probe_reconstruct = test.reconstruct;
             input.samples_per_frame = test.spp;
-            double quality_rmse = 0., quality_bias = 0.;
+            double quality_rmse = 0., quality_bias = 0., gradient = 0., energy = 0., block_error = 0.;
             size_t invalid = 0u, quality_count = 0u;
             std::vector<double> times;
             times.reserve(samples);
@@ -1084,9 +1099,10 @@ namespace renderer
                     {
                         // Readback is intentionally outside the timing interval.
                         init::STREAM << experiment.image.copy_to(candidate.data()) << lcompute::synchronize();
-                        auto m = research::compare(truth.data(), candidate.data(), truth.size());
+                        auto m = research::compare(truth.data(), candidate.data(), truth.size(), size.x);
                         quality_rmse += m.relative_rmse;
                         quality_bias += m.relative_bias;
+                        gradient += m.gradient_rmse; energy += m.gradient_energy_ratio; block_error += m.block_rmse;
                         invalid += m.invalid;
                         ++quality_count;
                     }
@@ -1104,8 +1120,9 @@ namespace renderer
                 experiment.algorithm->sample_groups(), sum / times.size(),
                 median, times[p95], 1000. * times.size() / sum);
             if (quality_count)
-                std::printf(" relRMSE=%.3f%% bias=%.3f%% invalid=%zu",
-                    100. * quality_rmse / quality_count, 100. * quality_bias / quality_count, invalid);
+                std::printf(" relRMSE=%.3f%% bias=%.3f%% gradient=%.3f%% energy=%.3fx block16=%.3f%% invalid=%zu",
+                    100. * quality_rmse / quality_count, 100. * quality_bias / quality_count,
+                    100. * gradient / quality_count, energy / quality_count, 100. * block_error / quality_count, invalid);
             std::printf("\n");
             if (test.split)
             {
