@@ -61,6 +61,7 @@ namespace research
             auto &directions = scene.directions;
             auto &normals = scene.normals;
             auto &materials = scene.materials;
+        auto &material_ids = scene.material_ids;
             const uint32_t nl = scene.light_count;
 
             generate = gpu.compile<1>([&](UInt base, UInt width, UInt height, UInt spp, UInt seed,
@@ -122,8 +123,9 @@ namespace research
                         L += beta * environment * mis;
                     }).else_([&] {
                         auto na = normals->read(id);
-                        auto color = materials->read(id * 2u).xyz();
-                        auto emission = materials->read(id * 2u + 1u).xyz();
+                        UInt material = material_ids->read(id) * 2u;
+                        auto color = materials->read(material).xyz();
+                        auto emission = materials->read(material + 1u).xyz();
                         Float3 point = o + d * t, n = na.xyz();
                         if_(dot(n, d) > 0.f, [&] { n = -n; });
                         Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
@@ -142,7 +144,7 @@ namespace research
                             {
                                 auto [light, selection_pdf] = select_light(scene, point,
                                     rng(dim), rng(dim + 1u), hierarchical);
-                                auto le = materials->read(light * 2u + 1u).xyz();
+                                auto le = materials->read(material_ids->read(light) * 2u + 1u).xyz();
                                 auto normal_area = normals->read(light);
                                 auto [lp, directional_pdf] = sample_emitter(scene, light, point,
                                     rng(dim + 2u), rng(dim + 3u), solid);
