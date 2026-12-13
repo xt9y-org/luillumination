@@ -4,6 +4,8 @@
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/syntax.h>
 #include <utility>
+#include <array>
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <unordered_map>
@@ -32,7 +34,7 @@ namespace research
         // Fixed power-stratified quadrature of the original emissive triangles.
         // RGB flux includes the inverse triangle probability and sample count.
         static constexpr uint32_t direct_samples = 4u;
-        struct DirectSample { luisa::float3 position{}, normal{}, flux{}; };
+        struct DirectSample { luisa::float3 position{}, normal{}, flux{}; float area{}; };
         std::array<DirectSample,direct_samples> direct{};
         uint32_t direct_count=0u;
 
@@ -198,7 +200,7 @@ namespace research
                     auto n=scale(gn,1.f/twice_area);
                     auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_count)));
                     direct[k]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
-                        luisa::make_float3(flux[0],flux[1],flux[2])};
+                        luisa::make_float3(flux[0],flux[1],flux[2]),.5f*twice_area/(probability*float(direct_count))};
                 }
             }
             if(cdf.empty())cdf.push_back(1.f);
