@@ -15,6 +15,12 @@ namespace research
         static constexpr uint32_t TEXELS = 8u * SIDE * SIDE - 2u;
         static constexpr uint32_t COUNT = 4u;
         static constexpr uint32_t CAPTURE_TEXELS = 6u * SIDE * SIDE;
+        static constexpr uint32_t GI_SIDE = 16u, GI_DEPTH = 4u;
+        static constexpr uint32_t GI_LEAVES = 6u * GI_SIDE * GI_SIDE;
+        static constexpr uint32_t GI_FACE_NODES = (4u * GI_SIDE * GI_SIDE - 1u) / 3u;
+        static constexpr uint32_t GI_NODES = 6u * GI_FACE_NODES;
+        static constexpr uint32_t GI_LEAF_START = (GI_SIDE * GI_SIDE - 1u) / 3u;
+        static constexpr uint32_t GI_MIPS = 8u * GI_SIDE * GI_SIDE - 2u;
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
 
@@ -182,7 +188,7 @@ namespace research
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, F3, float, U>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, float, U, U, float, U, U, U, float>;
+            float, float, float, U, U, float, U, U, U, float, float>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -191,6 +197,15 @@ namespace research
         B4 _geometry_atlas, _geometry_scratch, _radiance_atlas, _radiance_scratch;
         lcompute::Buffer<U> _id_atlas, _id_scratch, _light_valid;
         lcompute::Shader1D<U, F3, float> _light_capture;
+        // Cube-local geometry hierarchy and Jacobi radiance fields. No external GI grid.
+        B4 _gi_position, _gi_normal, _gi_albedo, _gi_base, _gi_field, _gi_next;
+        B4 _gi_atlas, _gi_cones;
+        lcompute::Buffer<U> _gi_valid;
+        lcompute::Shader1D<F3> _gi_leaves;
+        lcompute::Shader1D<U> _gi_parents, _gi_reduce, _gi_copy, _gi_cone_mip, _gi_publish;
+        lcompute::Shader1D<U, U> _gi_bounce;
+        lcompute::Shader1D<U> _gi_mark;
+        S1 _gi_cone_base;
         lcompute::Buffer<U> _mesh_probes;
         lcompute::Shader1D<U, U, U> _assign;
         S1 _clear, _build_lut;
@@ -214,6 +229,10 @@ namespace research
         Probe _pending{};
         U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
         U _light_offset = 0u;
+        U _gi_stage = 0u, _gi_level = 0u, _gi_iteration = 0u, _gi_offset = 0u;
+        U _gi_bounces = 3u;
+        bool _light_published = false;
+        std::array<bool, probes::COUNT> _gi_ready{};
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false, _geometry_published = false;
         float _capture_env = .025f, _capture_light_env = .3f;
@@ -288,6 +307,7 @@ namespace research
             _clear = _gpu.compile<1>([&] {
                 _metadata->write(dispatch_id().x * 3u, make_float4(0.f));
                 _light_valid->write(dispatch_id().x, 0u);
+                _gi_valid->write(dispatch_id().x, 0u);
             });
             _build_lut = _gpu.compile<1>([&] {
                 UInt i = dispatch_id().x;
@@ -409,6 +429,7 @@ namespace research
                 _metadata->write(slot * 3u + 2u, make_float4(hi, 0.f));
                 _metadata->write(slot * 3u, make_float4(origin, 1.f));
                 _light_valid->write(slot, 0u);
+                _gi_valid->write(slot, 0u);
             });
             _box = _gpu.compile<1>([&](UInt slot, Float3 lo, Float3 hi) {
                 _metadata->write(slot * 3u + 1u, make_float4(lo, 0.f));
@@ -417,7 +438,9 @@ namespace research
             _remove = _gpu.compile<1>([&](UInt slot) {
                 _metadata->write(slot * 3u, make_float4(0.f));
                 _light_valid->write(slot, 0u);
+                _gi_valid->write(slot, 0u);
             });
+            compile_transport();
             _capture = make_capture(nullptr);
             _main = make_main(nullptr);
         }
@@ -484,6 +507,304 @@ namespace research
                 });
             }
             return safe_radiance(emission + color * incoming / float(samples), emission);
+        }
+
+        // Morton order makes each face a contiguous implicit quadtree.
+        static lcompute::UInt morton(lcompute::UInt x, lcompute::UInt y)
+        {
+            using namespace lcompute;
+            UInt index = 0u;
+            for (U bit = 0u; bit < probes::GI_DEPTH; ++bit)
+                index |= ((x >> bit) & 1u) << (2u * bit) |
+                    ((y >> bit) & 1u) << (2u * bit + 1u);
+            return index;
+        }
+
+        static lcompute::UInt2 unmorton(lcompute::UInt index)
+        {
+            using namespace lcompute;
+            UInt2 xy = make_uint2(0u);
+            for (U bit = 0u; bit < probes::GI_DEPTH; ++bit)
+            {
+                xy.x |= ((index >> (2u * bit)) & 1u) << bit;
+                xy.y |= ((index >> (2u * bit + 1u)) & 1u) << bit;
+            }
+            return xy;
+        }
+
+        static lcompute::UInt raw_index(lcompute::Float3 d)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            auto [face, uv] = coordinates(d);
+            UInt2 xy = cast<luisa::uint2>(clamp((uv * .5f + .5f) * float(SIDE),
+                make_float2(0.f), make_float2(float(SIDE - 1u))));
+            return face * SIDE * SIDE + xy.y * SIDE + xy.x;
+        }
+
+        static lcompute::Float3 raw_direction(lcompute::UInt i)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            UInt pixel = i % (SIDE * SIDE);
+            return direction(i / (SIDE * SIDE),
+                (cast<float>(pixel % SIDE) + .5f) * 2.f / float(SIDE) - 1.f,
+                (cast<float>(pixel / SIDE) + .5f) * 2.f / float(SIDE) - 1.f);
+        }
+
+        // Two or more blocked samples on the segment indicate that the
+        // connection goes behind the first surface visible to the cube.
+        // Missing depth is unknown, not an occluder. This is intentionally
+        // approximate: a single first-hit cubemap cannot resolve hidden rooms.
+        lcompute::Float cube_visibility(lcompute::UInt slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 q, lcompute::Float radius, bool scratch)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float blocked = 0.f;
+            for (U j = 1u; j <= 3u; ++j)
+            {
+                auto d = p + (q - p) * (float(j) * .25f) - center;
+                Float len = length(d);
+                if_(len > 1e-5f, [&] {
+                    UInt i = raw_index(d / len);
+                    auto g = scratch ? _geometry_scratch->read(i) :
+                        _geometry_atlas->read(slot * CAPTURE_TEXELS + i);
+                    Float bias = max(.015f, g.w * .018f + min(radius, len * .1f) * .3f);
+                    if_((g.w > 0.f) & (len > g.w + bias), [&] { blocked += 1.f; });
+                });
+            }
+            return ite(blocked >= 2.f, 0.f, ite(blocked > 0.f, .35f, 1.f));
+        }
+
+        // A bounded solid-angle approximation of a disk of area A. The
+        // geometric cosines are on the source AND receiver. No inverse-square
+        // singularity and no emitted/sky radiance is counted a second time.
+        lcompute::Float form_factor(lcompute::Float3 p, lcompute::Float3 n,
+            lcompute::Float4 source, lcompute::Float4 shape)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            auto delta = source.xyz() - p;
+            Float d2 = dot(delta, delta);
+            auto d = delta / sqrt(max(d2, 1e-12f));
+            Float cr = max(dot(n, d), 0.f);
+            Float cs = max(dot(shape.xyz(), -d), 0.f);
+            Float omega = 2.f * PI * (1.f - sqrt(d2 / max(d2 + source.w / PI, 1e-12f)));
+            return ite(d2 > 1e-8f, omega * cr * cs, 0.f);
+        }
+
+        // Traverse all six cube-face trees. A coherent far node is an area
+        // emitter; mixed-depth/normal nodes split. The budget is per face;
+        // coarse nodes beyond that budget are ignored rather than merged
+        // across unrelated walls.
+        lcompute::Float3 gather(lcompute::UInt slot, lcompute::Float3 center,
+            lcompute::Float3 p, lcompute::Float3 n, U budget, bool scratch)
+        {
+            using namespace lcompute;
+            using namespace probes;
+            Float3 energy = make_float3(0.f);
+            Float weights = 0.f;
+            for (auto face : dynamic_range(6u))
+            {
+                UInt node = 0u, visits = 0u;
+                loop([&] {
+                    if_((node >= GI_FACE_NODES) | (visits >= budget), [&] { break_(); });
+                    ++visits;
+                    UInt local = face * GI_FACE_NODES + node;
+                    UInt index = scratch ? local : slot * GI_NODES + local;
+                    auto src = scratch ? _gi_position->read(index) : _gi_atlas->read(index * 3u);
+                    auto shape = scratch ? _gi_normal->read(index) : _gi_atlas->read(index * 3u + 1u);
+                    auto rgb = scratch ? _gi_field->read(index).xyz() : _gi_atlas->read(index * 3u + 2u).xyz();
+                    Float dist = length(src.xyz() - p);
+                    Bool leaf = node >= GI_LEAF_START;
+                    Bool split = !leaf & (src.w > 0.f) &
+                        ((shape.w < 0.f) | (dist < abs(shape.w) * 4.f));
+                    if_(split, [&] { node = node * 4u + 1u; }).else_([&] {
+                        if_((src.w > 0.f) & (dot(rgb, make_float3(1.f)) > 1e-7f), [&] {
+                            Float w = form_factor(p, n, src, shape);
+                            if_(w > 1e-6f, [&] {
+                                w *= cube_visibility(slot, center, p, src.xyz(), abs(shape.w), scratch);
+                                energy += rgb * w;
+                                weights += w;
+                            });
+                        });
+                        // Move to next sibling, or ascend until one exists.
+                        loop([&] {
+                            if_(node == 0u, [&] { node = GI_FACE_NODES; break_(); });
+                            if_((node & 3u) != 0u, [&] { ++node; break_(); });
+                            node = (node - 1u) / 4u;
+                        });
+                    });
+                });
+            }
+            // Sum of diffuse geometric weights cannot exceed pi. This also
+            // bounds the Jacobi iteration for a nearly white enclosure.
+            return safe_radiance(energy / max(PI, weights), make_float3(0.f));
+        }
+
+        void compile_transport()
+        {
+            using namespace lcompute;
+            using namespace probes;
+            _gi_leaves = _gpu.compile<1>([&](Float3 center) {
+                UInt i = dispatch_id().x, face = i / (GI_SIDE * GI_SIDE);
+                UInt m = i % (GI_SIDE * GI_SIDE);
+                auto xy = unmorton(m);
+                constexpr U step = SIDE / GI_SIDE;
+                UInt2 start = xy * step;
+                // Find a representative actual hit; the raw depth and IDs
+                // remain available at full 256 resolution for visibility.
+                Float4 ref = make_float4(0.f);
+                Float3 refp = make_float3(0.f);
+                for (auto j : dynamic_range(step * step))
+                {
+                    UInt index = face * SIDE * SIDE + (start.y + j / step) * SIDE + start.x + j % step;
+                    auto g = _geometry_scratch->read(index);
+                    if_((g.w > 0.f) & ((ref.w == 0.f) | (g.w < ref.w)), [&] {
+                        ref = g; refp = center + raw_direction(index) * g.w;
+                    });
+                }
+                Float area = 0.f, radius = 0.f;
+                Float3 pos = make_float3(0.f), normal_sum = make_float3(0.f);
+                Float3 albedo = make_float3(0.f), radiance = make_float3(0.f);
+                for (auto j : dynamic_range(step * step))
+                {
+                    UInt x = start.x + j % step, y = start.y + j / step;
+                    UInt index = face * SIDE * SIDE + y * SIDE + x;
+                    auto g = _geometry_scratch->read(index);
+                    UInt id = _id_scratch->read(index);
+                    if_((id != INVALID) & (g.w > 0.f) & (dot(ref.xyz(), g.xyz()) > .75f), [&] {
+                        auto d = raw_direction(index);
+                        auto p = center + d * g.w;
+                        Float delta = length(p - refp);
+                        Float limit = max(.025f, ref.w * .32f);
+                        if_(delta <= limit, [&] {
+                            Float u = (cast<float>(x) + .5f) * 2.f / float(SIDE) - 1.f;
+                            Float v = (cast<float>(y) + .5f) * 2.f / float(SIDE) - 1.f;
+                            Float q = 1.f + u*u + v*v;
+                            Float omega = (4.f / float(SIDE * SIDE)) / (q * sqrt(q));
+                            Float a = g.w * g.w * omega / max(abs(dot(g.xyz(), -d)), .2f);
+                            auto c = clamp(base_color(_scene, id, p), make_float3(0.f), make_float3(.95f));
+                            auto e = _scene.triangles->read(id * 5u + 4u).xyz();
+                            auto direct = max(_radiance_scratch->read(index).xyz() - e, make_float3(0.f));
+                            pos += p * a; normal_sum += g.xyz() * a;
+                            albedo += c * a; radiance += direct * a;
+                            area += a; radius = max(radius, delta);
+                        });
+                    });
+                }
+                UInt node = face * GI_FACE_NODES + GI_LEAF_START + m;
+                Float inv = 1.f / max(area, 1e-12f);
+                Float3 n = normal_sum / max(length(normal_sum), 1e-12f);
+                _gi_position->write(node, make_float4(pos * inv, area));
+                _gi_normal->write(node, make_float4(n, radius + sqrt(area / PI)));
+                _gi_albedo->write(node, make_float4(albedo * inv, 0.f));
+                _gi_base->write(node, make_float4(radiance * inv, 0.f));
+                _gi_field->write(node, make_float4(radiance * inv, 0.f));
+            });
+
+            _gi_parents = _gpu.compile<1>([&](UInt width) {
+                UInt i = dispatch_id().x, face = i / (width * width);
+                UInt local = (width * width - 1u) / 3u + i % (width * width);
+                UInt node = face * GI_FACE_NODES + local;
+                Float area = 0.f;
+                Float3 pos = make_float3(0.f), norm = make_float3(0.f);
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt child = face * GI_FACE_NODES + local * 4u + 1u + j;
+                    auto p = _gi_position->read(child);
+                    pos += p.xyz() * p.w; norm += _gi_normal->read(child).xyz() * p.w;
+                    area += p.w;
+                }
+                pos /= max(area, 1e-12f);
+                norm /= max(length(norm), 1e-12f);
+                Float radius = 0.f;
+                Bool coherent = true;
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt child = face * GI_FACE_NODES + local * 4u + 1u + j;
+                    auto p = _gi_position->read(child);
+                    auto n = _gi_normal->read(child);
+                    if_(p.w > 0.f, [&] {
+                        auto delta = p.xyz() - pos;
+                        radius = max(radius, length(delta) + abs(n.w));
+                        coherent = coherent & (n.w >= 0.f) & (dot(norm, n.xyz()) > .85f) &
+                            (abs(dot(norm, delta)) < max(.02f, abs(n.w) * .3f));
+                    });
+                }
+                _gi_position->write(node, make_float4(pos, area));
+                _gi_normal->write(node, make_float4(norm, ite(coherent, radius, -max(radius, .001f))));
+            });
+
+            _gi_reduce = _gpu.compile<1>([&](UInt width) {
+                UInt i = dispatch_id().x, face = i / (width * width);
+                UInt local = (width * width - 1u) / 3u + i % (width * width);
+                Float3 rgb = make_float3(0.f);
+                Float area = 0.f;
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt child = face * GI_FACE_NODES + local * 4u + 1u + j;
+                    Float a = _gi_position->read(child).w;
+                    rgb += _gi_field->read(child).xyz() * a; area += a;
+                }
+                _gi_field->write(face * GI_FACE_NODES + local, make_float4(rgb / max(area, 1e-12f), 0.f));
+            });
+
+            _gi_bounce = _gpu.compile<1>([&](UInt start, UInt slot) {
+                UInt i = start + dispatch_id().x;
+                UInt node = i / (GI_SIDE * GI_SIDE) * GI_FACE_NODES + GI_LEAF_START + i % (GI_SIDE * GI_SIDE);
+                auto p = _gi_position->read(node);
+                auto n = _gi_normal->read(node).xyz();
+                Float3 value = _gi_base->read(node).xyz();
+                if_(p.w > 0.f, [&] {
+                    auto center = _metadata->read(slot * 3u).xyz();
+                    value += _gi_albedo->read(node).xyz() *
+                        gather(slot, center, p.xyz(), n, 192u, true);
+                });
+                _gi_next->write(node, make_float4(safe_radiance(value, make_float3(0.f)), 0.f));
+            });
+            _gi_copy = _gpu.compile<1>([&](UInt unused) {
+                UInt i = dispatch_id().x;
+                UInt node = i / (GI_SIDE * GI_SIDE) * GI_FACE_NODES + GI_LEAF_START + i % (GI_SIDE * GI_SIDE);
+                _gi_field->write(node, _gi_next->read(node));
+            });
+            // A second cube mip chain contains only surface-reflected energy.
+            // It is intentionally not the GGX mirror chain or the sky color.
+            _gi_cone_base = _gpu.compile<1>([&] {
+                UInt i = dispatch_id().x, face = i / (GI_SIDE * GI_SIDE);
+                UInt pixel = i % (GI_SIDE * GI_SIDE);
+                UInt node = face * GI_FACE_NODES + GI_LEAF_START + morton(pixel % GI_SIDE, pixel / GI_SIDE);
+                _gi_cones->write(i, _gi_field->read(node));
+            });
+            _gi_cone_mip = _gpu.compile<1>([&](UInt width) {
+                UInt i = dispatch_id().x, face = i / (width * width), pixel = i % (width * width);
+                UInt previous = width * 2u;
+                UInt x = (pixel % width) * 2u, y = (pixel / width) * 2u;
+                Float4 sum = make_float4(0.f);
+                Float weight = 0.f;
+                for (U j = 0u; j < 4u; ++j)
+                {
+                    UInt sx = x + (j & 1u), sy = y + (j >> 1u);
+                    Float u = (cast<float>(sx) + .5f) * 2.f / cast<float>(previous) - 1.f;
+                    Float v = (cast<float>(sy) + .5f) * 2.f / cast<float>(previous) - 1.f;
+                    Float q = 1.f + u*u + v*v, w = 1.f / (q * sqrt(q));
+                    sum += _gi_cones->read(offset(UInt(GI_SIDE), previous) +
+                        face * previous * previous + sy * previous + sx) * w;
+                    weight += w;
+                }
+                _gi_cones->write(offset(UInt(GI_SIDE), width) + i, sum / max(weight, 1e-12f));
+            });
+            _gi_publish = _gpu.compile<1>([&](UInt slot) {
+                UInt i = dispatch_id().x;
+                UInt target = (slot * GI_NODES + i) * 3u;
+                _gi_atlas->write(target, _gi_position->read(i));
+                _gi_atlas->write(target + 1u, _gi_normal->read(i));
+                _gi_atlas->write(target + 2u, _gi_field->read(i));
+            });
+            _gi_mark = _gpu.compile<1>([&](UInt slot) {
+                _gi_valid->write(slot, 1u);
+            });
         }
 
         // Same unlit hash palette as the Nanite preview, using stable source
