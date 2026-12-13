@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -605,54 +606,116 @@ namespace renderer
 
 namespace init
 {
+    // Fit the startup room proxy once from the original geometry. A missing
+    // wall falls back to the scene bounds; this never runs during rendering.
+    static float proxy_distance(const research::Geometry &geometry, research::V origin, int axis, float sign)
+    {
+        research::V direction{};
+        direction[axis] = sign;
+        float best = std::numeric_limits<float>::infinity();
+        uint32_t node = 0u;
+        while (node < geometry.nodes.size())
+        {
+            const auto &n = geometry.nodes[node];
+            bool intersects = true;
+            for (int a = 0; a < 3; ++a)
+                if (a != axis)
+                    intersects &= origin[a] >= n.lo[a] && origin[a] <= n.hi[a];
+            float near_t = (n.lo[axis] - origin[axis]) * sign;
+            float far_t = (n.hi[axis] - origin[axis]) * sign;
+            if (near_t > far_t) std::swap(near_t, far_t);
+            if (!intersects || far_t <= 0.f || near_t > best)
+            {
+                node = n.escape;
+                continue;
+            }
+            if (!n.count) { ++node; continue; }
+            for (uint32_t i = n.first; i < n.first + n.count; ++i)
+            {
+                const auto &t = geometry.triangles[i];
+                auto e1 = research::sub(t.b, t.a), e2 = research::sub(t.c, t.a);
+                auto q = research::cross(direction, e2);
+                float det = research::dot(e1, q);
+                if (std::abs(det) < 1e-12f) continue;
+                auto d = research::sub(origin, t.a);
+                auto h = research::cross(d, e1);
+                float u = research::dot(d, q) / det;
+                float v = research::dot(direction, h) / det;
+                float distance = research::dot(e2, h) / det;
+                if (u >= 0.f && v >= 0.f && u + v <= 1.f && distance > .0001f)
+                    best = std::min(best, distance);
+            }
+            node = n.escape;
+        }
+        return best;
+    }
+
     static void renderer()
     {
         ::renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
 
         {
             auto data = ::renderer::SCENE->data();
-            research::Geometry geometry(data,
+            research::Geometry cpu_geometry(data,
                 env_uint("LUILLUMINATION_MAX_TRIANGLES", 4000000u, 1u, 10000000u));
 
-            ::renderer::TRIANGLES = geometry.triangles.size();
-            ::renderer::NODES = geometry.nodes.size();
-            ::renderer::UNSUPPORTED = geometry.unsupported_material_triangles;
+            ::renderer::TRIANGLES = cpu_geometry.triangles.size();
+            ::renderer::NODES = cpu_geometry.nodes.size();
+            ::renderer::UNSUPPORTED = cpu_geometry.unsupported_material_triangles;
 
             auto &info = ::renderer::SCENE_INFO;
-            std::copy(geometry.lo.begin(), geometry.lo.end(), info.bounds_min);
-            std::copy(geometry.hi.begin(), geometry.hi.end(), info.bounds_max);
+            std::copy(cpu_geometry.lo.begin(), cpu_geometry.lo.end(), info.bounds_min);
+            std::copy(cpu_geometry.hi.begin(), cpu_geometry.hi.end(), info.bounds_max);
 
-            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, geometry);
-        }
+            ::renderer::GEOMETRY = new research::GpuScene(GPU, STREAM, cpu_geometry);
 
-        ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
-        auto &camera = *::renderer::CAMERA;
-        auto &geometry = *::renderer::GEOMETRY;
-        ::renderer::INITIAL_PROBE = (geometry.scene_min + geometry.scene_max) * .5f;
-        std::string path = MODEL_PATH;
-        std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
-            return char(std::tolower(c));
-        });
-        const auto start = luisa::make_float3(10.481f, 1.821f, -.126f);
-        bool inside = true;
-        for (int a = 0; a < 3; ++a)
-            inside &= start[a] > geometry.scene_min[a] && start[a] < geometry.scene_max[a];
-        if (path.find("sponza") != std::string::npos && inside)
-        {
-            camera.pos = start;
-            camera.yaw = -1.556f;
-            camera.pitch = .09f;
-            ::renderer::INITIAL_PROBE.y = start.y;
-            ::renderer::INITIAL_PROBE.z = start.z;
-        }
-        // Initialize before the first controls frame, not after user edits.
-        for (int slot = 0; slot < 4; ++slot)
+            ::renderer::CAMERA = new Camera(::renderer::SCENE_INFO);
+            auto &camera = *::renderer::CAMERA;
+            auto &geometry = *::renderer::GEOMETRY;
+            ::renderer::INITIAL_PROBE = (geometry.scene_min + geometry.scene_max) * .5f;
+            std::string path = MODEL_PATH;
+            std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
+                return char(std::tolower(c));
+            });
+            const auto start = luisa::make_float3(10.481f, 1.821f, -.126f);
+            bool inside = true;
             for (int a = 0; a < 3; ++a)
+                inside &= start[a] > geometry.scene_min[a] && start[a] < geometry.scene_max[a];
+            if (path.find("sponza") != std::string::npos && inside)
             {
-                ::renderer::BOX_MIN[slot][a] = geometry.scene_min[a] - geometry.extent * .025f;
-                ::renderer::BOX_MAX[slot][a] = geometry.scene_max[a] + geometry.extent * .025f;
+                camera.pos = start;
+                camera.yaw = -1.556f;
+                camera.pitch = .09f;
+                ::renderer::INITIAL_PROBE.y = start.y;
+                ::renderer::INITIAL_PROBE.z = start.z;
             }
-        ::renderer::BOX_INITIALIZED = true;
+            // Initialize before the first controls frame, not after user edits.
+            for (int slot = 0; slot < 4; ++slot)
+                for (int a = 0; a < 3; ++a)
+                {
+                    ::renderer::BOX_MIN[slot][a] = geometry.scene_min[a] - geometry.extent * .025f;
+                    ::renderer::BOX_MAX[slot][a] = geometry.scene_max[a] + geometry.extent * .025f;
+                }
+            if (path.find("sponza") != std::string::npos && inside)
+            {
+                auto p = ::renderer::INITIAL_PROBE;
+                research::V origin{p.x, p.y, p.z};
+                float padding = std::max(.002f, geometry.extent * .0005f);
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    float negative = proxy_distance(cpu_geometry, origin, axis, -1.f);
+                    float positive = proxy_distance(cpu_geometry, origin, axis, 1.f);
+                    // Reject a nearby ornament or a wall that excludes the test camera.
+                    if (std::isfinite(negative) && negative > padding * 5.f &&
+                        start[axis] >= p[axis] - negative - padding)
+                        ::renderer::BOX_MIN[0][axis] = p[axis] - negative - padding;
+                    if (std::isfinite(positive) && positive > padding * 5.f &&
+                        start[axis] <= p[axis] + positive + padding)
+                        ::renderer::BOX_MAX[0][axis] = p[axis] + positive + padding;
+                }
+            }
+            ::renderer::BOX_INITIALIZED = true;
+        }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
     }
 
@@ -698,7 +761,8 @@ namespace init
             experiment->image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
 
             experiment->shader = shader<lcompute::Image<float>, float>(
-                experiment->name.c_str(), [](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
+                experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure) {
+                    if (index == 0) { research::display(image, source, exposure); return; }
                     // The reflection test is an unlit display, matching the geometry preview.
                     using namespace lcompute;
                     auto xy = dispatch_id().xy();
