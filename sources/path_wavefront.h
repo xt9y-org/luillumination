@@ -25,6 +25,7 @@ namespace research
         lcompute::Buffer<U4> stats;
         UBuffer queues[2], shadows, counts;
         UBuffer sorted, histogram, offsets, sort_entries;
+        bool compact_mode, voxel_mode, fused_mode;
 
         using Generate = lcompute::Shader1D<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
             luisa::float3, luisa::float3, luisa::float3, luisa::float3, float, bool>;
@@ -43,16 +44,18 @@ namespace research
         lcompute::Shader1D<UBuffer, uint32_t> histogram_paths, scatter_paths;
 
     public:
-        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene)
+        PathWavefront(lcompute::Device &gpu, SoftwareScene &scene, bool compact, bool voxel, bool fused)
+            : compact_mode(compact), voxel_mode(voxel), fused_mode(fused)
         {
             using namespace lcompute;
             auto f4 = [&] { return gpu.create_buffer<F4>(capacity); };
             auto u32 = [&] { return gpu.create_buffer<uint32_t>(capacity); };
             origin = f4(); direction = f4(); throughput = f4(); radiance = f4(); previous = f4();
-            shadow_origin = f4(); shadow_direction = f4(); shadow_value = f4();
-            environment_direction = f4(); environment_value = f4();
+            auto optional = [&] { return gpu.create_buffer<F4>(fused ? 1u : capacity); };
+            shadow_origin = optional(); shadow_direction = optional(); shadow_value = optional();
+            environment_direction = optional(); environment_value = optional();
             stats = gpu.create_buffer<U4>(capacity);
-            queues[0] = u32(); queues[1] = u32(); shadows = u32();
+            queues[0] = u32(); queues[1] = u32(); shadows = gpu.create_buffer<uint32_t>(fused ? 1u : capacity);
             counts = gpu.create_buffer<uint32_t>(3u);
             sorted = u32(); sort_entries = u32();
             histogram = gpu.create_buffer<uint32_t>(sort_bins);
@@ -107,16 +110,18 @@ namespace research
                     Float3 L = radiance->read(slot).xyz();
                     auto prev = previous->read(slot);
                     Bool pending = false;
-                    if_(env_nee, [&] {
-                        shadow_direction->write(slot, make_float4(0.f, 0.f, 0.f, -1.f));
-                        environment_direction->write(slot, make_float4(0.f));
-                    });
+                    if (!fused)
+                        if_(env_nee, [&] {
+                            shadow_direction->write(slot, make_float4(0.f, 0.f, 0.f, -1.f));
+                            environment_direction->write(slot, make_float4(0.f));
+                        });
                     UInt4 counter = make_uint4(0u);
                     if_(profile, [&] { counter = stats->read(slot); });
                     UInt path_count = counter.x, shadow_count = counter.y;
                     UInt boxes = counter.z, triangles = counter.w;
                     auto [t, id] = trace_software(scene, o, d, 1e30f, false, profile,
-                        path_count, shadow_count, boxes, triangles);
+                        path_count, shadow_count, boxes, triangles, SoftwareScene::invalid,
+                        nullptr, 0u, Bool(false), compact, voxel);
                     if_(id == SoftwareScene::invalid, [&] {
                         Float mis = 1.f;
                         if_(env_nee & (bounce > 0u), [&] { mis = .5f; });
@@ -160,19 +165,41 @@ namespace research
                                     auto so = offset_ray(point, n);
                                     auto sd = lp - so;
                                     Float distance = length(sd);
-                                    shadow_origin->write(slot, make_float4(so, 0.f));
-                                    shadow_direction->write(slot, make_float4(sd / max(distance, 1e-12f), max(distance - eps, 0.f)));
-                                    shadow_value->write(slot, make_float4(beta * color * le * (bsdf * mis / max(pdf, 1e-30f)), 0.f));
-                                    pending = true;
+                                    Float limit = max(1.f - eps / max(distance, 1e-12f), 0.f);
+                                    Float3 contribution = beta * color * le * (bsdf * mis / max(pdf, 1e-30f));
+                                    if (fused)
+                                    {
+                                        auto [st, blocker] = trace_software(scene, so, sd, limit, true, profile,
+                                            path_count, shadow_count, boxes, triangles, SoftwareScene::invalid,
+                                            nullptr, 0u, Bool(false), compact, voxel);
+                                        if_(blocker == SoftwareScene::invalid, [&] { L += contribution; });
+                                    }
+                                    else
+                                    {
+                                        shadow_origin->write(slot, make_float4(so, 0.f));
+                                        shadow_direction->write(slot, make_float4(sd, limit));
+                                        shadow_value->write(slot, make_float4(contribution, 0.f));
+                                        pending = true;
+                                    }
                                 });
                             }
 
                             if_(env_nee & (environment > 0.f) & (bounce + 1u < max_depth), [&] {
                                 auto ed = sample_cosine(n, rng(dim + 7u), rng(dim + 8u));
-                                shadow_origin->write(slot, make_float4(offset_ray(point, n), 0.f));
-                                environment_direction->write(slot, make_float4(ed, 1.f));
-                                environment_value->write(slot, make_float4(beta * color * environment * .5f, 0.f));
-                                pending = true;
+                                if (fused)
+                                {
+                                    auto [st, blocker] = trace_software(scene, offset_ray(point, n), ed, 1e30f,
+                                        true, profile, path_count, shadow_count, boxes, triangles,
+                                        SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
+                                    if_(blocker == SoftwareScene::invalid, [&] { L += beta * color * environment * .5f; });
+                                }
+                                else
+                                {
+                                    shadow_origin->write(slot, make_float4(offset_ray(point, n), 0.f));
+                                    environment_direction->write(slot, make_float4(ed, 1.f));
+                                    environment_value->write(slot, make_float4(beta * color * environment * .5f, 0.f));
+                                    pending = true;
+                                }
                             });
 
                             if_(bounce + 1u < max_depth, [&] {
@@ -195,16 +222,17 @@ namespace research
                             });
                         });
                     });
-                    if_(pending, [&] {
-                        UInt queue_index = counts->atomic(2u).fetch_add(1u);
-                        shadows->write(queue_index, slot);
-                    });
+                    if (!fused)
+                        if_(pending, [&] {
+                            UInt queue_index = counts->atomic(2u).fetch_add(1u);
+                            shadows->write(queue_index, slot);
+                        });
                     radiance->write(slot, make_float4(L, 0.f));
                     if_(profile, [&] { stats->write(slot, make_uint4(path_count, shadow_count, boxes, triangles)); });
                 });
             });
 
-            shadow = gpu.compile<1>([&](Bool profile, Bool env_nee) {
+            if (!fused) shadow = gpu.compile<1>([&](Bool profile, Bool env_nee) {
                 UInt index = dispatch_id().x;
                 if_(index < counts->read(2u), [&] {
                     UInt slot = shadows->read(index);
@@ -217,7 +245,8 @@ namespace research
                     auto so = shadow_origin->read(slot).xyz();
                     if_(!env_nee | (d.w >= 0.f), [&] {
                         auto [t, blocker] = trace_software(scene, so, d.xyz(),
-                            d.w, true, profile, path_count, shadow_count, boxes, triangles);
+                            d.w, true, profile, path_count, shadow_count, boxes, triangles,
+                            SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
                         if_(blocker == SoftwareScene::invalid, [&] {
                             L += shadow_value->read(slot);
                         });
@@ -226,7 +255,8 @@ namespace research
                         auto ed = environment_direction->read(slot);
                         if_(ed.w > 0.f, [&] {
                             auto [t, blocker] = trace_software(scene, so, ed.xyz(),
-                                1e30f, true, profile, path_count, shadow_count, boxes, triangles);
+                                1e30f, true, profile, path_count, shadow_count, boxes, triangles,
+                                SoftwareScene::invalid, nullptr, 0u, Bool(false), compact, voxel);
                             if_(blocker == SoftwareScene::invalid, [&] {
                                 L += environment_value->read(slot);
                             });
@@ -295,9 +325,14 @@ namespace research
             });
         }
 
-        static constexpr size_t working_bytes()
+        bool compact() const { return compact_mode; }
+        bool voxel() const { return voxel_mode; }
+        bool fused() const { return fused_mode; }
+        size_t working_bytes() const
         {
-            return size_t(capacity) * (sizeof(F4) * 10 + sizeof(U4) + sizeof(uint32_t) * 5) + (3 + 2 * sort_bins) * sizeof(uint32_t);
+            return size_t(capacity) * (sizeof(F4) * 5 + sizeof(U4) + sizeof(uint32_t) * 4) +
+                (fused_mode ? 1u : capacity) * (sizeof(F4) * 5 + sizeof(uint32_t)) +
+                (3 + 2 * sort_bins) * sizeof(uint32_t);
         }
 
         void render(lcompute::Stream &stream, Image &output, luisa::float3 camera,
@@ -318,8 +353,8 @@ namespace research
                     uint32_t in = bounce & 1u, out = in ^ 1u;
                     auto &active = reorder && bounce > 0u ? sorted : queues[in];
                     commands << reset(out, 0u).dispatch(1u)
-                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths)
-                        << shadow(profile, env_nee).dispatch(paths);
+                        << shade(active, queues[out], in, base, spp, seed, bounce, max_depth, environment, profile, hierarchical, solid, env_nee).dispatch(paths);
+                    if (!fused_mode) commands << shadow(profile, env_nee).dispatch(paths);
                     if (reorder && bounce + 1u < max_depth)
                     {
                         commands << clear_histogram().dispatch(sort_bins)
