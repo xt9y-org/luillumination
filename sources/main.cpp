@@ -193,14 +193,9 @@ namespace renderer
     static bool SELF_CHECK = false;
     static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
     static bool RASTER_FRAME=false,CAMERA_HOVERED=false;
-    static int MATERIAL_MODE=1;
-    static float REFLECTIVITY=.673f;
+    static research::reflections::Settings REFLECTIONS;
     static luisa::float3 INITIAL_PROBE{};
-    static float EXPOSURE=0.f,ERROR_GAIN=2.f,ENVIRONMENT=.3f;
-    static bool SUN_ENABLED=true,SKY_ENABLED=true;
-    static float SUN_COLOR[3]={1.f,1.f,1.f},SKY_COLOR[3]={1.f,1.f,1.f};
-    static float SUN_STRENGTH=2.f,SUN_AZIMUTH=35.f,SUN_ELEVATION=65.f;
-    static uint64_t LIGHTING_REVISION=0u;
+    static float EXPOSURE=0.f,ERROR_GAIN=2.f;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -253,17 +248,7 @@ namespace renderer
                 ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
 
             ImGui::Separator();
-            bool lighting_changed=ImGui::Checkbox("Sun",&SUN_ENABLED);
-            lighting_changed|=ImGui::ColorEdit3("Sun color",SUN_COLOR);
-            lighting_changed|=ImGui::SliderFloat("Sun strength",&SUN_STRENGTH,0.f,20.f);
-            lighting_changed|=ImGui::SliderFloat("Sun azimuth",&SUN_AZIMUTH,0.f,360.f);
-            lighting_changed|=ImGui::SliderFloat("Sun elevation",&SUN_ELEVATION,0.f,90.f);
-            lighting_changed|=ImGui::Checkbox("Sky environment",&SKY_ENABLED);
-            lighting_changed|=ImGui::ColorEdit3("Sky color",SKY_COLOR);
-            lighting_changed|=ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f);
-            if(lighting_changed){++LIGHTING_REVISION;reset();}
-            if(ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f))COMPARISON.measured=false;
-            if(ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random materials\0"))COMPARISON.measured=false;
+            if(research::reflections::edit_settings(REFLECTIONS))reset();
             ImGui::Separator();
             ImGui::Checkbox("Show reference",&SHOW_REFERENCE);
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
@@ -307,13 +292,8 @@ namespace renderer
 
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
-            CAMERA->view().tan_half_fov_y, ENVIRONMENT,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            MATERIAL_MODE==0,REFLECTIVITY,INITIAL_PROBE,
-            SUN_ENABLED,SKY_ENABLED,
-            luisa::make_float3(SUN_COLOR[0],SUN_COLOR[1],SUN_COLOR[2]),
-            luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
-            SUN_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION
+            CAMERA->view().tan_half_fov_y, REFLECTIONS.environment,
+            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
         };
     }
 
@@ -594,7 +574,8 @@ namespace init
 
     static void experiments()
     {
-        auto algorithms = research::make_experiments(GPU, *::renderer::GEOMETRY, RESOLUTION);
+        auto algorithms = research::make_experiments(GPU,*::renderer::GEOMETRY,RESOLUTION,
+            ::renderer::REFLECTIONS,::renderer::INITIAL_PROBE);
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 
         for (auto &algorithm : algorithms)
