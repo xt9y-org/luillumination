@@ -14,6 +14,17 @@ namespace research
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
 
+        static auto direction(UInt face,Float u,Float v)
+        {
+            Float3 d=make_float3(1.f,-v,-u);
+            if_(face==1u,[&]{d=make_float3(-1.f,-v,u);});
+            if_(face==2u,[&]{d=make_float3(u,1.f,v);});
+            if_(face==3u,[&]{d=make_float3(u,-1.f,-v);});
+            if_(face==4u,[&]{d=make_float3(u,-v,1.f);});
+            if_(face==5u,[&]{d=make_float3(-u,-v,-1.f);});
+            return normalize(d);
+        }
+
         static auto coordinates(Float3 d)
         {
             Float3 a = abs(d);
