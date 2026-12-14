@@ -160,10 +160,10 @@ namespace research
 
         static auto normal(const GpuScene &scene, UInt id, Float3 dir, Float3 p)
         {
-            Float3 n = normalize(cross(scene.triangles->read(id * 5u + 1u).xyz(),
-                scene.triangles->read(id * 5u + 2u).xyz()));
-            auto a = scene.triangles->read(id*5u).xyz();
-            auto e1 = scene.triangles->read(id*5u+1u).xyz(), e2 = scene.triangles->read(id*5u+2u).xyz();
+            Float3 n = normalize(cross(scene.field(id,1u).xyz(),
+                scene.field(id,2u).xyz()));
+            auto a = scene.field(id,0u).xyz();
+            auto e1 = scene.field(id,1u).xyz(), e2 = scene.field(id,2u).xyz();
             auto g = cross(e1,e2);
             Float den = max(dot(g,g),1e-20f);
             Float u = clamp(dot(cross(p-a,e2),g)/den,0.f,1.f);
@@ -301,7 +301,7 @@ namespace research
             lcompute::Bool depth_aware,lcompute::Bool legacy_fallback)
         {
             using namespace lcompute;using namespace probes;
-            UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),std::max(_scene.mesh_count,1u)-1u);
+            UInt mesh=min(_scene.mesh(triangle),std::max(_scene.mesh_count,1u)-1u);
             UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
             UInt fallback=INVALID,best_slot=INVALID,best_id=INVALID,best_texel=INVALID;
             Bool observed_sky=false,complete=true;
@@ -474,7 +474,7 @@ namespace research
         auto geometry_color(lcompute::UInt id, lcompute::Float3 p, lcompute::UInt materials)
         {
             using namespace lcompute;
-            UInt hash = cast<U>(_scene.triangles->read(id * 5u).w) * 0x9e3779b9u + 1u;
+            UInt hash = _scene.mesh(id) * 0x9e3779b9u + 1u;
             hash ^= hash >> 16u;
             hash *= 0x7feb352du;
             hash ^= hash >> 15u;
@@ -487,7 +487,7 @@ namespace research
         lcompute::UInt material_hash(lcompute::UInt id)
         {
             using namespace lcompute;
-            UInt h=cast<U>(_scene.triangles->read(id*5u).w)*0x9e3779b9u+0x85ebca6bu;
+            UInt h=_scene.mesh(id)*0x9e3779b9u+0x85ebca6bu;
             h^=h>>16u;h*=0x7feb352du;h^=h>>15u;
             return h;
         }
@@ -502,12 +502,12 @@ namespace research
             Float3 result=geometry_color(id,p,materials);
             if_(lit,[&]{
                 auto n=probes::normal(_scene,id,ray,p);
-                Float3 gn=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
-                    _scene.triangles->read(id*5u+2u).xyz()));
+                Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
+                    _scene.field(id,2u).xyz()));
                 if_(dot(gn,ray)>0.f,[&]{gn=-gn;});
                 result*=_lighting.irradiance(id,p,n,gn,UInt(0u));
             });
-            return safe_radiance(result+_lighting.emission(_scene.triangles->read(id*5u+4u).xyz()),
+            return safe_radiance(result+_lighting.emission(_scene.field(id,4u).xyz()),
                 make_float3(0.f));
         }
 
@@ -520,9 +520,9 @@ namespace research
             UInt h=material_hash(id);
             Float random_rough=.05f+.9f*cast<float>(h&255u)/255.f;
             Float random_mirror=.05f+.9f*cast<float>((h>>8u)&255u)/255.f;
-            Float metal=clamp(_scene.triangles->read(id*5u+3u).w,0.f,1.f);
+            Float metal=clamp(_scene.field(id,3u).w,0.f,1.f);
             Float rough=clamp(ite(override_roughness!=0u,roughness,
-                ite(materials!=0u,_scene.triangles->read(id*5u+4u).w,random_rough)),0.f,1.f);
+                ite(materials!=0u,_scene.field(id,4u).w,random_rough)),0.f,1.f);
             Float reflectivity=clamp(ite(override_reflectivity!=0u,mirror,
                 ite(materials!=0u,.04f+.96f*metal,random_mirror)),0.f,1.f);
             return {rough,reflectivity,ite((override_reflectivity==0u)&(materials!=0u),metal,0.f)};
@@ -564,7 +564,7 @@ namespace research
             using namespace lcompute;using namespace probes;
             auto q=_primary_visibility->read(xy);
             Float t=as<float>(q.y)/max(dot(d,forward),1e-6f);
-            Bool valid=(q.x<U(_scene.triangles.size()/5u))&finite_scalar(t)&(t>0.f)&(t<1e29f);
+            Bool valid=(q.x<U(_scene.triangle_count))&finite_scalar(t)&(t>0.f)&(t<1e29f);
             return std::pair{ite(valid,t,1e30f),ite(valid,q.x,INVALID)};
         }
 
@@ -585,13 +585,13 @@ namespace research
                     auto surface=surface_parameters(id,materials,roughness,mirror,override_roughness,override_reflectivity);
                     if_((surface.reflectivity>0.f)|(mode==1u)|(mode==9u),[&]{
                         auto p=eye+d*t;
-                        Float3 gn=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
-                            _scene.triangles->read(id*5u+2u).xyz()));
+                        Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
+                            _scene.field(id,2u).xyz()));
                         if_(dot(gn,d)>0.f,[&]{gn=-gn;});
                         auto n=reflection_normal(normal(_scene,id,d,p),gn,d);
                         Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
                         auto origin=p+gn*epsilon;
-                        UInt mesh=min(cast<U>(_scene.triangles->read(id*5u).w),std::max(_scene.mesh_count,1u)-1u);
+                        UInt mesh=min(_scene.mesh(id),std::max(_scene.mesh_count,1u)-1u);
                         UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
                         UInt samples=ite(surface.rough<=1e-4f,1u,MAX_RAYS);
                         for(auto k:dynamic_range(samples)){
@@ -620,7 +620,7 @@ namespace research
             using namespace lcompute;using namespace probes;
             Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
             Float3 origin=p+gn*epsilon;
-            UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),
+            UInt mesh=min(_scene.mesh(triangle),
                 std::max(_scene.mesh_count,1u)-1u);
             UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
             Float3 rgb=make_float3(0.f);
@@ -659,8 +659,8 @@ namespace research
             lcompute::UInt materials,lcompute::Bool lit,lcompute::UInt pixel,lcompute::Bool split)
         {
             using namespace lcompute;
-            Float3 gn=normalize(cross(_scene.triangles->read(triangle*5u+1u).xyz(),
-                _scene.triangles->read(triangle*5u+2u).xyz()));
+            Float3 gn=normalize(cross(_scene.field(triangle,1u).xyz(),
+                _scene.field(triangle,2u).xyz()));
             if_(dot(gn,d)>0.f,[&]{gn=-gn;});
             n=reflection_normal(n,gn,d);
             Float3 r=normalize(d-2.f*dot(d,n)*n);
@@ -723,7 +723,9 @@ layout(push_constant) uniform Camera {
     vec4 right;
     vec4 up;
 } camera;
-layout(set=0, binding=0, std430) readonly buffer Triangles { vec4 values[]; } triangles;
+layout(set=0, binding=0, std430) readonly buffer Positions { vec4 values[]; } positions;
+layout(set=0, binding=1, std430) readonly buffer TriangleIndices { uvec2 values[]; } triangle_indices;
+layout(set=0, binding=2, std430) readonly buffer VertexBlocks { uint values[]; } vertex_blocks;
 layout(location=0) flat out uint triangle_id;
 layout(location=1) out float camera_z;
 void main() {
@@ -739,8 +741,9 @@ void main() {
     }
     uint id = (index - 3u) / 3u;
     uint corner = (index - 3u) % 3u;
-    vec3 p = triangles.values[id * 5u].xyz;
-    if (corner != 0u) p += triangles.values[id * 5u + corner].xyz;
+    uint q = triangle_indices.values[id].x;
+    uint vi = vertex_blocks.values[id / 64u] + ((q >> (corner * 8u)) & 255u);
+    vec3 p = positions.values[vi].xyz;
     vec3 d = p - camera.eye.xyz;
     float z = dot(d, camera.forward.xyz);
     camera_z = z;
@@ -809,15 +812,19 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             auto bindings = _static_raster->bindings();
             for (U i = 0; i < bindings.size(); ++i)
             {
-                if (bindings[i].kind != NativeShaderResourceKind::StructuredBuffer ||
-                    bindings[i].register_index != 0u)
+                if(bindings[i].kind!=NativeShaderResourceKind::StructuredBuffer)
                     throw std::runtime_error("Unexpected static raster binding");
-                launcher.add_buffer_by_index(i, _scene.triangles.view(), Usage::READ);
+                switch(bindings[i].register_index){
+                    case 0u:launcher.add_buffer_by_index(i,_scene.positions.view(),Usage::READ);break;
+                    case 1u:launcher.add_buffer_by_index(i,_scene.triangle_indices.view(),Usage::READ);break;
+                    case 2u:launcher.add_buffer_by_index(i,_scene.vertex_blocks.view(),Usage::READ);break;
+                    default:throw std::runtime_error("Unexpected static raster buffer");
+                }
             }
             launcher.add_uniform(camera);
             luisa::vector<RasterMesh> geometry;
             geometry.emplace_back(luisa::span<VertexBufferView const>{},
-                U(_scene.triangles.size() / 5u * 3u + 3u), 1u, 0u);
+                U(_scene.triangle_count * 3u + 3u), 1u, 0u);
             MeshFormat format;
             RasterState state{
                 .cull_mode = CullMode::None,
@@ -836,10 +843,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             UInt result = INVALID;
             Float distance = 1e30f;
-            if_((id < U(_scene.triangles.size() / 5u)) & finite_scalar(stored) & (stored > 0.f), [&] {
-                auto a = _scene.triangles->read(id * 5u).xyz();
-                auto e1 = _scene.triangles->read(id * 5u + 1u).xyz();
-                auto e2 = _scene.triangles->read(id * 5u + 2u).xyz();
+            if_((id < U(_scene.triangle_count)) & finite_scalar(stored) & (stored > 0.f), [&] {
+                auto a = _scene.field(id,0u).xyz();
+                auto e1 = _scene.field(id,1u).xyz();
+                auto e2 = _scene.field(id,2u).xyz();
                 auto q = cross(dir, e2);
                 Float det = dot(e1, q);
                 if_(abs(det) > 1e-20f, [&] {
@@ -857,7 +864,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             });
             // The raster owns visibility; never trace a secondary BVH
             // ray for a quantized attachment at a triangle edge.
-            if_((result==INVALID)&(id<U(_scene.triangles.size()/5u))&
+            if_((result==INVALID)&(id<U(_scene.triangle_count))&
                 finite_scalar(stored)&(stored>0.f)&(stored<1e29f),[&]{
                 result=id;distance=stored;
             });
@@ -893,11 +900,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     rgb = geometry_color(id, p, materials);
                     if_(lit!=0u,[&]{
                         auto gn=probes::normal(_scene,id,d,p);
-                        Float3 geometric=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),_scene.triangles->read(id*5u+2u).xyz()));
+                        Float3 geometric=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
                         if_(dot(geometric,d)>0.f,[&]{geometric=-geometric;});
                         rgb*= _lighting.irradiance(id,p,gn,geometric,UInt(0u));
                     });
-                    rgb+=_lighting.emission(_scene.triangles->read(id*5u+4u).xyz());
+                    rgb+=_lighting.emission(_scene.field(id,4u).xyz());
                 });
                 _reflection_geometry.capture(face*SIDE*SIDE+i,id,t,d);
                 _scratch->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
@@ -975,10 +982,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto p = eye + d * t;
                         auto n = normal(_scene, id, d,p);
                         auto albedo = geometry_color(id, p, materials);
-                        auto mat = _scene.triangles->read(id * 5u + 4u);
+                        auto mat = _scene.field(id,4u);
                         if_(mode==2u,[&]{rgb=albedo;}).else_([&]{
-                            Float3 gn=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
-                                _scene.triangles->read(id*5u+2u).xyz()));
+                            Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
+                                _scene.field(id,2u).xyz()));
                             if_(dot(gn,d)>0.f,[&]{gn=-gn;});
                             if_(mode==5u,[&]{rgb=n*.5f+.5f;}).else_([&]{
                                 auto surface=surface_parameters(id,materials,roughness,mirror,override_roughness,override_reflectivity);
