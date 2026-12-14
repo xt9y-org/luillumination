@@ -252,7 +252,7 @@ namespace renderer
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
             if(ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f)) reset();
             ImGui::Checkbox("Rasterized primary visibility",&RASTER);
-            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0");
+            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0");
             ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random per-mesh materials\0");
             ImGui::Checkbox("Override roughness",&ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Roughness",&ROUGHNESS,0.f,1.f);
@@ -682,7 +682,7 @@ namespace init
                 experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
                     if (index == 0) { research::display(image, source, exposure); return; }
                     using namespace lcompute;
-                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u),[&]{research::display(image,source,exposure);}).else_([&]{
+                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u)|(mode==6u)|(mode==7u),[&]{research::display(image,source,exposure);}).else_([&]{
                         auto xy=dispatch_id().xy();
                         auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
                         image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
