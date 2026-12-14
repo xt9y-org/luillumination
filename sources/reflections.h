@@ -428,29 +428,48 @@ namespace research::reflections
                     slopes=make_float2(-dot(gn,r),dot(gn,u))*(2.f*radius()/float(SUN_SIDE))/den;
                 });
                 Float value=0.f,weights=0.f;
-                // Small tent PCF with receiver-plane depth correction.
                 Int cx=cast<int>(cell.x),cy=cast<int>(cell.y);
                 auto offset=cell-pixel;
-                for(auto j:dynamic_range(3u)){
-                    Int y=cy+cast<int>(j)-1;
-                    Float dy=offset.y+cast<float>(j)-1.f;
-                    Float wy=max(0.f,1.5f-abs(dy));
-                    for(auto i:dynamic_range(3u)){
-                    Int x=cx+cast<int>(i)-1;
-                    Float dx=offset.x+cast<float>(i)-1.f;
-                    auto delta=make_float2(dx,dy);
-                    Float w=max(0.f,1.5f-abs(dx))*wy;
-                    // Clamp only texture addressing, never extrapolate from a
-                    // border texel when the receiver is outside the shadow view.
-                    Float visible=1.f;
-                    if_((w>0.f)&(x>=0)&(y>=0)&(x<int(SUN_SIDE))&(y<int(SUN_SIDE)),[&]{
-                        auto q=(*_sun_raster)->read(make_uint2(cast<U>(x),cast<U>(y)));
-                        Float stored=ite(q.x!=0xffffffffu,as<float>(q.y),1e30f);
-                        visible=ite(depth+dot(delta,slopes)<=stored+bias()*3.f,1.f,0.f);
-                    });
-                    value+=visible*w;weights+=w;
+                auto compare=[&](Int x,Int y,Float dx,Float dy){
+                    auto q=(*_sun_raster)->read(make_uint2(cast<U>(x),cast<U>(y)));
+                    Float stored=ite(q.x!=0xffffffffu,as<float>(q.y),1e30f);
+                    return ite(depth+dot(make_float2(dx,dy),slopes)<=stored+bias()*3.f,1.f,0.f);
+                };
+                // The normal case is wholly inside the shadow map. Perform the
+                // same nine receiver-plane-corrected comparisons without nine
+                // divergent address/weight tests. The boundary path preserves
+                // the previous outside-map-visible behavior.
+                Bool interior=(cx>=1)&(cy>=1)&(cx<int(SUN_SIDE)-1)&(cy<int(SUN_SIDE)-1);
+                if_(interior,[&]{
+                    Float3 dx=make_float3(offset.x-1.f,offset.x,offset.x+1.f);
+                    auto wx=max(make_float3(0.f),1.5f-abs(dx));
+                    for(auto j:dynamic_range(3u)){
+                        Int y=cy+cast<int>(j)-1;
+                        Float dy=offset.y+cast<float>(j)-1.f;
+                        Float wy=max(0.f,1.5f-abs(dy));
+                        for(U i=0u;i<3u;++i){
+                            Float w=wx[i]*wy;
+                            value+=compare(cx+int(i)-1,y,dx[i],dy)*w;
+                            weights+=w;
+                        }
                     }
-                }
+                }).else_([&]{
+                    for(auto j:dynamic_range(3u)){
+                        Int y=cy+cast<int>(j)-1;
+                        Float dy=offset.y+cast<float>(j)-1.f;
+                        Float wy=max(0.f,1.5f-abs(dy));
+                        for(auto i:dynamic_range(3u)){
+                            Int x=cx+cast<int>(i)-1;
+                            Float dx=offset.x+cast<float>(i)-1.f;
+                            Float w=max(0.f,1.5f-abs(dx))*wy;
+                            Float visible=1.f;
+                            if_((w>0.f)&(x>=0)&(y>=0)&(x<int(SUN_SIDE))&(y<int(SUN_SIDE)),[&]{
+                                visible=compare(x,y,dx,dy);
+                            });
+                            value+=visible*w;weights+=w;
+                        }
+                    }
+                });
                 return value/max(weights,1e-6f);
             }
 
@@ -1088,7 +1107,12 @@ namespace research::reflections
         F3 _probe_origin;
         // A flat view of existing CPU BVH subtrees, not a second hierarchy.
         struct RasterRange {F3 lo,hi;U first,end;double extent;};
+        struct RasterSpan {U first,end;};
+        struct RasterGap {U size;size_t index;};
         std::vector<RasterRange> _raster_ranges;
+        std::vector<RasterSpan> _raster_spans;
+        std::vector<RasterGap> _raster_gaps;
+        std::vector<uint8_t> _raster_merge;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
         bool _reflection_history=false;
@@ -1338,6 +1362,9 @@ namespace research::reflections
                     i=node.escape;
                 }else ++i;
             }
+            _raster_spans.reserve(_raster_ranges.size());
+            _raster_gaps.reserve(_raster_ranges.size());
+            _raster_merge.reserve(_raster_ranges.size());
             auto ext = _gpu.extension<NativeShaderExt>();
             if (!ext) throw std::runtime_error("Native raster extension is required");
             constexpr char vertex[] = R"(
@@ -1425,7 +1452,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         // the native perspective shader. A double-precision support-point
         // test and a rounding guard retain geometry touching a clip plane.
         void visible_geometry(luisa::vector<lcompute::RasterMesh> &draws,
-            F3 eye,F3 f,F3 r,F3 u,float inv_x,float inv_y,float near_plane) const
+            F3 eye,F3 f,F3 r,F3 u,float inv_x,float inv_y,float near_plane)
         {
             using namespace lcompute;
             const auto p0=f+r*inv_x,p1=f-r*inv_x,p2=f+u*inv_y,p3=f-u*inv_y;
@@ -1454,9 +1481,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             };
             // Keep the fullscreen background primitive and original triangle
             // IDs. Coalesce nearby visible ranges to bound CPU draw overhead.
-            struct Span {U first,end;};
-            std::vector<Span> spans;
-            spans.reserve(_raster_ranges.size());
+            auto &spans=_raster_spans;
+            spans.clear();
             for(const auto &range:_raster_ranges){
                 if(outside(range))continue;
                 if(!spans.empty()&&range.first<=spans.back().end+128u)
@@ -1467,15 +1493,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // first. This can only submit extra geometry, never remove it.
             const size_t max_spans=_scene.triangle_count>=1000000u?128u:64u;
             if(spans.size()>max_spans){
-                struct Gap {U size;size_t index;};
-                std::vector<Gap> gaps;
-                gaps.reserve(spans.size()-1u);
+                auto &gaps=_raster_gaps;
+                gaps.clear();
                 for(size_t i=1u;i<spans.size();++i)
                     gaps.push_back({spans[i].first-spans[i-1u].end,i});
                 const size_t merge_count=spans.size()-max_spans;
                 std::nth_element(gaps.begin(),gaps.begin()+merge_count,gaps.end(),
-                    [](const Gap &a,const Gap &b){return a.size<b.size;});
-                std::vector<bool> merge(spans.size(),false);
+                    [](const RasterGap &a,const RasterGap &b){return a.size<b.size;});
+                auto &merge=_raster_merge;
+                merge.assign(spans.size(),0u);
                 for(size_t i=0u;i<merge_count;++i)merge[gaps[i].index]=true;
                 size_t write=0u;
                 for(size_t i=1u;i<spans.size();++i){
