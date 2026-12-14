@@ -19,6 +19,10 @@ namespace research
         uint32_t reflection_mode=0u,reflection_slot=0u,mesh_id=0u;
         uint32_t capture_serial=0u,remove_serial=0u,assignment_serial=0u,rebake_serial=0u;
         luisa::float3 box_min{},box_max{},initial_probe{},initial_box_min{},initial_box_max{};
+        bool sun_enabled=true,sky_enabled=true,emitters_enabled=true;
+        luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f),emitter_color=luisa::make_float3(1.f);
+        float sun_strength=2.f,emitter_strength=1.f,sun_azimuth=35.f,sun_elevation=65.f;
+        uint64_t lighting_revision=0u;
     };
 
     class Experiment
@@ -30,6 +34,8 @@ namespace research
         virtual uint32_t capacity_probes() const{return 0u;}
         virtual uint32_t ready_shadow_maps() const{return 0u;}
         virtual uint32_t total_shadow_maps() const{return 0u;}
+        virtual uint32_t ready_sky_samples() const{return 0u;}
+        virtual uint32_t total_sky_samples() const{return 0u;}
         virtual bool raster_probes() const{return false;}
         virtual bool baking() const{return false;}
         virtual luisa::float3 probe_position(uint32_t) const{return {};}
