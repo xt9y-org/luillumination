@@ -437,7 +437,7 @@ namespace research::reflections
                     // Clamp only texture addressing, never extrapolate from a
                     // border texel when the receiver is outside the shadow view.
                     Float visible=1.f;
-                    if_((x>=0)&(y>=0)&(x<int(SUN_SIDE))&(y<int(SUN_SIDE)),[&]{
+                    if_((w>0.f)&(x>=0)&(y>=0)&(x<int(SUN_SIDE))&(y<int(SUN_SIDE)),[&]{
                         auto q=(*_sun_raster)->read(make_uint2(cast<U>(x),cast<U>(y)));
                         Float stored=ite(q.x!=0xffffffffu,as<float>(q.y),1e30f);
                         visible=ite(depth+dot(delta,slopes)<=stored+bias()*3.f,1.f,0.f);
@@ -495,14 +495,23 @@ namespace research::reflections
                     for(U k=0;k<4u;++k){
                         Int x=cast<int>(cell.x)+int(k&1u),y=cast<int>(cell.y)+int(k>>1u);
                         UInt ix=cast<U>(clamp(x,0,int(SIDE-1u))),iy=cast<U>(clamp(y,0,int(SIDE-1u)));
-                        Float u=(cast<float>(ix)+.5f)*2.f/float(SIDE)-1.f;
-                        Float wv=(cast<float>(iy)+.5f)*2.f/float(SIDE)-1.f;
-                        Float den=(basis.x+basis.y*u+basis.z*wv)/sqrt(1.f+u*u+wv*wv);
-                        Float expected=len;
-                        if_(abs(den)>.02f,[&]{expected=max(0.f,plane/den);});
-                        Float stored=_depth->read(base+iy*SIDE+ix);
                         Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-                        result+=ite(expected<=stored+tolerance,1.f,0.f)*w;
+                        if_(w>0.f,[&]{
+                            Float stored=_depth->read(base+iy*SIDE+ix);
+                            // The largest possible plane correction uses |den|>.02.
+                            // Empty texels cannot occlude any finite expected depth
+                            // within this conservative bound.
+                            if_((stored==1e30f)&(max(len,abs(plane)*50.f)<1e29f),[&]{
+                                result+=w;
+                            }).else_([&]{
+                                Float u=(cast<float>(ix)+.5f)*2.f/float(SIDE)-1.f;
+                                Float wv=(cast<float>(iy)+.5f)*2.f/float(SIDE)-1.f;
+                                Float den=(basis.x+basis.y*u+basis.z*wv)/sqrt(1.f+u*u+wv*wv);
+                                Float expected=len;
+                                if_(abs(den)>.02f,[&]{expected=max(0.f,plane/den);});
+                                result+=ite(expected<=stored+tolerance,1.f,0.f)*w;
+                            });
+                        });
                     }
                 });
                 return result;
@@ -933,8 +942,8 @@ namespace research::reflections
         using F3=luisa::float3;
         using U=uint32_t;
         using Image=lcompute::Image<float>;
-        using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,float,U,F3,F3,F3,F3,F3,U>;
-        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,float,U>;
+        using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
+        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -1044,29 +1053,42 @@ namespace research::reflections
         // Raster owns the primary hit. The perspective-correct camera-space
         // depth attachment already describes that hit; do not intersect the
         // same triangle again just to reconstruct its position.
-        auto primary_hit(lcompute::UInt2 xy,lcompute::Float3 d,lcompute::Float3 forward)
+        static lcompute::Float3 camera_ray(lcompute::UInt2 xy,lcompute::UInt2 size,
+            lcompute::Float3 forward,lcompute::Float3 right,lcompute::Float3 up)
         {
-            using namespace lcompute;using namespace detail::probes;
-            auto q=_primary_visibility->read(xy);
-            Float t=as<float>(q.y)/max(dot(d,forward),1e-6f);
-            Bool valid=(q.x<U(_scene.triangle_count))&finite_scalar(t)&(t>0.f)&(t<1e29f);
-            return std::pair{ite(valid,t,1e30f),ite(valid,q.x,INVALID)};
+            using namespace lcompute;
+            auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
+                make_float2(cast<float>(size.x),cast<float>(size.y));
+            return normalize(forward+(2.f*uv.x-1.f)*right+(1.f-2.f*uv.y)*up);
+        }
+
+        static lcompute::Float primary_distance(lcompute::UInt2 q,lcompute::Float3 d,lcompute::Float3 forward)
+        {
+            using namespace lcompute;
+            return as<float>(q.y)/max(dot(d,forward),1e-6f);
+        }
+
+        lcompute::Bool valid_primary(lcompute::UInt2 q)
+        {
+            using namespace lcompute;
+            Float z=as<float>(q.y);
+            return (q.x<U(_scene.triangle_count))&finite_scalar(z)&(z>0.f);
         }
 
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace detail::probes;
             return _gpu.compile<2>([&](Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
-                Float tan_fov,UInt ready){
+                UInt ready){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 UInt pixel=xy.y*size.x+xy.x;
-                auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
-                    make_float2(cast<float>(size.x),cast<float>(size.y));
-                auto d=normalize(forward+tan_fov*((2.f*uv.x-1.f)*cast<float>(size.x)/cast<float>(size.y)*right+
-                    (1.f-2.f*uv.y)*up));
-                auto [t,id]=primary_hit(xy,d,forward);
+                auto q=_primary_visibility->read(xy);
                 UInt hit=INVALID;Float dist=1e30f;
-                if_(id!=INVALID,[&]{
+                if_(valid_primary(q),[&]{
+                    auto d=camera_ray(xy,size,forward,right,up);
+                    auto t=primary_distance(q,d,forward);
+                    UInt id=q.x;
+                    if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
                     auto p=eye+d*t;
                     auto surface=detail::probes::surface(_scene,id,d,p);
                     auto gn=surface.geometric;
@@ -1076,6 +1098,7 @@ namespace research::reflections
                         Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
                         auto result=trace_sample(id,p,p+gn*eps,l,probe,ready);
                         dist=result.first;hit=result.second;
+                    });
                     });
                 });
                 _reflection_hits->write(pixel,make_uint2(hit,as<U>(dist)));
@@ -1235,16 +1258,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             using namespace lcompute;using namespace detail::probes;
             return _gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 forward,Float3 right,Float3 up,
-                Float tan_fov,Float mirror,UInt materials,Float3 sun,Float3 sky,
+                Float mirror,UInt materials,Float3 sun,Float3 sky,
                 Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
-                auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
-                    make_float2(cast<float>(size.x),cast<float>(size.y));
-                auto d=normalize(forward+tan_fov*((2.f*uv.x-1.f)*cast<float>(size.x)/cast<float>(size.y)*right+
-                    (1.f-2.f*uv.y)*up));
                 Float3 rgb=sky;
-                auto [t,id]=primary_hit(xy,d,forward);
-                if_(id!=INVALID,[&]{
+                auto q=_primary_visibility->read(xy);
+                if_(valid_primary(q),[&]{
+                    auto d=camera_ray(xy,size,forward,right,up);
+                    auto t=primary_distance(q,d,forward);
+                    UInt id=q.x;
+                    if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
                     auto p=eye+d*t;
                     auto surface=detail::probes::surface(_scene,id,d,p);
                     auto n=surface.normal,gn=surface.geometric;
@@ -1271,6 +1294,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             });
                         });
                         rgb=emission+direct*(1.f-f)+reflected*f;
+                    });
                     });
                 });
                 output.write(xy,make_float4(safe_radiance(rgb,sky),1.f));
@@ -1319,6 +1343,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(size.x!=allocated.x||size.y!=allocated.y)
                 throw std::runtime_error("Reflection output must match renderer resolution");
             const bool moving=!_visibility_view||!same_view(*_visibility_view,view);
+            const auto ray_right=view.right*(view.tan_half_fov*float(size.x)/float(size.y));
+            const auto ray_up=view.up*view.tan_half_fov;
             const bool capture_pending=_face<6u&&settings.reflectivity>0.f;
             const bool capture_now=capture_pending&&_capture_turn;
             if(capture_pending)_capture_turn=!_capture_turn;
@@ -1342,16 +1368,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Static geometry, fixed camera: the exact hit IDs and distances
             // do not depend on lighting, material colors or reflection weight.
             if(settings.reflectivity>0.f&&!_reflection_valid){
-                stream<<_trace_raster(view.position,view.forward,view.right,view.up,_probe_origin,
-                    view.tan_half_fov,U(_face==6u)).dispatch(size);
+                stream<<_trace_raster(view.position,view.forward,ray_right,ray_up,_probe_origin,
+                    U(_face==6u)).dispatch(size);
                 _reflection_valid=true;
                 changed=true;
             }
             if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
                 return false;
             const auto lights=_lighting.uniforms(settings);
-            stream<<_raster(output,view.position,view.forward,view.right,view.up,
-                view.tan_half_fov,settings.reflectivity,U(settings.model_materials),
+            stream<<_raster(output,view.position,view.forward,ray_right,ray_up,
+                settings.reflectivity,U(settings.model_materials),
                 lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
             _shaded_settings=settings;
             _shaded_output=&output;
