@@ -82,7 +82,7 @@ namespace research
             using namespace lcompute;
             auto p=_scene.triangles->read(id*5u).xyz()-center;
             auto e1=_scene.triangles->read(id*5u+1u).xyz(),e2=_scene.triangles->read(id*5u+2u).xyz();
-            auto n=normalize(cross(e1,e2));
+            Float3 n=normalize(cross(e1,e2));
             Float c=dot(n,p);
             if_(c<0.f,[&]{n=-n;c=-c;});
             Float x=dot(n,a.x),y=dot(n,a.y),f=dot(n,a.f);
@@ -295,6 +295,52 @@ namespace research
                 });
             });
             return {best,best_id,best_id!=INVALID};
+        }
+
+        lcompute::Bool sky(lcompute::UInt slot,lcompute::Float3 d)
+        {
+            using namespace lcompute;using namespace probes;
+            auto [face,uv]=coordinates(d);
+            auto pixel=floor((uv*.5f+.5f)*float(SIDE));
+            return _ids->read(slot*BASE+index(face,clamp(cast<int>(pixel.x),0,int(SIDE)-1),
+                clamp(cast<int>(pixel.y),0,int(SIDE)-1)))==INVALID;
+        }
+
+        // At mip zero, don't interpolate across a foreground silhouette.
+        // Match the exact hit's triangle or a coplanar neighbour of the same
+        // mesh. Higher roughness still uses the original GGX convolution.
+        lcompute::Float3 sharp(const lcompute::Buffer<luisa::float4> &atlas,lcompute::UInt slot,
+            lcompute::UInt hit,lcompute::Float3 center,lcompute::Float3 p)
+        {
+            using namespace lcompute;using namespace probes;
+            auto [face,uv]=coordinates(normalize(p-center));
+            auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
+            auto cell=floor(pixel+.5f);
+            auto a=_scene.triangles->read(hit*5u);
+            auto gn=normalize(cross(_scene.triangles->read(hit*5u+1u).xyz(),
+                _scene.triangles->read(hit*5u+2u).xyz()));
+            Float3 sum=make_float3(0.f);Float total=0.f;
+            for(auto k:dynamic_range(9u)){
+                Int x=cast<int>(cell.x)+cast<int>(k%3u)-1,y=cast<int>(cell.y)+cast<int>(k/3u)-1;
+                UInt i=index(face,x,y),address=slot*BASE+i,id=_ids->read(address);
+                if_(id!=INVALID,[&]{
+                    auto d=texel_direction(i);
+                    Float depth=_radial->read(address),den=dot(gn,d);
+                    Bool compatible=id==hit;
+                    if_((id!=hit)&(abs(den)>1e-6f),[&]{
+                        auto expected=dot(gn,a.xyz()-center)/den;
+                        compatible=(_scene.triangles->read(id*5u).w==a.w)&
+                            (abs(dot(gn,unpack(_normals->read(address))))>.99f)&
+                            (abs(expected-depth)<max(depth*.001f,1e-4f));
+                    });
+                    if_(compatible,[&]{
+                        auto delta=make_float2(cast<float>(x),cast<float>(y))-pixel;
+                        Float w=1.f/(.2f+dot(delta,delta));
+                        sum+=atlas->read(slot*TEXELS+i).xyz()*w;total+=w;
+                    });
+                });
+            }
+            return sum/max(total,1e-8f);
         }
 
         lcompute::Float3 debug(lcompute::UInt slot,lcompute::Float3 d,lcompute::UInt mode)
