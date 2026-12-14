@@ -1308,7 +1308,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         // retain_output is only for a persistent image not written by any other pass.
         // The default API always writes the requested output.
-        void render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output,
+        // Returns whether the HDR image was rewritten.
+        bool render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output,
             bool retain_output=false)
         {
             const auto size=output.size(),allocated=_primary_visibility.size();
@@ -1344,11 +1345,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 changed=true;
             }
             if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
-                return;
+                return false;
             stream<<_raster(output,view.position,view.forward,view.right,view.up,
                 view.tan_half_fov,settings.reflectivity,U(settings.model_materials)).dispatch(size);
             _shaded_settings=settings;
             _shaded_output=&output;
+            return true;
         }
     };
 

@@ -67,6 +67,8 @@ typedef struct Experiment {
     lcompute::Image<float> image;
     Shader<lcompute::Image<float>, float> shader;
     bool valid = false;
+    uint64_t displayed_revision=0u;
+    float displayed_exposure=0.f;
 
 } Experiment;
 
@@ -440,7 +442,12 @@ namespace renderer
 
                 if (experiment.valid)
                 {
-                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
+                    const auto revision=experiment.algorithm?experiment.algorithm->output_revision():0u;
+                    if(!revision||revision!=experiment.displayed_revision||EXPOSURE!=experiment.displayed_exposure){
+                        init::STREAM << shader.dispatch(experiment.image,EXPOSURE);
+                        experiment.displayed_revision=revision;
+                        experiment.displayed_exposure=EXPOSURE;
+                    }
                     image(shader);
                 }
                 else ImGui::TextUnformatted("No current output.");

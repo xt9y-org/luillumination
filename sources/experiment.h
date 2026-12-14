@@ -21,6 +21,8 @@ namespace research
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
         virtual void bake_progress() const {}
+        // Zero means the host must refresh the display on every frame.
+        virtual uint64_t output_revision() const{return 0u;}
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -36,6 +38,7 @@ namespace research
     class ReflectionExperiment final : public Experiment {
         const reflections::Settings &_settings;
         reflections::Renderer _renderer;
+        uint64_t _output_revision=0u;
     public:
         ReflectionExperiment(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,
             const Geometry &geometry,luisa::uint2 resolution,const reflections::Settings &settings,luisa::float3 probe_origin)
@@ -43,11 +46,12 @@ namespace research
 
         const char *name() const override{return "Direct lighting + parallax reflections";}
         void bake_progress() const override{_renderer.bake_progress(_settings);}
+        uint64_t output_revision() const override{return _output_revision;}
 
         bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) override
         {
-            _renderer.render(stream,{frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov},
-                _settings,output,true);
+            if(_renderer.render(stream,{frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov},
+                _settings,output,true))++_output_revision;
             return true;
         }
     };
