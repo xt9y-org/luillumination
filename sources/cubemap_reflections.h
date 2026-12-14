@@ -613,7 +613,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto gn=probes::normal(_scene,id,d,p);
                         Float3 geometric=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),_scene.triangles->read(id*5u+2u).xyz()));
                         if_(dot(geometric,d)>0.f,[&]{geometric=-geometric;});
-                        rgb*= _lighting.irradiance(p,gn,geometric,environment);
+                        rgb*= _lighting.irradiance(p,gn,geometric,environment,UInt(0u));
                     });
                     rgb+=_scene.triangles->read(id*5u+4u).xyz();
                 });
@@ -654,7 +654,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
-                Float3 rgb = make_float3(environment);
+                Float3 rgb = make_float3(ite(mode==7u,0.f,environment));
                 if_(mode == 3u, [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
@@ -706,8 +706,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                     ite(materials!=0u,.04f+.96f*metallic,random_mirror)),0.f,1.f);
                                 auto emission=mat.xyz();
                                 Float3 direct=make_float3(0.f);
-                                if_(mode!=1u,[&]{direct=albedo*_lighting.irradiance(p,n,gn,environment);});
-                                if_(mode==4u,[&]{rgb=direct+emission;}).else_([&]{
+                                if_(mode!=1u,[&]{
+                                    UInt component=ite(mode==6u,1u,ite(mode==7u,2u,0u));
+                                    direct=albedo*_lighting.irradiance(p,n,gn,environment,component);
+                                });
+                                if_((mode==4u)|(mode==6u)|(mode==7u),[&]{
+                                    rgb=direct+ite(mode==6u,make_float3(0.f),emission);
+                                }).else_([&]{
                                     if_((reflectivity>0.f)|(mode==1u),[&]{
                                         rgb=shade(id,p,n,d,albedo,direct,emission,environment,
                                             reflectivity,rough,mode,corrected!=0u);
