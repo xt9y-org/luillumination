@@ -376,9 +376,8 @@ namespace research::reflections
             using U=uint32_t;
             const GpuScene &_scene;
             const SceneData &_acceleration;
-            lcompute::Buffer<float> _depth;
+            lcompute::Image<float> _depth;
             const lcompute::Image<U> *_sun_raster=nullptr;
-            lcompute::Buffer<F4> _params;
             lcompute::Buffer<luisa::float2> _sky;
             lcompute::Shader1D<U> _copy;
             lcompute::Shader1D<> _prepare_sky_pattern;
@@ -388,7 +387,6 @@ namespace research::reflections
             lcompute::Shader1D<> _bake_sky;
             lcompute::Shader1D<U> _reduce_sky;
             lcompute::Buffer<float> _sky_ray_results;
-            std::vector<F4> _data;
             U _next=0u,_sky_next=0u;
             bool _sun_ready=false;
             bool _pattern_ready=false;
@@ -397,7 +395,6 @@ namespace research::reflections
 
             static lcompute::Float3 constant(F3 p)
             {return lcompute::make_float3(p.x,p.y,p.z);}
-            static F4 pack(F3 p){return luisa::make_float4(p.x,p.y,p.z,0.f);}
 
             float radius() const
             {
@@ -502,13 +499,13 @@ namespace research::reflections
                     auto basis=plane_basis(face,gn);
                     Float plane=dot(v,gn);
                     Float tolerance=max(bias()*4.f,len*.0005f);
-                    UInt base=(index*6u+face)*SIDE*SIDE;
+                    UInt atlas_x=face*SIDE,atlas_y=index*SIDE;
                     for(U k=0;k<4u;++k){
                         Int x=cast<int>(cell.x)+int(k&1u),y=cast<int>(cell.y)+int(k>>1u);
                         UInt ix=cast<U>(clamp(x,0,int(SIDE-1u))),iy=cast<U>(clamp(y,0,int(SIDE-1u)));
                         Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
                         if_(w>0.f,[&]{
-                            Float stored=_depth->read(base+iy*SIDE+ix);
+                            Float stored=_depth->read(make_uint2(atlas_x+ix,atlas_y+iy)).x;
                             // The largest possible plane correction uses |den|>.02.
                             // Empty texels cannot occlude any finite expected depth
                             // within this conservative bound.
@@ -545,7 +542,12 @@ namespace research::reflections
             void init(lcompute::Device &gpu,lcompute::Stream &stream,const lcompute::Image<U> &raster,const lcompute::Image<U> &sun_raster)
             {
                 using namespace lcompute;
-                _depth=gpu.create_buffer<float>(std::max(size_t(1),size_t(_acceleration.direct_count)*6u*SIDE*SIDE));
+                // Store the unchanged FP32 shadow samples in a spatial atlas.
+                // Four adjacent PCF reads use image locality, and the fused
+                // shader no longer consumes a storage-buffer descriptor here.
+                _depth=gpu.create_image<float>(PixelStorage::FLOAT1,
+                    luisa::make_uint2(_acceleration.direct_count?6u*SIDE:1u,
+                        std::max(_acceleration.direct_count*SIDE,1u)));
                 _sun_raster=&sun_raster;
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
@@ -557,14 +559,6 @@ namespace research::reflections
                     Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
                     _sky_pattern->write(k,make_float4(s*cos(phi),s*sin(phi),sqrt(1.f-u),2.f*s));
                 });
-                _data.resize(std::max(_acceleration.direct_count*3u,1u));
-                for(U k=0;k<_acceleration.direct_count;++k){
-                    const auto &v=_acceleration.direct[k];U i=k*3u;
-                    _data[i]=pack(v.position);_data[i+1u]=pack(v.normal);
-                    _data[i+2u]=luisa::make_float4(v.flux.x,v.flux.y,v.flux.z,v.area);
-                }
-                _params=gpu.create_buffer<F4>(_data.size());
-                if(_acceleration.direct_count)stream<<_params.copy_from(_data.data());
                 {
                     _copy=gpu.compile<1>([&,raster=&raster](UInt map){
                         UInt i=dispatch_id().x;
@@ -575,7 +569,7 @@ namespace research::reflections
                             Float v=(cast<float>(i/SIDE)+.5f)*2.f/float(SIDE)-1.f;
                             z=as<float>(q.y)*sqrt(1.f+u*u+v*v);
                         });
-                        _depth->write(map*SIDE*SIDE+i,z);
+                        _depth->write(make_uint2((map%6u)*SIDE+i%SIDE,(map/6u)*SIDE+i/SIDE),make_float4(z,0.f,0.f,0.f));
                     });
                 }
                 // Cosine-weighted hemisphere visibility. The same escape test as
@@ -747,22 +741,31 @@ namespace research::reflections
                 });
                 if(_acceleration.direct_count)if_(lights.emit_valid,[&]{
                     for(auto k:dynamic_range(_acceleration.direct_count)){
-                        UInt i=k*3u;
-                        auto source=_params->read(i).xyz();
+                        // Only four immutable power-stratified sources exist.
+                        // Select literal values, not three dependent buffer reads.
+                        Float3 source=constant(_acceleration.direct[0].position);
+                        Float3 sn=constant(_acceleration.direct[0].normal);
+                        Float3 flux=constant(_acceleration.direct[0].flux);
+                        Float area=_acceleration.direct[0].area;
+                        for(U j=1u;j<_acceleration.direct_count;++j){
+                            const auto &v=_acceleration.direct[j];
+                            if_(k==j,[&]{
+                                source=constant(v.position);sn=constant(v.normal);
+                                flux=constant(v.flux);area=v.area;
+                            });
+                        }
                         auto d=source-p;
                         Float d2=dot(d,d);
                         Float nd=dot(n,d),gd=dot(gn,d);
                         if_((d2>bias()*bias())&(nd>0.f)&(gd>0.f),[&]{
-                            auto sn=_params->read(i+1u).xyz();
                             Float sd=abs(dot(sn,d));
                             if_(sd>0.f,[&]{
                                 Float visibility=source_visibility(source,p,gn,k);
                                 if_(visibility>0.f,[&]{
-                                    auto flux=_params->read(i+2u);
                                     Float inv=1.f/sqrt(max(d2,1e-12f));
                                     Float c=nd*inv,e=sd*inv;
-                                    incoming+=flux.xyz()*(c*e*visibility/
-                                        (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
+                                    incoming+=flux*(c*e*visibility/
+                                        (probes::PI*max(d2+area/probes::PI,bias()*bias())));
                                 });
                             });
                         });
@@ -776,11 +779,10 @@ namespace research::reflections
         {
             using U=uint32_t;
             static constexpr U SIDE=probes::SIDE;
-            static constexpr U BASE=6u*SIDE*SIDE;
             static constexpr U INVALID=probes::INVALID;
             const GpuScene &_scene;
             const SceneData &_acceleration;
-            lcompute::Buffer<U> _ids;
+            lcompute::Image<U> _ids;
             lcompute::Shader1D<U> _capture;
 
         public:
@@ -789,13 +791,13 @@ namespace research::reflections
             void init(lcompute::Device &gpu,const lcompute::Image<U> &visibility)
             {
                 using namespace lcompute;
-                _ids=gpu.create_buffer<U>(BASE);
+                _ids=gpu.create_image<U>(PixelStorage::INT1,luisa::make_uint2(SIDE*6u,SIDE));
                 _capture=gpu.compile<1>([&,visibility=&visibility](UInt face){
                     UInt i=dispatch_id().x;
                     auto q=(*visibility)->read(make_uint2(i%SIDE,i/SIDE));
                     Float t=as<float>(q.y);
                     Bool valid=(q.x<_scene.triangle_count)&finite_scalar(t)&(t>0.f)&(t<1e29f);
-                    _ids->write(face*SIDE*SIDE+i,ite(valid,q.x,INVALID));
+                    _ids->write(make_uint2(face*SIDE+i%SIDE,i/SIDE),make_uint4(ite(valid,q.x,INVALID),0u,0u,0u));
                 });
             }
 
@@ -811,7 +813,7 @@ namespace research::reflections
                 UInt id=INVALID;
                 if_(face<ready_faces,[&]{
                     auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
-                    id=_ids->read(face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
+                    id=_ids->read(make_uint2(face*SIDE+cast<U>(cell.x),cast<U>(cell.y))).x;
                 });
                 return id;
             }
