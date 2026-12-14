@@ -89,47 +89,88 @@ namespace research
     class Geometry
     {
     private:
-        uint32_t build(uint32_t begin, uint32_t end)
+        static double surface_area(V lo,V hi)
         {
-            auto id = static_cast<uint32_t>(nodes.size());
-            const float inf = std::numeric_limits<float>::infinity();
-            Node node{{inf, inf, inf}, {-inf, -inf, -inf}, 0, begin, end - begin};
+            auto d=sub(hi,lo);
+            return 2.0*(double(d[0])*d[1]+double(d[1])*d[2]+double(d[2])*d[0]);
+        }
 
-            V lo = node.lo, hi = node.hi;
-
-            for (uint32_t i = begin; i < end; ++i)
-            {
-                const auto &t = triangles[i];
-                node.lo = lower(node.lo, lower(t.a, lower(t.b, t.c)));
-                node.hi = upper(node.hi, upper(t.a, upper(t.b, t.c)));
-                lo = lower(lo, t.center());
-                hi = upper(hi, t.center());
+        uint32_t build(uint32_t begin,uint32_t end,uint32_t depth=0u)
+        {
+            constexpr uint32_t bins=12u;
+            const float inf=std::numeric_limits<float>::infinity();
+            struct Box {
+                V lo,hi;
+                uint32_t count=0;
+                void include(const Box &b){
+                    if(!b.count)return;
+                    lo=lower(lo,b.lo);hi=upper(hi,b.hi);count+=b.count;
+                }
+            };
+            auto empty=[&]{return Box{{inf,inf,inf},{-inf,-inf,-inf},0u};};
+            uint32_t id=uint32_t(nodes.size());
+            Box bounds=empty(),centers=empty();
+            for(uint32_t i=begin;i<end;++i){
+                const auto &t=triangles[i];
+                auto c=t.center();
+                bounds.include({lower(t.a,lower(t.b,t.c)),upper(t.a,upper(t.b,t.c)),1u});
+                centers.include({c,c,1u});
             }
-
-            nodes.push_back(node);
-
-            if (end - begin > 4)
-            {
-                V extent = sub(hi, lo);
-                int axis = extent[1] > extent[0] ? 1 : 0;
-                if (extent[2] > extent[axis]) axis = 2;
-
-                uint32_t mid = begin + (end - begin) / 2;
-
-                std::nth_element(
-                    triangles.begin() + begin, triangles.begin() + mid,
-                    triangles.begin() + end,
-                    [axis](const Triangle &a, const Triangle &b) {
-                        return a.center()[axis] < b.center()[axis];
+            nodes.push_back({bounds.lo,bounds.hi,0u,begin,end-begin});
+            if(end-begin>4u){
+                auto extent=sub(centers.hi,centers.lo);
+                int axis=extent[1]>extent[0]?1:0;
+                if(extent[2]>extent[axis])axis=2;
+                uint32_t mid=begin+(end-begin)/2u;
+                double best=std::numeric_limits<double>::infinity();
+                int best_axis=-1;uint32_t best_bin=0u;
+                // Bound recursion for pathological overlapping geometry.
+                // Binned SAH on all three axes minimizes expected ray work.
+                if(depth<32u){
+                    for(int a=0;a<3;++a){
+                        if(!(extent[a]>1e-12f))continue;
+                        std::array<Box,bins> bucket,left,right;
+                        bucket.fill(empty());
+                        for(uint32_t i=begin;i<end;++i){
+                            const auto &t=triangles[i];
+                            auto c=t.center();
+                            auto k=std::min(bins-1u,uint32_t(std::max(0.f,
+                                (c[a]-centers.lo[a])/extent[a]*float(bins))));
+                            bucket[k].include({lower(t.a,lower(t.b,t.c)),upper(t.a,upper(t.b,t.c)),1u});
+                        }
+                        Box l=empty(),r=empty();
+                        for(uint32_t k=0;k<bins;++k){
+                            l.include(bucket[k]);left[k]=l;
+                            r.include(bucket[bins-1u-k]);right[bins-1u-k]=r;
+                        }
+                        for(uint32_t k=0;k+1u<bins;++k){
+                            auto &l=left[k];auto &r=right[k+1u];
+                            if(!l.count||!r.count)continue;
+                            double cost=surface_area(l.lo,l.hi)*l.count+surface_area(r.lo,r.hi)*r.count;
+                            if(cost<best){best=cost;best_axis=a;best_bin=k;}
+                        }
                     }
-                );
-
-                nodes[id].count = 0;
-                build(begin, mid);
-                build(mid, end);
+                }
+                bool split=false;
+                if(best_axis>=0){
+                    float lo=centers.lo[best_axis],span=extent[best_axis];
+                    auto it=std::partition(triangles.begin()+begin,triangles.begin()+end,[&](const Triangle &t){
+                        auto k=std::min(bins-1u,uint32_t(std::max(0.f,
+                            (t.center()[best_axis]-lo)/span*float(bins))));
+                        return k<=best_bin;
+                    });
+                    mid=uint32_t(it-triangles.begin());
+                    split=mid>begin&&mid<end;
+                }
+                if(!split){
+                    mid=begin+(end-begin)/2u;
+                    std::nth_element(triangles.begin()+begin,triangles.begin()+mid,triangles.begin()+end,
+                        [axis](const Triangle &a,const Triangle &b){return a.center()[axis]<b.center()[axis];});
+                }
+                nodes[id].count=0u;
+                build(begin,mid,depth+1u);build(mid,end,depth+1u);
             }
-
-            nodes[id].escape = static_cast<uint32_t>(nodes.size());
+            nodes[id].escape=uint32_t(nodes.size());
             return id;
         }
 
