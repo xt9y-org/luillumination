@@ -405,10 +405,10 @@ namespace research::reflections
                 _sun_u=luisa::make_float3(f.y*r.z-f.z*r.y,f.z*r.x-f.x*r.z,f.x*r.y-f.y*r.x);
             }
 
-            lcompute::Float sun_visibility(lcompute::Float3 p,lcompute::Float3 gn)
+            lcompute::Float sun_visibility(lcompute::Float3 p,lcompute::Float3 gn,
+                lcompute::Float3 f,lcompute::Float3 r,lcompute::Float3 u)
             {
                 using namespace lcompute;
-                auto f=_settings->read(2u).xyz(),r=_settings->read(3u).xyz(),u=_settings->read(4u).xyz();
                 auto v=p-constant(center())+f*(2.f*radius());
                 auto uv=make_float2(dot(v,r),-dot(v,u))/radius();
                 auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
@@ -651,25 +651,48 @@ namespace research::reflections
 
             lcompute::Float3 environment(){return _settings->read(1u).xyz();}
 
+            struct State {
+                lcompute::Float3 sun,sky,f,r,u;
+                lcompute::Bool sun_valid,sky_valid,emit_valid;
+            };
+
+            // All shaded surfaces in this pixel see the same published lights.
+            State state(lcompute::Float3 sky)
+            {
+                using namespace lcompute;
+                Float3 sun=_settings->read(0u).xyz();
+                Bool sv=(_valid->read(0u)!=0u)&(dot(sun,sun)>0.f);
+                Bool kv=(_valid->read(1u)!=0u)&(dot(sky,sky)>0.f);
+                Bool ev=false;
+                if(_acceleration.direct_count)ev=_valid->read(2u)!=0u;
+                Float3 f=make_float3(0.f),r=make_float3(0.f),u=make_float3(0.f);
+                if_(sv,[&]{
+                    f=_settings->read(2u).xyz();
+                    r=_settings->read(3u).xyz();
+                    u=_settings->read(4u).xyz();
+                });
+                return {sun,sky,f,r,u,sv,kv,ev};
+            }
+
             // All values are incident irradiance / pi, ready for multiplication
             // by the receiver's diffuse albedo. Sun strength is normal irradiance.
-            lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,const probes::Surface &surface)
+            lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,
+                const probes::Surface &surface,const State &lights)
             {
                 using namespace lcompute;
                 auto n=surface.normal,gn=surface.geometric;
                 Float3 incoming=make_float3(0.f);
-                auto sun=_settings->read(0u).xyz(),sky=_settings->read(1u).xyz();
-                if_((_valid->read(0u)!=0u)&(dot(sun,sun)>0.f),[&]{
-                    auto l=-_settings->read(2u).xyz();
+                if_(lights.sun_valid,[&]{
+                    auto l=-lights.f;
                     Float cosine=max(dot(n,l),0.f);
                     if_((cosine>0.f)&(dot(gn,l)>0.f),[&]{
-                        incoming+=sun*(cosine*sun_visibility(p,gn)/probes::PI);
+                        incoming+=lights.sun*(cosine*sun_visibility(p,gn,lights.f,lights.r,lights.u)/probes::PI);
                     });
                 });
-                if_((_valid->read(1u)!=0u)&(dot(sky,sky)>0.f),[&]{
-                    if(_acceleration.sky_count>0u)incoming+=sky*sky_visibility(id,surface);
+                if(_acceleration.sky_count)if_(lights.sky_valid,[&]{
+                    incoming+=lights.sky*sky_visibility(id,surface);
                 });
-                if_(_valid->read(2u)!=0u,[&]{
+                if(_acceleration.direct_count)if_(lights.emit_valid,[&]{
                     for(auto k:dynamic_range(_acceleration.direct_count)){
                         UInt i=k*3u;
                         auto source=_params->read(i).xyz(),sn=_params->read(i+1u).xyz();
@@ -965,11 +988,11 @@ namespace research::reflections
 
         // Shade the exact reflected surface directly, without recursive transport.
         lcompute::Float3 hit_radiance(lcompute::UInt id,lcompute::Float3 p,
-            lcompute::Float3 ray,lcompute::UInt materials)
+            lcompute::Float3 ray,lcompute::UInt materials,const detail::DirectLighting::State &lights)
         {
             using namespace lcompute;
             auto surface=detail::probes::surface(_scene,id,ray,p);
-            Float3 result=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface);
+            Float3 result=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
             return safe_radiance(result+_scene.field(id,4u).xyz(),
                 make_float3(0.f));
         }
@@ -1196,8 +1219,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto p=eye+d*t;
                     auto surface=detail::probes::surface(_scene,id,d,p);
                     auto n=surface.normal,gn=surface.geometric;
+                    auto lights=_lighting.state(sky);
                     auto albedo=geometry_color(id,surface,materials);
-                    auto direct=albedo*_lighting.irradiance(id,p,surface);
+                    auto direct=albedo*_lighting.irradiance(id,p,surface,lights);
                     auto emission=_scene.field(id,4u).xyz();
                     rgb=direct+emission;
                     if_(mirror>0.f,[&]{
@@ -1210,7 +1234,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             reflected=sky;
                             if_(q.x!=INVALID,[&]{
                                 Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                                reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials);
+                                reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials,lights);
                             });
                         });
                         rgb=emission+direct*(1.f-f)+reflected*f;
