@@ -238,14 +238,14 @@ namespace research
         }
 
         lcompute::Float3 filtered(lcompute::UInt slot,lcompute::Float3 d,lcompute::Float roughness,
-            lcompute::UInt id,lcompute::Float3 center,lcompute::Float3 hit)
+            lcompute::UInt id,lcompute::UInt texel,lcompute::Float3 center,lcompute::Float3 hit)
         {
             using namespace lcompute;using namespace probes;
             Float mip = clamp(roughness, 0.f, 1.f) * float(LEVELS - 1u);
             UInt a = cast<U>(floor(mip)), b = min(a + 1u, LEVELS - 1u);
             UInt base = slot * TEXELS;
             Float3 x=make_float3(0.f);
-            if_((id!=INVALID)&(a==0u),[&]{x=_reflection_geometry.sharp(_atlas,slot,id,center,hit);})
+            if_((id!=INVALID)&(a==0u),[&]{x=_reflection_geometry.sharp(_atlas,slot,id,texel,center,hit);})
                 .else_([&]{x=sample(_atlas,base,UInt(SIDE),SIDE>>a,d).xyz();});
             auto y = sample(_atlas, base, UInt(SIDE), SIDE >> b, d).xyz();
             return safe_radiance(x + (y - x) * (mip - cast<float>(a)), make_float3(0.f));
@@ -259,14 +259,14 @@ namespace research
             using namespace lcompute;using namespace probes;
             UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),std::max(_scene.mesh_count,1u)-1u);
             UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
-            UInt fallback=INVALID,best_slot=INVALID,best_id=INVALID;
-            Bool observed_sky=false;
+            UInt fallback=INVALID,best_slot=INVALID,best_id=INVALID,best_texel=INVALID;
+            Bool observed_sky=false,complete=true;
             Float3 best_center=make_float3(0.f),rgb=environment;
             UInt coverage=0u;
             auto host_center=(_scene.scene_min+_scene.scene_max)*.5f;
             auto host_extent=_scene.scene_max-_scene.scene_min;
             float radius=.51f*std::sqrt(host_extent.x*host_extent.x+host_extent.y*host_extent.y+host_extent.z*host_extent.z);
-            Float limit=length(p-make_float3(host_center.x,host_center.y,host_center.z))+max(radius,.01f)+.01f;
+            Float limit=length(p-make_float3(host_center.x,host_center.y,host_center.z))+std::max(radius,.01f)+.01f;
             Float best=limit;
             // Assigned probe wins exact-distance ties, but another probe can
             // resolve a closer occluder or a surface hidden from that probe.
@@ -277,8 +277,9 @@ namespace research
                     if_(fallback==INVALID,[&]{fallback=slot;});
                     if_(corrected&depth_aware,[&]{
                         auto h=_reflection_geometry.intersect(slot,triangle,meta.xyz(),p,r,best);
+                        complete=complete&h.complete;
                         if_(h.valid&(h.distance<best),[&]{
-                            best=h.distance;best_slot=slot;best_id=h.id;best_center=meta.xyz();
+                            best=h.distance;best_slot=slot;best_id=h.id;best_texel=h.texel;best_center=meta.xyz();
                         });
                         // An open capture in the outgoing direction is an
                         // approximate environment fallback, not a proven hit.
@@ -290,17 +291,17 @@ namespace research
             if_(best_slot!=INVALID,[&]{
                 auto hit=p+r*best;
                 auto d=normalize(hit-best_center);
-                rgb=filtered(best_slot,d,roughness,best_id,best_center,hit);
+                rgb=filtered(best_slot,d,roughness,best_id,best_texel,best_center,hit);
                 coverage=1u;
             }).else_([&]{
                 if_(fallback!=INVALID,[&]{
                     if_(!corrected|!depth_aware|legacy_fallback,[&]{
                         auto d=box_direction(fallback,p,r,corrected);
-                        rgb=filtered(fallback,d,roughness,UInt(INVALID),make_float3(0.f),make_float3(0.f));
+                        rgb=filtered(fallback,d,roughness,UInt(INVALID),UInt(INVALID),make_float3(0.f),make_float3(0.f));
                         coverage=2u;
                     }).else_([&]{
-                        rgb=ite(observed_sky,environment,make_float3(0.f));
-                        coverage=ite(observed_sky,4u,3u);
+                        rgb=ite(observed_sky&complete,environment,make_float3(0.f));
+                        coverage=ite(observed_sky&complete,4u,3u);
                     });
                 });
             });
@@ -716,7 +717,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
                 Float3 sky=_lighting.environment();
-                Float3 rgb = ite((mode==7u)|(mode==8u),make_float3(0.f),sky);
+                Float3 rgb = ite((mode==7u)|(mode==8u)|(mode==9u),make_float3(0.f),sky);
                 if_((mode==3u)|((mode>=10u)&(mode<=12u)), [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
