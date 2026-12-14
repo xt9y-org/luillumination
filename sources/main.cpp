@@ -196,11 +196,11 @@ namespace renderer
     static bool SELF_CHECK = false;
     static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
     static bool RASTER = true, RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
-    static int VIEW_MODE=0, MATERIAL_MODE=0, REFLECTION_SLOT=0, REFLECTION_MESH=0;
+    static int VIEW_MODE=0, MATERIAL_MODE=1, REFLECTION_SLOT=0, REFLECTION_MESH=0;
     static bool PARALLAX=true, RASTER_CAPTURE=true, LIT_CAPTURE=true;
     static bool DEPTH_REFLECTIONS=true,LEGACY_REFLECTION_FALLBACK=false,EXACT_REFLECTION_VISIBILITY=true;
     static bool ROUGHNESS_OVERRIDE=true, REFLECTIVITY_OVERRIDE=true, ASSIGN_ALL=false;
-    static float ROUGHNESS=.35f, REFLECTIVITY=.35f;
+    static float ROUGHNESS=0.f, REFLECTIVITY=.673f;
     static uint32_t CAPTURE_SERIAL=0u,REMOVE_SERIAL=0u,ASSIGNMENT_SERIAL=0u,REBAKE_SERIAL=0u;
     static float BOX_MIN[4][3]{},BOX_MAX[4][3]{};
     static luisa::float3 INITIAL_PROBE{};
