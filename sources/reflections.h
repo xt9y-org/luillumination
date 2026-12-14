@@ -110,31 +110,38 @@ namespace research::reflections
                 return f0+(1.f-f0)*(x2*x2*x);
             }
 
-            static auto normal(const GpuScene &scene, UInt id, Float3 dir, Float3 p)
+            struct Surface {
+                Float3 normal,geometric;
+                Float u,v,area2;
+                Bool front;
+            };
+
+            static Surface surface(const GpuScene &scene,UInt id,Float3 dir,Float3 p)
             {
-                Float3 n = normalize(cross(scene.field(id,1u).xyz(),
-                    scene.field(id,2u).xyz()));
-                auto a = scene.field(id,0u).xyz();
-                auto e1 = scene.field(id,1u).xyz(), e2 = scene.field(id,2u).xyz();
-                auto g = cross(e1,e2);
-                Float den = max(dot(g,g),1e-20f);
-                Float u = clamp(dot(cross(p-a,e2),g)/den,0.f,1.f);
-                Float v = clamp(dot(cross(e1,p-a),g)/den,0.f,1.f-u);
-                auto decode = [&](UInt k) {
-                    UInt q = scene.corner_normals->read(id*3u+k);
-                    return make_float3(cast<float>(q&1023u),cast<float>((q>>10u)&1023u),cast<float>((q>>20u)&1023u))*(2.f/1023.f)-1.f;
+                auto vertices=scene.vertices(id);
+                auto e1=vertices.b-vertices.a,e2=vertices.c-vertices.a;
+                auto g=cross(e1,e2);
+                Float area2=dot(g,g),den=max(area2,1e-20f);
+                Float3 gn=normalize(g);
+                Bool front=dot(gn,dir)<=0.f;
+                auto delta=p-vertices.a;
+                Float u=clamp(dot(cross(delta,e2),g)/den,0.f,1.f);
+                Float v=clamp(dot(cross(e1,delta),g)/den,0.f,1.f-u);
+                auto decode=[&](UInt k){
+                    UInt q=scene.corner_normals->read(id*3u+k);
+                    return make_float3(cast<float>(q&1023u),cast<float>((q>>10u)&1023u),
+                        cast<float>((q>>20u)&1023u))*(2.f/1023.f)-1.f;
                 };
-                auto smooth = decode(UInt(0u))*(1.f-u-v)+decode(UInt(1u))*u+decode(UInt(2u))*v;
-                // Orient shading and geometric normals together, rather than
-                // flipping the smooth normal independently at grazing angles.
+                auto smooth=decode(UInt(0u))*(1.f-u-v)+decode(UInt(1u))*u+decode(UInt(2u))*v;
+                Float3 n=gn;
                 if_(dot(smooth,smooth)>1e-8f,[&]{
-                    auto sn=normalize(smooth);
-                    if_(dot(sn,n)<0.f,[&]{sn=-sn;});
-                    if_(dot(n,dir)>0.f,[&]{sn=-sn;});
-                    n=sn;
-                }).else_([&]{if_(dot(n,dir)>0.f,[&]{n=-n;});});
-                return n;
+                    n=normalize(smooth);
+                    if_(dot(n,gn)<0.f,[&]{n=-n;});
+                });
+                if_(!front,[&]{n=-n;gn=-gn;});
+                return {n,gn,u,v,area2,front};
             }
+
         }
 
         // Reflection-only scene resources. Construct once from the same ordered
@@ -432,21 +439,15 @@ namespace research::reflections
                 return ite(front,q.x,q.y);
             }
 
-            lcompute::Float sky_visibility(lcompute::UInt id,lcompute::Float3 p,lcompute::Float3 gn)
+            lcompute::Float sky_visibility(lcompute::UInt id,const probes::Surface &surface)
             {
                 using namespace lcompute;
                 auto desc=_acceleration.sky_receivers->read(id);
-                auto a=_scene.field(id,0u).xyz();
-                auto e1=_scene.field(id,1u).xyz();
-                auto e2=_scene.field(id,2u).xyz();
-                auto g=cross(e1,e2);
-                Bool front=dot(g,gn)>=0.f;
+                auto front=surface.front;
                 Float value=0.f;
                 if_(desc.y==0u,[&]{value=sky_sample_value(desc.x,front);})
                     .else_([&]{
-                        Float den=max(dot(g,g),1e-20f);
-                        Float u=clamp(dot(cross(p-a,e2),g)/den,0.f,1.f);
-                        Float v=clamp(dot(cross(e1,p-a),g)/den,0.f,1.f-u);
+                        auto u=surface.u,v=surface.v;
                         Float2 q=make_float2(u,clamp(v/max(1.f-u,1e-6f),0.f,1.f))*cast<float>(desc.y);
                         auto cell=floor(q),frac=q-cell;
                         UInt x=min(cast<U>(cell.x),desc.y),y=min(cast<U>(cell.y),desc.y);
@@ -626,10 +627,10 @@ namespace research::reflections
 
             // All values are incident irradiance / pi, ready for multiplication
             // by the receiver's diffuse albedo. Sun strength is normal irradiance.
-            lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,lcompute::Float3 n,
-                lcompute::Float3 gn)
+            lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,const probes::Surface &surface)
             {
                 using namespace lcompute;
+                auto n=surface.normal,gn=surface.geometric;
                 Float3 incoming=make_float3(0.f);
                 auto sun=_settings->read(0u).xyz(),sky=_settings->read(1u).xyz();
                 if_((_valid->read(0u)!=0u)&(dot(sun,sun)>0.f),[&]{
@@ -640,7 +641,7 @@ namespace research::reflections
                     });
                 });
                 if_((_valid->read(1u)!=0u)&(dot(sky,sky)>0.f),[&]{
-                    if(_acceleration.sky_count>0u)incoming+=sky*sky_visibility(id,p,gn);
+                    if(_acceleration.sky_count>0u)incoming+=sky*sky_visibility(id,surface);
                 });
                 if_(_valid->read(2u)!=0u,[&]{
                     for(auto k:dynamic_range(_acceleration.direct_count)){
@@ -915,16 +916,18 @@ namespace research::reflections
 
         // Same unlit hash palette as the Nanite preview, using stable source
         // mesh IDs instead of transient cluster IDs. No lighting terms.
-        auto geometry_color(lcompute::UInt id, lcompute::Float3 p, lcompute::UInt materials)
+        auto geometry_color(lcompute::UInt id,const detail::probes::Surface &surface,lcompute::UInt materials)
         {
             using namespace lcompute;
-            UInt hash = _scene.mesh(id) * 0x9e3779b9u + 1u;
-            hash ^= hash >> 16u;
-            hash *= 0x7feb352du;
-            hash ^= hash >> 15u;
-            Float3 rgb = make_float3(cast<float>(hash & 255u),
-                cast<float>((hash >> 8u) & 255u), cast<float>((hash >> 16u) & 255u)) / 255.f * .8f + .2f;
-            if_(materials != 0u, [&] { rgb = base_color(_scene, id, p); });
+            Float3 rgb=make_float3(0.f);
+            if_(materials!=0u,[&]{
+                rgb=base_color_uv(_scene,id,surface.u,surface.v,surface.area2);
+            }).else_([&]{
+                UInt hash=_scene.mesh(id)*0x9e3779b9u+1u;
+                hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;
+                rgb=make_float3(cast<float>(hash&255u),cast<float>((hash>>8u)&255u),
+                    cast<float>((hash>>16u)&255u))/255.f*.8f+.2f;
+            });
             return rgb;
         }
 
@@ -933,14 +936,8 @@ namespace research::reflections
             lcompute::Float3 ray,lcompute::UInt materials)
         {
             using namespace lcompute;
-            Float3 result=geometry_color(id,p,materials);
-            {
-                auto n=detail::probes::normal(_scene,id,ray,p);
-                Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
-                    _scene.field(id,2u).xyz()));
-                if_(dot(gn,ray)>0.f,[&]{gn=-gn;});
-                result*=_lighting.irradiance(id,p,n,gn);
-            }
+            auto surface=detail::probes::surface(_scene,id,ray,p);
+            Float3 result=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface);
             return safe_radiance(result+_scene.field(id,4u).xyz(),
                 make_float3(0.f));
         }
@@ -988,9 +985,9 @@ namespace research::reflections
                 UInt hit=INVALID;Float dist=1e30f;
                 if_(id!=INVALID,[&]{
                     auto p=eye+d*t;
-                    Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
-                    if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-                    auto n=reflection_normal(normal(_scene,id,d,p),gn,d);
+                    auto surface=detail::probes::surface(_scene,id,d,p);
+                    auto gn=surface.geometric;
+                    auto n=reflection_normal(surface.normal,gn,d);
                     auto l=normalize(2.f*dot(-d,n)*n+d);
                     if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
                         Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
@@ -1165,11 +1162,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto [t,id]=primary_hit(xy,d,forward);
                 if_(id!=INVALID,[&]{
                     auto p=eye+d*t;
-                    auto n=normal(_scene,id,d,p);
-                    Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
-                    if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-                    auto albedo=geometry_color(id,p,materials);
-                    auto direct=albedo*_lighting.irradiance(id,p,n,gn);
+                    auto surface=detail::probes::surface(_scene,id,d,p);
+                    auto n=surface.normal,gn=surface.geometric;
+                    auto albedo=geometry_color(id,surface,materials);
+                    auto direct=albedo*_lighting.irradiance(id,p,surface);
                     auto emission=_scene.field(id,4u).xyz();
                     rgb=direct+emission;
                     if_(mirror>0.f,[&]{
