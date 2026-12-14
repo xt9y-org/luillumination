@@ -304,6 +304,47 @@ namespace research
             return {best,best_id,best_texel,best_id!=INVALID,(best_id!=INVALID)|(t>=limit)};
         }
 
+        // A world-space first hit is already known. Test whether this
+        // capture actually saw that surface, not just whether the projected
+        // direction happens to have a color. Never accept a nearer layer.
+        lcompute::Float visibility_score(lcompute::UInt slot,lcompute::UInt hit,
+            lcompute::Float3 center,lcompute::Float3 p,lcompute::Float3 gn,
+            lcompute::Float receiver_distance)
+        {
+            using namespace lcompute;using namespace probes;
+            Float score=-1.f;
+            auto delta=p-center;
+            Float depth=length(delta);
+            if_((depth>1e-5f)&(dot(gn,-delta)>1e-5f),[&]{
+                auto [face,uv]=coordinates(delta);
+                auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
+                UInt texel=face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x);
+                UInt address=slot*BASE+texel,id=_ids->read(address);
+                if_((id!=INVALID)&(id<U(_scene.triangles.size()/5u)),[&]{
+                    auto a=_scene.triangles->read(hit*5u);
+                    auto d=texel_direction(texel);
+                    Float den=dot(gn,d);
+                    if_(abs(den)>1e-5f,[&]{
+                        Float projected=dot(gn,a.xyz()-center)/den;
+                        Float stored=_radial->read(address);
+                        auto n=unpack(_normals->read(address));
+                        Bool same=(id==hit)|((_scene.triangles->read(id*5u).w==a.w)&
+                            (dot(n,gn)>.995f));
+                        if_(same&(dot(n,gn)>.99f)&(projected>0.f)&
+                            (abs(projected-stored)<=max(1e-4f,stored*.002f)),[&]{
+                            // Prefer a frontal capture with a similar footprint,
+                            // rather than a grazing or extremely distant probe.
+                            Float alignment=clamp(dot(gn,-delta/depth),0.f,1.f);
+                            Float ratio=depth/max(receiver_distance,1e-4f);
+                            score=alignment/(1.f+abs(log2(max(ratio,1e-4f))));
+                            if_(id==hit,[&]{score+=.1f;});
+                        });
+                    });
+                });
+            });
+            return score;
+        }
+
         lcompute::Bool sky(lcompute::UInt slot,lcompute::Float3 d)
         {
             using namespace lcompute;using namespace probes;
