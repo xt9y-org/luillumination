@@ -13,16 +13,12 @@ namespace research
         uint64_t revision;
         uint32_t frame, seed, max_depth;
         bool material_colors=true;
-        bool roughness_override=true,reflectivity_override=true,assign_all=false;
-        float reflection_roughness=.35f,reflectivity=.35f;
-        uint32_t reflection_mode=0u,reflection_slot=0u,mesh_id=0u;
-        uint32_t capture_serial=0u,remove_serial=0u,assignment_serial=0u,rebake_serial=0u;
-        luisa::float3 box_min{},box_max{},initial_probe{},initial_box_min{},initial_box_max{};
-        bool sun_enabled=true,sky_enabled=true,emitters_enabled=true;
-        luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f),emitter_color=luisa::make_float3(1.f);
-        float sun_strength=2.f,emitter_strength=1.f,sun_azimuth=35.f,sun_elevation=65.f;
+        float reflectivity=.673f;
+        luisa::float3 initial_probe{};
+        bool sun_enabled=true,sky_enabled=true;
+        luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f);
+        float sun_strength=2.f,sun_azimuth=35.f,sun_elevation=65.f;
         uint64_t lighting_revision=0u;
-        bool profile=false;
     };
 
     class Experiment
@@ -30,15 +26,6 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
-        virtual uint32_t ready_probes() const{return 0u;}
-        virtual uint32_t capacity_probes() const{return 0u;}
-        virtual uint32_t ready_shadow_maps() const{return 0u;}
-        virtual uint32_t total_shadow_maps() const{return 0u;}
-        virtual uint32_t ready_sky_samples() const{return 0u;}
-        virtual uint32_t total_sky_samples() const{return 0u;}
-        virtual bool baking() const{return false;}
-        virtual std::array<double,4> stage_timings() const{return {};}
-        virtual luisa::float3 probe_position(uint32_t) const{return {};}
         virtual bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) = 0;
     };
 }

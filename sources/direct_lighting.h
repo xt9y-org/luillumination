@@ -17,13 +17,13 @@ namespace research
         lcompute::Shader1D<U> _copy;
         lcompute::Shader1D<> _copy_sun;
         lcompute::Shader1D<U,U> _mark;
-        lcompute::Shader1D<F4,F4,F4,F4,F4,F4> _set;
+        lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
         lcompute::Shader1D<U> _bake_sky;
         std::vector<F4> _data;
         U _next=0u,_sky_next=0u;
         uint64_t _revision=~uint64_t(0);
         bool _initialized=false,_sun_ready=false;
-        bool _need_sun=true,_need_sky=true,_need_emitters=true;
+        bool _need_sun=true,_need_sky=true;
         float _azimuth=-1000.f,_elevation=-1000.f;
         F3 _sun_f{},_sun_r{},_sun_u{};
 
@@ -52,7 +52,7 @@ namespace research
         lcompute::Float sun_visibility(lcompute::Float3 p,lcompute::Float3 gn)
         {
             using namespace lcompute;
-            auto f=_settings->read(3u).xyz(),r=_settings->read(4u).xyz(),u=_settings->read(5u).xyz();
+            auto f=_settings->read(2u).xyz(),r=_settings->read(3u).xyz(),u=_settings->read(4u).xyz();
             auto v=p-constant(center())+f*(2.f*radius());
             auto uv=make_float2(dot(v,r),-dot(v,u))/radius();
             auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
@@ -146,12 +146,6 @@ namespace research
     public:
         static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u;
         explicit DirectLighting(const GpuScene &scene):_scene(scene){}
-        U total() const{return U(_need_sun)+(_need_emitters?6u*_scene.direct_count:0u);}
-        U completed() const{return U(_need_sun&&_sun_ready)+(_need_emitters?_next:0u);}
-        U sky_total() const{return _need_sky?_scene.sky_count:0u;}
-        U sky_completed() const{return _need_sky?_sky_next:0u;}
-        bool ready() const{return _initialized&&completed()==total()&&sky_completed()==sky_total();}
-
         static F3 face_axis(U face,U axis)
         {
             static constexpr float basis[6][3][3]={
@@ -176,11 +170,11 @@ namespace research
                 _data[i+2u]=luisa::make_float4(v.flux.x,v.flux.y,v.flux.z,v.area);
             }
             _params=gpu.create_buffer<F4>(_data.size());
-            _settings=gpu.create_buffer<F4>(6u);
+            _settings=gpu.create_buffer<F4>(5u);
             _mark=gpu.compile<1>([&](UInt i,UInt v){_valid->write(i,v);});
-            _set=gpu.compile<1>([&](Float4 sun,Float4 sky,Float4 emit,Float4 f,Float4 r,Float4 u){
-                _settings->write(0u,sun);_settings->write(1u,sky);_settings->write(2u,emit);
-                _settings->write(3u,f);_settings->write(4u,r);_settings->write(5u,u);
+            _set=gpu.compile<1>([&](Float4 sun,Float4 sky,Float4 f,Float4 r,Float4 u){
+                _settings->write(0u,sun);_settings->write(1u,sky);
+                _settings->write(2u,f);_settings->write(3u,r);_settings->write(4u,u);
             });
             {
                 _copy=gpu.compile<1>([&,raster=&raster](UInt map){
@@ -237,7 +231,6 @@ namespace research
         {
             _need_sun=frame.sun_enabled&&frame.sun_strength>0.f;
             _need_sky=frame.sky_enabled&&frame.environment>0.f;
-            _need_emitters=frame.emitters_enabled&&frame.emitter_strength>0.f;
             if(!_initialized){
                 stream<<_params.copy_from(_data.data())<<_mark(0u,0u).dispatch(1u)
                     <<_mark(1u,U(_scene.sky_count==0u)).dispatch(1u)
@@ -255,7 +248,6 @@ namespace research
                 _revision=frame.lighting_revision;
                 stream<<_set(pack(frame.sun_color*(frame.sun_enabled?frame.sun_strength:0.f)),
                     pack(frame.sky_color*(frame.sky_enabled?frame.environment:0.f)),
-                    pack(frame.emitter_color*(frame.emitters_enabled?frame.emitter_strength:0.f)),
                     pack(_sun_f),pack(_sun_r),pack(_sun_u)).dispatch(1u);
             }
             if(_need_sun&&!_sun_ready){
@@ -266,7 +258,7 @@ namespace research
                 if(_sun_ready)stream<<_mark(0u,1u).dispatch(1u);
                 return;
             }
-            if(_need_emitters&&_next<6u*_scene.direct_count){
+            if(_next<6u*_scene.direct_count){
                 U map=_next++,face=map%6u;
                 auto f=face_axis(face,0u),r=face_axis(face,1u),u=face_axis(face,2u);
                 auto eye=_scene.direct[map/6u].position;
@@ -283,27 +275,26 @@ namespace research
         }
 
         lcompute::Float3 environment(){return _settings->read(1u).xyz();}
-        lcompute::Float3 emission(lcompute::Float3 original){return original*_settings->read(2u).xyz();}
 
         // All values are incident irradiance / pi, ready for multiplication
         // by the receiver's diffuse albedo. Sun strength is normal irradiance.
         lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,lcompute::Float3 n,
-            lcompute::Float3 gn,lcompute::UInt component)
+            lcompute::Float3 gn)
         {
             using namespace lcompute;
             Float3 incoming=make_float3(0.f);
-            auto sun=_settings->read(0u).xyz(),sky=_settings->read(1u).xyz(),emit=_settings->read(2u).xyz();
-            if_(((component==0u)|(component==3u))&(_valid->read(0u)!=0u)&(dot(sun,sun)>0.f),[&]{
-                auto l=-_settings->read(3u).xyz();
+            auto sun=_settings->read(0u).xyz(),sky=_settings->read(1u).xyz();
+            if_((_valid->read(0u)!=0u)&(dot(sun,sun)>0.f),[&]{
+                auto l=-_settings->read(2u).xyz();
                 Float cosine=max(dot(n,l),0.f);
                 if_((cosine>0.f)&(dot(gn,l)>0.f),[&]{
                     incoming+=sun*(cosine*sun_visibility(p,gn)/probes::PI);
                 });
             });
-            if_(((component==0u)|(component==1u))&(_valid->read(1u)!=0u)&(dot(sky,sky)>0.f),[&]{
+            if_((_valid->read(1u)!=0u)&(dot(sky,sky)>0.f),[&]{
                 if(_scene.sky_count>0u)incoming+=sky*sky_visibility(id,p,gn);
             });
-            if_(((component==0u)|(component==2u))&(_valid->read(2u)!=0u)&(dot(emit,emit)>0.f),[&]{
+            if_(_valid->read(2u)!=0u,[&]{
                 for(auto k:dynamic_range(_scene.direct_count)){
                     UInt i=k*3u;
                     auto source=_params->read(i).xyz(),sn=_params->read(i+1u).xyz();
@@ -313,7 +304,7 @@ namespace research
                     auto l=d/sqrt(max(d2,1e-12f));
                     Float c=max(dot(n,l),0.f),e=abs(dot(sn,-l));
                     if_((d2>bias()*bias())&(c>0.f)&(dot(gn,l)>0.f)&(e>0.f),[&]{
-                        incoming+=emit*flux.xyz()*(c*e*source_visibility(source,p,gn,k)/
+                        incoming+=flux.xyz()*(c*e*source_visibility(source,p,gn,k)/
                             (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
                     });
                 }

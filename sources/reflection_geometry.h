@@ -1,75 +1,46 @@
 #pragma once
 
-// Capture triangle IDs, radial depth and normals with the radiance cubemap.
-// A probe supplies a candidate; the scene BVH proves closest-hit visibility.
+// A static triangle-ID cubemap provides a parallax candidate.
+// Exact scene traversal proves closest-hit visibility.
 namespace research
 {
     class ReflectionGeometry
     {
         using U=uint32_t;
         static constexpr U SIDE=probes::SIDE;
-        static constexpr U BASE=6u*SIDE*SIDE,COUNT=probes::COUNT;
+        static constexpr U BASE=6u*SIDE*SIDE;
         static constexpr U INVALID=probes::INVALID;
         const GpuScene &_scene;
-        lcompute::Buffer<float> _radial,_radial_scratch;
-        lcompute::Buffer<U> _ids,_ids_scratch,_normals,_normals_scratch;
-        lcompute::Shader1D<U> _publish_geometry;
-
-        static lcompute::UInt pack(lcompute::Float3 n)
-        {
-            using namespace lcompute;
-            auto q=clamp(n*.5f+.5f,make_float3(0.f),make_float3(1.f))*1023.f+.5f;
-            return cast<U>(q.x)|(cast<U>(q.y)<<10u)|(cast<U>(q.z)<<20u);
-        }
-
-        static lcompute::Float3 unpack(lcompute::UInt n)
-        {
-            using namespace lcompute;
-            return normalize(make_float3(cast<float>(n&1023u),cast<float>((n>>10u)&1023u),
-                cast<float>((n>>20u)&1023u))*(2.f/1023.f)-1.f);
-        }
+        lcompute::Buffer<U> _ids;
+        lcompute::Shader1D<U> _capture;
 
     public:
         explicit ReflectionGeometry(const GpuScene &scene):_scene(scene){}
 
-        void init(lcompute::Device &gpu)
-        {
-            using namespace lcompute;using namespace probes;
-            _radial=gpu.create_buffer<float>(COUNT*BASE);_radial_scratch=gpu.create_buffer<float>(BASE);
-            _ids=gpu.create_buffer<U>(COUNT*BASE);_ids_scratch=gpu.create_buffer<U>(BASE);
-            _normals=gpu.create_buffer<U>(COUNT*BASE);_normals_scratch=gpu.create_buffer<U>(BASE);
-            _publish_geometry=gpu.compile<1>([&](UInt slot){
-                UInt i=dispatch_id().x,j=slot*BASE+i;
-                _ids->write(j,_ids_scratch->read(i));_normals->write(j,_normals_scratch->read(i));
-                _radial->write(j,_radial_scratch->read(i));
-            });
-        }
-
-        void capture(lcompute::UInt i,lcompute::UInt id,lcompute::Float t,lcompute::Float3 d)
+        void init(lcompute::Device &gpu,const lcompute::Image<U> &visibility)
         {
             using namespace lcompute;
-            UInt n=0u;
-            if_(id!=INVALID,[&]{
-                Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
-                    _scene.field(id,2u).xyz()));
-                if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-                n=pack(gn);
+            _ids=gpu.create_buffer<U>(BASE);
+            _capture=gpu.compile<1>([&,visibility=&visibility](UInt face){
+                UInt i=dispatch_id().x;
+                auto q=(*visibility)->read(make_uint2(i%SIDE,i/SIDE));
+                Float t=as<float>(q.y);
+                Bool valid=(q.x<_scene.triangle_count)&finite_scalar(t)&(t>0.f)&(t<1e29f);
+                _ids->write(face*SIDE*SIDE+i,ite(valid,q.x,INVALID));
             });
-            _ids_scratch->write(i,id);_normals_scratch->write(i,n);
-            _radial_scratch->write(i,ite(id!=INVALID,t,1e30f));
         }
 
-        void publish(lcompute::Stream &stream,U slot)
+        void capture(lcompute::Stream &stream,U face)
         {
-            stream<<_publish_geometry(slot).dispatch(BASE);
+            stream<<_capture(face).dispatch(SIDE*SIDE);
         }
 
-        lcompute::UInt hint(lcompute::UInt slot,lcompute::Float3 d)
+        lcompute::UInt hint(lcompute::Float3 d)
         {
             using namespace lcompute;using namespace probes;
             auto [face,uv]=coordinates(d);
             auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
-            return _ids->read(slot*BASE+face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
+            return _ids->read(face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
         }
 
         // Closest-hit query on the existing scene BVH. A captured triangle
@@ -215,23 +186,5 @@ namespace research
             return std::pair{best,hit};
         }
 
-        lcompute::Float3 debug(lcompute::UInt slot,lcompute::Float3 d,lcompute::UInt mode)
-        {
-            using namespace lcompute;using namespace probes;
-            auto [face,uv]=coordinates(d);
-            auto pixel=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
-            UInt i=slot*BASE+face*SIDE*SIDE+cast<U>(pixel.y)*SIDE+cast<U>(pixel.x);
-            UInt id=_ids->read(i);
-            Float3 rgb=make_float3(0.f);
-            if_(id!=INVALID,[&]{
-                if_(mode==10u,[&]{rgb=make_float3(1.f/(1.f+_radial->read(i)));});
-                if_(mode==11u,[&]{rgb=unpack(_normals->read(i))*.5f+.5f;});
-                if_(mode==12u,[&]{
-                    UInt h=id*0x9e3779b9u+0x85ebca6bu;h^=h>>16u;h*=0x7feb352du;h^=h>>15u;
-                    rgb=make_float3(cast<float>(h&255u),cast<float>((h>>8u)&255u),cast<float>((h>>16u)&255u))/255.f;
-                });
-            });
-            return rgb;
-        }
     };
 }

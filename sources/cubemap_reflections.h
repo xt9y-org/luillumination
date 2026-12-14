@@ -11,20 +11,8 @@ namespace research
     {
         using namespace lcompute;
         static constexpr uint32_t SIDE = 256u;
-        static constexpr uint32_t COUNT = 4u;
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
-
-        static auto direction(UInt face, Float u, Float v)
-        {
-            Float3 d = make_float3(1.f, -v, -u);
-            if_(face == 1u, [&] { d = make_float3(-1.f, -v, u); });
-            if_(face == 2u, [&] { d = make_float3(u, 1.f, v); });
-            if_(face == 3u, [&] { d = make_float3(u, -1.f, -v); });
-            if_(face == 4u, [&] { d = make_float3(u, -v, 1.f); });
-            if_(face == 5u, [&] { d = make_float3(-u, -v, -1.f); });
-            return normalize(d);
-        }
 
         static auto coordinates(Float3 d)
         {
@@ -47,47 +35,6 @@ namespace research
             return std::pair{f, uv};
         }
 
-        static auto offset(UInt side, UInt width)
-        {
-            return 8u * (side * side - width * width);
-        }
-
-        // Remap taps crossing a face edge onto the adjacent face.
-        static auto tap(const Buffer<luisa::float4> &atlas, UInt base, UInt side, UInt width,
-            UInt face, Int x, Int y)
-        {
-            UInt f = face;
-            Int ix = x, iy = y;
-            if_((x < 0) | (y < 0) | (x >= cast<int>(width)) | (y >= cast<int>(width)), [&] {
-                Float u = (cast<float>(x) + .5f) * 2.f / cast<float>(width) - 1.f;
-                Float v = (cast<float>(y) + .5f) * 2.f / cast<float>(width) - 1.f;
-                auto [nf, uv] = coordinates(direction(face, u, v));
-                f = nf;
-                ix = cast<int>(floor((uv.x * .5f + .5f) * cast<float>(width)));
-                iy = cast<int>(floor((uv.y * .5f + .5f) * cast<float>(width)));
-            });
-            UInt cx = cast<uint32_t>(clamp(ix, 0, cast<int>(width) - 1));
-            UInt cy = cast<uint32_t>(clamp(iy, 0, cast<int>(width) - 1));
-            return atlas->read(base + offset(side, width) + f * width * width + cy * width + cx);
-        }
-
-        static auto sample(const Buffer<luisa::float4> &atlas, UInt base, UInt side, UInt width,
-            Float3 d)
-        {
-            auto [face, uv] = coordinates(d);
-            Float2 p = (uv * .5f + .5f) * cast<float>(width) - .5f;
-            Int x = cast<int>(floor(p.x)), y = cast<int>(floor(p.y));
-            Float2 t = p - floor(p);
-            Float4 result = make_float4(0.f);
-            for (uint32_t k = 0; k < 4u; ++k)
-            {
-                Float4 a = tap(atlas, base, side, width, face, x + int(k & 1u), y + int(k >> 1u));
-                Float w = (k & 1u ? t.x : 1.f - t.x) * (k & 2u ? t.y : 1.f - t.y);
-                result += a * w;
-            }
-            return result;
-        }
-
         static auto radical_inverse(UInt bits)
         {
             bits = (bits << 16u) | (bits >> 16u);
@@ -98,59 +45,11 @@ namespace research
             return cast<float>(bits) * 2.3283064365386963e-10f;
         }
 
-        static auto ggx(Float3 n, Float roughness, Float u, Float v)
-        {
-            Float a = max(roughness * roughness, .001f);
-            Float cos_theta = sqrt((1.f - v) / max(1.f + (a * a - 1.f) * v, 1e-6f));
-            Float sin_theta = sqrt(max(1.f - cos_theta * cos_theta, 0.f));
-            Float3 axis = make_float3(0.f, 1.f, 0.f);
-            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-            auto x = normalize(cross(axis, n));
-            auto y = cross(n, x);
-            return normalize(x * (cos(2.f * PI * u) * sin_theta) +
-                y * (sin(2.f * PI * u) * sin_theta) + n * cos_theta);
-        }
-
-        // Heitz visible-normal GGX sampling, in the actual shading frame.
-        static Float3 ggx_visible(Float3 n,Float3 v,Float rough,Float u,Float w)
-        {
-            Float alpha=max(rough*rough,1e-4f);
-            Float3 axis=make_float3(0.f,1.f,0.f);
-            if_(abs(n.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
-            auto x=normalize(cross(axis,n)),y=cross(n,x);
-            auto vh=normalize(make_float3(alpha*dot(v,x),alpha*dot(v,y),max(dot(v,n),1e-5f)));
-            Float lensq=vh.x*vh.x+vh.y*vh.y;
-            Float3 t1=make_float3(1.f,0.f,0.f);
-            if_(lensq>1e-10f,[&]{t1=make_float3(-vh.y,vh.x,0.f)/sqrt(lensq);});
-            auto t2=cross(vh,t1);
-            Float radius=sqrt(u),phi=2.f*PI*w;
-            Float a=radius*cos(phi),b=radius*sin(phi),blend=.5f*(1.f+vh.z);
-            b=(1.f-blend)*sqrt(max(1.f-a*a,0.f))+blend*b;
-            auto nh=a*t1+b*t2+sqrt(max(1.f-a*a-b*b,0.f))*vh;
-            auto h=normalize(make_float3(alpha*nh.x,alpha*nh.y,max(nh.z,0.f)));
-            return normalize(h.x*x+h.y*y+h.z*n);
-        }
-
-        static Float smith_lambda(Float cosine,Float alpha)
-        {
-            Float c=max(cosine,1e-5f);
-            return .5f*(sqrt(1.f+alpha*alpha*max(1.f-c*c,0.f)/(c*c))-1.f);
-        }
-
         static Float3 fresnel(Float3 f0,Float cosine)
         {
             Float x=1.f-clamp(cosine,0.f,1.f),x2=x*x;
             return f0+(1.f-f0)*(x2*x2*x);
         }
-
-        // f*cos/pdf for GGX visible-normal sampling with correlated Smith G2.
-        static Float3 visible_weight(Float3 n,Float3 v,Float3 l,Float3 h,Float rough,Float3 f0)
-        {
-            Float a=max(rough*rough,1e-4f);
-            Float lv=smith_lambda(dot(n,v),a),ll=smith_lambda(dot(n,l),a);
-            return fresnel(f0,dot(v,h))*((1.f+lv)/(1.f+lv+ll));
-        }
-
 
         static auto normal(const GpuScene &scene, UInt id, Float3 dir, Float3 p)
         {
@@ -189,64 +88,32 @@ namespace research
     class CubemapReflections final : public Experiment
     {
     private:
-        using F4 = luisa::float4;
-        using F3 = luisa::float3;
-        using U = uint32_t;
-        using Image = lcompute::Image<float>;
-        using B4 = lcompute::Buffer<F4>;
-        using S1 = lcompute::Shader1D<>;
-        using CaptureShader = lcompute::Shader1D<U, F3, U>;
-        using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, U, U, float, U, U, U>;
-        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,float,float,U,U,float,U,U>;
+        using F3=luisa::float3;
+        using U=uint32_t;
+        using Image=lcompute::Image<float>;
+        using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,float,U>;
+        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,float,U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         DirectLighting _lighting;
         ReflectionGeometry _reflection_geometry;
-        B4 _atlas, _scratch, _metadata, _lut;
-        lcompute::Buffer<U> _mesh_probes;
-        lcompute::Shader1D<U, U, U> _assign;
-        S1 _clear, _build_lut;
-        lcompute::Shader1D<U> _publish;
-        lcompute::Shader1D<U, F3, F3, F3> _publish_meta;
-        lcompute::Shader1D<U, F3, F3> _box;
-        lcompute::Shader1D<U> _remove;
-        CaptureShader _raster_capture;
         MainShader _raster;
         TraceShader _trace_raster;
         lcompute::Buffer<luisa::uint2> _reflection_hits;
-        static constexpr U MAX_RAYS=4u;
-        lcompute::Image<uint32_t> _primary_visibility, _cube_visibility;
-        lcompute::DepthBuffer _primary_depth, _cube_depth, _shadow_depth;
-        lcompute::Image<U> _shadow_visibility,_sun_visibility;
-        lcompute::DepthBuffer _sun_depth;
+        lcompute::Image<U> _primary_visibility,_cube_visibility,_shadow_visibility,_sun_visibility;
+        lcompute::DepthBuffer _primary_depth,_cube_depth,_shadow_depth,_sun_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
-
-        struct Probe {
-            F3 origin{}, lo{}, hi{};
-            bool ready = false;
-        };
-        std::array<Probe, probes::COUNT> _probes{};
-        Probe _pending{};
-        U _active = 0u, _face = 0u;
-        U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
-        bool _initialized = false, _baking = false;
-        float _capture_env = .025f;
-        uint64_t _capture_lighting_revision=~uint64_t(0);
-        bool _capture_materials = false;
-        std::array<bool,probes::COUNT> _refresh{},_published{};
-        std::array<double,4> _stage_ms{};
+        U _face=0u;
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
-        lcompute::Float3 box_direction(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 r)
+        lcompute::Float3 box_direction(lcompute::Float3 origin,lcompute::Float3 p,lcompute::Float3 r)
         {
             using namespace lcompute;
             using namespace probes;
-            auto origin = _metadata->read(slot * 3u).xyz();
-            auto lo = _metadata->read(slot * 3u + 1u).xyz();
-            auto hi = _metadata->read(slot * 3u + 2u).xyz();
+            auto lo=make_float3(_scene.scene_min.x-.001f,_scene.scene_min.y-.001f,_scene.scene_min.z-.001f);
+            auto hi=make_float3(_scene.scene_max.x+.001f,_scene.scene_max.y+.001f,_scene.scene_max.z+.001f);
             Float3 d = r;
             {
                 // Slab intersection also handles the small influence margin
@@ -272,61 +139,6 @@ namespace research
             return d;
         }
 
-        struct Reflection {lcompute::Float3 radiance; lcompute::UInt coverage;};
-
-        void compile()
-        {
-            using namespace lcompute;
-            using namespace probes;
-            _assign = _gpu.compile<1>([&](UInt slot, UInt mesh, UInt all_meshes) {
-                UInt target = ite(all_meshes != 0u, dispatch_id().x, mesh);
-                _mesh_probes->write(target, slot);
-            });
-            _clear = _gpu.compile<1>([&] {
-                _metadata->write(dispatch_id().x * 3u, make_float4(0.f));
-            });
-            _build_lut = _gpu.compile<1>([&] {
-                UInt i = dispatch_id().x;
-                Float nv = (cast<float>(i % 64u) + .5f) / 64.f;
-                Float rough = (cast<float>(i / 64u) + .5f) / 64.f;
-                Float3 n = make_float3(0.f, 0.f, 1.f);
-                Float3 v = make_float3(sqrt(max(1.f - nv * nv, 0.f)), 0.f, nv);
-                Float a = 0.f, b = 0.f;
-                for (auto j : dynamic_range(128u))
-                {
-                    auto h = ggx(n, rough, (cast<float>(j) + .5f) / 128.f, radical_inverse(j));
-                    auto l = 2.f * dot(v, h) * h - v;
-                    Float nl = max(l.z, 0.f), nh = max(h.z, 1e-5f), vh = max(dot(v, h), 0.f);
-                    if_(nl > 0.f, [&] {
-                        Float alpha=max(rough*rough,1e-4f);
-                        Float g=1.f/(1.f+smith_lambda(nv,alpha)+smith_lambda(nl,alpha));
-                        Float vis = g * vh / max(nh * nv, 1e-5f);
-                        Float fc = pow(1.f - vh, 5.f);
-                        a += (1.f - fc) * vis;
-                        b += fc * vis;
-                    });
-                }
-                _lut->write(i, make_float4(a / 128.f, b / 128.f, 0.f, 0.f));
-            });
-
-            _publish = _gpu.compile<1>([&](UInt slot) {
-                UInt i = dispatch_id().x;
-                _atlas->write(slot * 6u*SIDE*SIDE + i, _scratch->read(i));
-            });
-            _publish_meta = _gpu.compile<1>([&](UInt slot, Float3 origin, Float3 lo, Float3 hi) {
-                _metadata->write(slot * 3u + 1u, make_float4(lo, 0.f));
-                _metadata->write(slot * 3u + 2u, make_float4(hi, 0.f));
-                _metadata->write(slot * 3u, make_float4(origin, 1.f));
-            });
-            _box = _gpu.compile<1>([&](UInt slot, Float3 lo, Float3 hi) {
-                _metadata->write(slot * 3u + 1u, make_float4(lo, 0.f));
-                _metadata->write(slot * 3u + 2u, make_float4(hi, 0.f));
-            });
-            _remove = _gpu.compile<1>([&](UInt slot) {
-                _metadata->write(slot * 3u, make_float4(0.f));
-            });
-        }
-
         // Same unlit hash palette as the Nanite preview, using stable source
         // mesh IDs instead of transient cluster IDs. No lighting terms.
         auto geometry_color(lcompute::UInt id, lcompute::Float3 p, lcompute::UInt materials)
@@ -342,14 +154,6 @@ namespace research
             return rgb;
         }
 
-        lcompute::UInt material_hash(lcompute::UInt id)
-        {
-            using namespace lcompute;
-            UInt h=_scene.mesh(id)*0x9e3779b9u+0x85ebca6bu;
-            h^=h>>16u;h*=0x7feb352du;h^=h>>15u;
-            return h;
-        }
-
         // Exact hit shading is deliberately nonrecursive: the hit receives
         // the same direct light as a cubemap capture, never another reflection
         // or a diffuse bounce. This also covers surfaces invisible to all probes.
@@ -363,27 +167,10 @@ namespace research
                 Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
                     _scene.field(id,2u).xyz()));
                 if_(dot(gn,ray)>0.f,[&]{gn=-gn;});
-                result*=_lighting.irradiance(id,p,n,gn,UInt(0u));
+                result*=_lighting.irradiance(id,p,n,gn);
             }
-            return safe_radiance(result+_lighting.emission(_scene.field(id,4u).xyz()),
+            return safe_radiance(result+_scene.field(id,4u).xyz(),
                 make_float3(0.f));
-        }
-
-        struct SurfaceParameters {lcompute::Float rough,reflectivity,metallic;};
-        SurfaceParameters surface_parameters(lcompute::UInt id,lcompute::UInt materials,
-            lcompute::Float roughness,lcompute::Float mirror,lcompute::UInt override_roughness,
-            lcompute::UInt override_reflectivity)
-        {
-            using namespace lcompute;
-            UInt h=material_hash(id);
-            Float random_rough=.05f+.9f*cast<float>(h&255u)/255.f;
-            Float random_mirror=.05f+.9f*cast<float>((h>>8u)&255u)/255.f;
-            Float metal=clamp(_scene.field(id,3u).w,0.f,1.f);
-            Float rough=clamp(ite(override_roughness!=0u,roughness,
-                ite(materials!=0u,_scene.field(id,4u).w,random_rough)),0.f,1.f);
-            Float reflectivity=clamp(ite(override_reflectivity!=0u,mirror,
-                ite(materials!=0u,.04f+.96f*metal,random_mirror)),0.f,1.f);
-            return {rough,reflectivity,ite((override_reflectivity==0u)&(materials!=0u),metal,0.f)};
         }
 
         static lcompute::Float3 reflection_normal(lcompute::Float3 n,lcompute::Float3 gn,lcompute::Float3 d)
@@ -393,24 +180,12 @@ namespace research
             return ite((dot(n,-d)<=1e-5f)|(dot(r,gn)<=0.f),gn,n);
         }
 
-        static lcompute::Float3 reflection_sample(lcompute::Float3 n,lcompute::Float3 v,
-            lcompute::Float rough,lcompute::UInt k,lcompute::UInt samples)
-        {
-            using namespace lcompute;using namespace probes;
-            Float3 h=n;
-            if_(samples>1u,[&]{h=ggx_visible(n,v,rough,(cast<float>(k)+.5f)/cast<float>(samples),
-                radical_inverse(k));});
-            return h;
-        }
-
         auto trace_sample(lcompute::UInt triangle,lcompute::Float3 p,lcompute::Float3 origin,
-            lcompute::Float3 l,lcompute::UInt assigned)
+            lcompute::Float3 l,lcompute::Float3 probe,lcompute::UInt ready)
         {
             using namespace lcompute;using namespace probes;
             UInt candidate=INVALID;
-            if_(_metadata->read(assigned*3u).w>.5f,[&]{
-                candidate=_reflection_geometry.hint(assigned,box_direction(assigned,p,l));
-            });
+            if_(ready!=0u,[&]{candidate=_reflection_geometry.hint(box_direction(probe,p,l));});
             return _reflection_geometry.trace_exact(triangle,candidate,origin,l);
         }
 
@@ -429,9 +204,8 @@ namespace research
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace probes;
-            return _gpu.compile<2>([&](Float3 eye,Float3 forward,Float3 right,Float3 up,
-                Float tan_fov,Float mirror,UInt mode,UInt materials,Float roughness,
-                UInt override_roughness,UInt override_reflectivity){
+            return _gpu.compile<2>([&](Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
+                Float tan_fov,UInt ready){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 UInt pixel=xy.y*size.x+xy.x;
                 auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
@@ -439,108 +213,21 @@ namespace research
                 auto d=normalize(forward+tan_fov*((2.f*uv.x-1.f)*cast<float>(size.x)/cast<float>(size.y)*right+
                     (1.f-2.f*uv.y)*up));
                 auto [t,id]=primary_hit(xy,d,forward);
+                UInt hit=INVALID;Float dist=1e30f;
                 if_(id!=INVALID,[&]{
-                    auto surface=surface_parameters(id,materials,roughness,mirror,override_roughness,override_reflectivity);
-                    if_((surface.reflectivity>0.f)|(mode==1u)|(mode==9u),[&]{
-                        auto p=eye+d*t;
-                        Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
-                            _scene.field(id,2u).xyz()));
-                        if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-                        auto n=reflection_normal(normal(_scene,id,d,p),gn,d);
-                        Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                        auto origin=p+gn*epsilon;
-                        UInt mesh=min(_scene.mesh(id),std::max(_scene.mesh_count,1u)-1u);
-                        UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
-                        UInt samples=ite(surface.rough<=1e-4f,1u,MAX_RAYS);
-                        for(auto k:dynamic_range(samples)){
-                            auto h=reflection_sample(n,-d,surface.rough,k,samples);
-                            auto l=normalize(2.f*dot(-d,h)*h+d);
-                            UInt hit=INVALID;Float dist=1e30f;
-                            if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                                auto result=trace_sample(id,p,origin,l,assigned);
-                                dist=result.first;hit=result.second;
-                            });
-                            _reflection_hits->write(pixel*MAX_RAYS+k,make_uint2(hit,as<U>(dist)));
-                        }
+                    auto p=eye+d*t;
+                    Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
+                    if_(dot(gn,d)>0.f,[&]{gn=-gn;});
+                    auto n=reflection_normal(normal(_scene,id,d,p),gn,d);
+                    auto l=normalize(2.f*dot(-d,n)*n+d);
+                    if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                        Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                        auto result=trace_sample(id,p,p+gn*eps,l,probe,ready);
+                        dist=result.first;hit=result.second;
                     });
                 });
+                _reflection_hits->write(pixel,make_uint2(hit,as<U>(dist)));
             });
-        }
-
-        // Exact receiver-space specular integration. A mirror needs one
-        // query; rough materials use a fixed Hammersley VNDF quadrature.
-        // No blend between mirror and blurred probe, or roughness remapping.
-        Reflection exact_reflection(lcompute::Float3 p,
-            lcompute::Float3 gn,lcompute::Float3 n,lcompute::Float3 v,
-            lcompute::Float roughness,lcompute::Float3 f0,
-            lcompute::Float3 environment,lcompute::UInt materials,lcompute::UInt pixel)
-        {
-            using namespace lcompute;using namespace probes;
-            Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-            Float3 origin=p+gn*epsilon;
-            Float3 rgb=make_float3(0.f);
-            UInt coverage=4u;
-            UInt samples=ite(roughness<=1e-4f,1u,MAX_RAYS);
-            for(auto k:dynamic_range(samples)){
-                auto h=reflection_sample(n,v,roughness,k,samples);
-                auto l=normalize(2.f*dot(v,h)*h-v);
-                Float3 weight=ite(samples==1u,fresnel(f0,dot(n,v)),visible_weight(n,v,l,h,roughness,f0));
-                if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                    auto q=_reflection_hits->read(pixel*MAX_RAYS+k);
-                    UInt id=q.x;Float distance=as<float>(q.y);
-                    Float3 value=environment;
-                    if_(id!=INVALID,[&]{
-                        value=hit_radiance(id,origin+l*distance,l,materials);
-                        coverage=5u;
-                    });
-                    rgb+=value*weight;
-                });
-            }
-            // Rejected samples contribute zero, rather than renormalizing
-            // the surviving rays and artificially increasing reflectance.
-            return {rgb/cast<float>(samples),coverage};
-        }
-
-        auto shade(lcompute::UInt triangle, lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
-            lcompute::Float3 color, lcompute::Float3 direct, lcompute::Float3 emission, lcompute::Float3 environment,
-            lcompute::Float mirror, lcompute::Float rough,lcompute::Float metallic, lcompute::UInt mode,
-            lcompute::UInt materials,lcompute::UInt pixel)
-        {
-            using namespace lcompute;
-            Float3 gn=normalize(cross(_scene.field(triangle,1u).xyz(),
-                _scene.field(triangle,2u).xyz()));
-            if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-            n=reflection_normal(n,gn,d);
-            Float3 f0=clamp(ite(metallic>0.f,make_float3(.04f)*(1.f-metallic)+color*metallic,make_float3(mirror)),
-                make_float3(0.f),make_float3(1.f));
-            // An explicit reflectivity override is supplied as metallic=0.
-            auto reflection=exact_reflection(p,gn,n,-d,rough,f0,environment,materials,pixel);
-            auto reflected=reflection.radiance;auto coverage=reflection.coverage;
-            Float nv = clamp(dot(n, -d), 0.f, 1.f);
-            // The split-sum lookup is a continuous 2D function of NdotV
-            // and perceptual roughness. Bilinear filtering avoids banding.
-            Float2 texel = clamp(make_float2(nv, rough) * 64.f - .5f,
-                make_float2(0.f), make_float2(63.f));
-            Float2 cell = floor(texel), frac = texel - cell;
-            UInt x = cast<U>(cell.x), y = cast<U>(cell.y);
-            UInt x1 = min(x + 1u, 63u), y1 = min(y + 1u, 63u);
-            auto a = _lut->read(y * 64u + x);
-            auto b = _lut->read(y * 64u + x1);
-            auto c = _lut->read(y1 * 64u + x);
-            auto e = _lut->read(y1 * 64u + x1);
-            auto low = a + (b - a) * frac.x;
-            auto high = c + (e - c) * frac.x;
-            auto lut = low + (high - low) * frac.y;
-            Float3 directional_albedo=clamp(f0*lut.x+lut.y,make_float3(0.f),make_float3(1.f));
-            if_(rough<=1e-4f,[&]{directional_albedo=probes::fresnel(f0,nv);});
-            // Exact VNDF samples already include F*G/pdf; applying the LUT
-            // again would double count the BRDF. It only partitions diffuse energy.
-            auto specular=reflected;
-            auto rgb=emission+direct*(1.f-metallic)*(1.f-directional_albedo)+specular;
-            Float3 debug=make_float3(.3f);
-            if_(coverage==4u,[&]{debug=make_float3(.05f,.55f,.95f);});
-            if_(coverage==5u,[&]{debug=make_float3(.65f,.2f,.95f);});
-            return safe_radiance(ite(mode==9u,debug,ite(mode==1u,specular,rgb)),color);
         }
 
         struct RasterCamera {
@@ -673,72 +360,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
         // Validate attachment IDs and reconstruct distance from the actual
         // triangle plane. Depth from the attachment is only a consistency check.
-        auto resolved_hit(lcompute::UInt id, lcompute::Float stored,
-            lcompute::Float3 origin, lcompute::Float3 dir)
-        {
-            using namespace lcompute;
-            using namespace probes;
-            UInt result = INVALID;
-            Float distance = 1e30f;
-            if_((id < U(_scene.triangle_count)) & finite_scalar(stored) & (stored > 0.f), [&] {
-                auto a = _scene.field(id,0u).xyz();
-                auto e1 = _scene.field(id,1u).xyz();
-                auto e2 = _scene.field(id,2u).xyz();
-                auto q = cross(dir, e2);
-                Float det = dot(e1, q);
-                if_(abs(det) > 1e-20f, [&] {
-                    auto delta = origin - a;
-                    auto cross_delta = cross(delta, e1);
-                    Float u = dot(delta, q) / det;
-                    Float v = dot(dir, cross_delta) / det;
-                    Float t = dot(e2, cross_delta) / det;
-                    Float tolerance = max(1e-4f, abs(stored) * .002f);
-                    if_((u >= -.002f) & (v >= -.002f) & (u + v <= 1.002f) &
-                        (t > 0.f) & finite_scalar(t) & (abs(t - stored) <= tolerance), [&] {
-                        result = id; distance = t;
-                    });
-                });
-            });
-            // The raster owns visibility; never trace a secondary BVH
-            // ray for a quantized attachment at a triangle edge.
-            if_((result==INVALID)&(id<U(_scene.triangle_count))&
-                finite_scalar(stored)&(stored>0.f)&(stored<1e29f),[&]{
-                result=id;distance=stored;
-            });
-            return std::pair{distance, result};
-        }
-
-        CaptureShader make_capture()
-        {
-            using namespace lcompute;
-            using namespace probes;
-            return _gpu.compile<1>([&](UInt face, Float3 center, UInt materials) {
-                UInt i = dispatch_id().x;
-                UInt2 xy = make_uint2(i % SIDE, i / SIDE);
-                Float u = (cast<float>(xy.x) + .5f) * (2.f / float(SIDE)) - 1.f;
-                Float v = (cast<float>(xy.y) + .5f) * (2.f / float(SIDE)) - 1.f;
-                auto d = direction(face, u, v);
-                auto q=_cube_visibility->read(xy);
-                auto exact=resolved_hit(q.x,as<float>(q.y)*sqrt(1.f+u*u+v*v),center,d);
-                auto t=exact.first;auto id=exact.second;
-                Float3 rgb = _lighting.environment();
-                if_(id != INVALID, [&] {
-                    auto p = center + t * d;
-                    rgb = geometry_color(id, p, materials);
-                    {
-                        auto gn=probes::normal(_scene,id,d,p);
-                        Float3 geometric=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
-                        if_(dot(geometric,d)>0.f,[&]{geometric=-geometric;});
-                        rgb*= _lighting.irradiance(id,p,gn,geometric,UInt(0u));
-                    }
-                    rgb+=_lighting.emission(_scene.field(id,4u).xyz());
-                });
-                _reflection_geometry.capture(face*SIDE*SIDE+i,id,t,d);
-                _scratch->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
-            });
-        }
-
-        void raster_capture(lcompute::Stream &stream, F3 p, U face, U materials)
+        void raster_capture(lcompute::Stream &stream,F3 p,U face)
         {
             static constexpr float forward[6][3] = {
                 {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
@@ -754,254 +376,82 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             auto u = luisa::make_float3(up[face][0], up[face][1], up[face][2]);
             draw(stream, _cube_visibility, _cube_depth, p, f, r, u,
                 1.f, .0001f, probes::SIDE, probes::SIDE);
-            stream << _raster_capture(face,p,materials).dispatch(probes::SIDE*probes::SIDE);
+            _reflection_geometry.capture(stream,face);
         }
 
         MainShader make_main()
         {
-            using namespace lcompute;
-            using namespace probes;
-            return _gpu.compile<2>([&](ImageFloat output, Float3 eye,
-                Float3 forward, Float3 right, Float3 up, Float tan_fov,
-                Float mirror, UInt mode, UInt materials, Float roughness, UInt selected, UInt override_roughness, UInt override_reflectivity) {
-                auto xy = dispatch_id().xy();
-                auto size = dispatch_size().xy();
-                Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
-                    make_float2(cast<float>(size.x), cast<float>(size.y));
-                Float3 sky=_lighting.environment();
-                Float3 rgb = ite((mode==7u)|(mode==8u)|(mode==9u),make_float3(0.f),sky);
-                if_((mode==3u)|((mode>=10u)&(mode<=12u)), [&] {
-                    // Show the captured radiance cube.
-                    rgb = make_float3(.03f);
-                    if_(_metadata->read(selected * 3u).w > .5f, [&] {
-                        Float2 cell = uv * make_float2(3.f, 2.f);
-                        UInt face = min(cast<U>(cell.x), 2u) + 3u * min(cast<U>(cell.y), 1u);
-                        Float2 q = (cell - floor(cell)) * 2.f - 1.f;
-                        auto d = direction(face, q.x, q.y);
-                        if_(mode>=10u,[&]{rgb=_reflection_geometry.debug(selected,d,mode);}).else_([&]{
-                        rgb=sample(_atlas,selected*6u*SIDE*SIDE,UInt(SIDE),UInt(SIDE),d).xyz();
-                        });
-                    });
-                }).else_([&] {
-                    Float sx = (2.f * uv.x - 1.f) * cast<float>(size.x) / cast<float>(size.y);
-                    Float sy = 1.f - 2.f * uv.y;
-                    auto d = normalize(forward + tan_fov * (sx * right + sy * up));
-                    auto [t,id]=primary_hit(xy,d,forward);
-                    if_(id != INVALID, [&] {
-                        auto p = eye + d * t;
-                        auto n = normal(_scene, id, d,p);
-                        auto albedo = geometry_color(id, p, materials);
-                        auto mat = _scene.field(id,4u);
-                        if_(mode==2u,[&]{rgb=albedo;}).else_([&]{
-                            Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
-                                _scene.field(id,2u).xyz()));
-                            if_(dot(gn,d)>0.f,[&]{gn=-gn;});
-                            if_(mode==5u,[&]{rgb=n*.5f+.5f;}).else_([&]{
-                                auto surface=surface_parameters(id,materials,roughness,mirror,override_roughness,override_reflectivity);
-                                auto rough=surface.rough,reflectivity=surface.reflectivity;
-                                auto emission=_lighting.emission(mat.xyz());
-                                Float3 direct=make_float3(0.f);
-                                if_((mode!=1u)&(mode!=9u),[&]{
-                                    UInt component=ite(mode==6u,1u,ite(mode==7u,2u,ite(mode==8u,3u,0u)));
-                                    direct=albedo*_lighting.irradiance(id,p,n,gn,component);
-                                });
-                                if_((mode==4u)|(mode==6u)|(mode==7u)|(mode==8u),[&]{
-                                    rgb=direct+ite((mode==6u)|(mode==8u),make_float3(0.f),emission);
-                                }).else_([&]{
-                                    if_((reflectivity>0.f)|(mode==1u)|(mode==9u),[&]{
-                                        rgb=shade(id,p,n,d,albedo,direct,emission,sky,
-                                            reflectivity,rough,surface.metallic,mode,materials,xy.y*size.x+xy.x);
-                                    }).else_([&]{rgb=direct+emission;});
-                                });
+            using namespace lcompute;using namespace probes;
+            return _gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 forward,Float3 right,Float3 up,
+                Float tan_fov,Float mirror,UInt materials){
+                auto xy=dispatch_id().xy(),size=dispatch_size().xy();
+                auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
+                    make_float2(cast<float>(size.x),cast<float>(size.y));
+                auto d=normalize(forward+tan_fov*((2.f*uv.x-1.f)*cast<float>(size.x)/cast<float>(size.y)*right+
+                    (1.f-2.f*uv.y)*up));
+                Float3 sky=_lighting.environment(),rgb=sky;
+                auto [t,id]=primary_hit(xy,d,forward);
+                if_(id!=INVALID,[&]{
+                    auto p=eye+d*t;
+                    auto n=normal(_scene,id,d,p);
+                    Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),_scene.field(id,2u).xyz()));
+                    if_(dot(gn,d)>0.f,[&]{gn=-gn;});
+                    auto albedo=geometry_color(id,p,materials);
+                    auto direct=albedo*_lighting.irradiance(id,p,n,gn);
+                    auto emission=_scene.field(id,4u).xyz();
+                    rgb=direct+emission;
+                    if_(mirror>0.f,[&]{
+                        n=reflection_normal(n,gn,d);
+                        auto l=normalize(2.f*dot(-d,n)*n+d);
+                        auto f=fresnel(make_float3(mirror),dot(n,-d));
+                        Float3 reflected=make_float3(0.f);
+                        if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                            auto q=_reflection_hits->read(xy.y*size.x+xy.x);
+                            reflected=sky;
+                            if_(q.x!=INVALID,[&]{
+                                Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                                reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials);
                             });
                         });
+                        rgb=emission+direct*(1.f-f)+reflected*f;
                     });
                 });
-                output.write(xy, make_float4(safe_radiance(rgb, sky), 1.f));
+                output.write(xy,make_float4(safe_radiance(rgb,sky),1.f));
             });
-        }
-
-        void begin(U slot, F3 p, F3 lo, F3 hi, const Frame &frame)
-        {
-            _active = slot;
-            _pending = {p, lo, hi, false};
-            _face = 0u;
-            _capture_env = frame.environment;
-            _capture_lighting_revision=frame.lighting_revision;
-            _capture_materials = frame.material_colors;
-            _baking = true;
-        }
-
-        void update(lcompute::Stream &stream, const Frame &frame)
-        {
-            using namespace probes;
-            U selected = std::min(frame.reflection_slot, COUNT - 1u);
-            F3 lo = frame.box_min, hi = frame.box_max;
-            for (U a = 0u; a < 3u; ++a)
-            {
-                if (!std::isfinite(lo[a]) || !std::isfinite(hi[a])) {
-                    lo = _scene.scene_min; hi = _scene.scene_max; break;
-                }
-                if (lo[a] > hi[a]) std::swap(lo[a], hi[a]);
-                hi[a] = std::max(hi[a], lo[a] + .001f);
-            }
-            if (!_initialized)
-            {
-                stream << _clear().dispatch(COUNT) << _build_lut().dispatch(64u * 64u)
-                    << _assign(0u, 0u, 1u).dispatch(std::max(_scene.mesh_count, 1u));
-                _initialized = true;
-                // One stationary, scene-centred capture. Camera movement never
-                // invalidates it. Additional local captures are explicitly placed.
-                begin(0u, frame.initial_probe, frame.initial_box_min, frame.initial_box_max, frame);
-            }
-            if (frame.remove_serial != _remove_serial)
-            {
-                _remove_serial = frame.remove_serial;
-                if (_baking && _active == selected) _baking = false;
-                _probes[selected].ready = false;_refresh[selected]=false;_published[selected]=false;
-                stream << _remove(selected).dispatch(1u);
-            }
-            if (frame.assignment_serial != _assignment_serial)
-            {
-                _assignment_serial = frame.assignment_serial;
-                U mesh = std::min(frame.mesh_id, std::max(_scene.mesh_count, 1u) - 1u);
-                stream << _assign(selected, mesh, U(frame.assign_all))
-                    .dispatch(frame.assign_all ? std::max(_scene.mesh_count, 1u) : 1u);
-            }
-            if (frame.material_colors!=_capture_materials || frame.environment!=_capture_env ||
-                frame.lighting_revision!=_capture_lighting_revision)
-            {
-                for(U k=0;k<COUNT;++k){
-                    _refresh[k]=_probes[k].ready;
-                    if(_published[k]){stream<<_remove(k).dispatch(1u);_published[k]=false;}
-                }
-                U slot=_baking?_active:selected;
-                auto q=_baking?_pending:_probes[slot];
-                if(!_baking&&!q.ready){slot=0u;q=_probes[0u];}
-                if(q.ready||_baking){
-                    begin(slot,q.origin,q.lo,q.hi,frame);_refresh[slot]=false;
-                }else{
-                    _capture_materials=frame.material_colors;_capture_env=frame.environment;
-                    _capture_lighting_revision=frame.lighting_revision;
-                }
-            }
-            if (frame.rebake_serial != _rebake_serial)
-            {
-                _rebake_serial = frame.rebake_serial;
-                if (_probes[selected].ready){begin(selected, _probes[selected].origin, lo, hi, frame);_refresh[selected]=false;}
-            }
-            if (frame.capture_serial != _capture_serial)
-            {
-                _capture_serial = frame.capture_serial;
-                begin(selected, frame.position, lo, hi, frame);_refresh[selected]=false;
-            }
-            auto &probe = _probes[selected];
-            if (probe.ready)
-            {
-                bool changed = false;
-                for (U a = 0; a < 3u; ++a)
-                    changed |= probe.lo[a] != lo[a] || probe.hi[a] != hi[a];
-                if (changed)
-                {
-                    probe.lo = lo; probe.hi = hi;
-                    stream << _box(selected, lo, hi).dispatch(1u);
-                }
-            }
-            if (_baking && _active == selected) { _pending.lo = lo; _pending.hi = hi; }
-            if(!_baking){
-                for(U k=0;k<COUNT;++k)if(_refresh[k]&&_probes[k].ready){
-                    _refresh[k]=false;auto q=_probes[k];begin(k,q.origin,q.lo,q.hi,frame);break;
-                }
-            }
-            if (!_baking) return;
-            if(!_lighting.ready())return;
-            if (_face < 6u)
-            {
-                raster_capture(stream,_pending.origin,_face,U(_capture_materials));
-                ++_face;
-                return;
-            }
-            _reflection_geometry.publish(stream,_active);
-            stream << _publish(_active).dispatch(6u*SIDE*SIDE)
-                << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
-            _pending.ready = true;
-            _probes[_active] = _pending;
-            _published[_active]=true;
-            _baking = false;
         }
 
     public:
         CubemapReflections(lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
             : _gpu(gpu), _scene(scene), _lighting(scene), _reflection_geometry(scene)
         {
-            using namespace probes;
-            _atlas = gpu.create_buffer<F4>(COUNT*6u*SIDE*SIDE);
-            _scratch = gpu.create_buffer<F4>(6u*SIDE*SIDE);
-            _metadata = gpu.create_buffer<F4>(COUNT * 3u);
-            _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
-            _lut = gpu.create_buffer<F4>(64u * 64u);
-            _reflection_hits=gpu.create_buffer<luisa::uint2>(size_t(resolution.x)*resolution.y*MAX_RAYS);
+            _reflection_hits=gpu.create_buffer<luisa::uint2>(size_t(resolution.x)*resolution.y);
             init_raster(resolution);
             _lighting.init(gpu,_shadow_visibility,_sun_visibility);
-            _reflection_geometry.init(gpu);
-            compile();
-            _raster=make_main();_raster_capture=make_capture();_trace_raster=make_trace();
+            _reflection_geometry.init(gpu,_cube_visibility);
+            _raster=make_main();_trace_raster=make_trace();
         }
 
-        const char *name() const override { return "Direct lighting + parallax reflections"; }
-        U ready_probes() const override
-        {
-            U count = 0u;
-            for (bool published : _published) count += published;
-            return count;
-        }
-        U capacity_probes() const override { return probes::COUNT; }
-        bool baking() const override { return _baking; }
-        std::array<double,4> stage_timings() const override{return _stage_ms;}
-        U ready_shadow_maps() const override{return _lighting.completed();}
-        U total_shadow_maps() const override{return _lighting.total();}
-        U ready_sky_samples() const override{return _lighting.sky_completed();}
-        U total_sky_samples() const override{return _lighting.sky_total();}
-        F3 probe_position(U slot) const override
-        {
-            slot = std::min(slot, probes::COUNT - 1u);
-            return _baking && _active == slot ? _pending.origin : _probes[slot].origin;
-        }
+        const char *name() const override{return "Direct lighting + parallax reflections";}
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
-            using Clock=std::chrono::steady_clock;
-            if(frame.profile)stream.synchronize();
-            auto start=Clock::now();
-            auto stage=[&](U i){
-                if(!frame.profile)return;
-                stream.synchronize();
-                auto end=Clock::now();
-                _stage_ms[i]=std::chrono::duration<double,std::milli>(end-start).count();
-                start=end;
-            };
             _lighting.update(stream,frame,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
                 auto &depth=sun?_sun_depth:_shadow_depth;
                 U side=sun?DirectLighting::SUN_SIDE:DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
             });
-            update(stream, frame);
-            stage(0u);
-            if (frame.reflection_mode != 3u && frame.reflection_mode<10u)
-            {
-                auto size = output.size();
-                draw(stream, _primary_visibility, _primary_depth, frame.position,
-                    frame.forward, frame.right, frame.up, frame.tan_half_fov, .0001f, size.x, size.y);
+            if(_face<6u){
+                raster_capture(stream,frame.initial_probe,_face);
+                ++_face;
             }
-            stage(1u);
-            if(frame.reflection_mode==0u||frame.reflection_mode==1u||frame.reflection_mode==9u)stream<<_trace_raster(frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov,
-                frame.reflectivity,frame.reflection_mode,U(frame.material_colors),frame.reflection_roughness,
-                U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
-            stage(2u);
-            stream << _raster(output,frame.position,frame.forward,frame.right,frame.up,
-                frame.tan_half_fov,frame.reflectivity,frame.reflection_mode,U(frame.material_colors),frame.reflection_roughness,
-                std::min(frame.reflection_slot,probes::COUNT-1u),U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
-            stage(3u);
+            auto size=output.size();
+            draw(stream,_primary_visibility,_primary_depth,frame.position,frame.forward,frame.right,frame.up,
+                frame.tan_half_fov,.0001f,size.x,size.y);
+            if(frame.reflectivity>0.f)
+                stream<<_trace_raster(frame.position,frame.forward,frame.right,frame.up,frame.initial_probe,
+                    frame.tan_half_fov,U(_face==6u)).dispatch(size);
+            stream<<_raster(output,frame.position,frame.forward,frame.right,frame.up,
+                frame.tan_half_fov,frame.reflectivity,U(frame.material_colors)).dispatch(size);
             return true;
         }
     };

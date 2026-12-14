@@ -8,7 +8,6 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <algorithm>
-#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -59,7 +58,6 @@ typedef struct Reference {
     int per_frame = 1;
     int depth = 8;
     bool paused = true;
-    double milliseconds = 0.0;
 
 } Reference;
 
@@ -67,9 +65,8 @@ typedef struct Experiment {
     std::string name;
     std::unique_ptr<research::Experiment> algorithm;
     lcompute::Image<float> image;
-    Shader<lcompute::Image<float>, float, uint32_t> shader;
+    Shader<lcompute::Image<float>, float> shader;
     bool valid = false;
-    double milliseconds = 0.0;
 
 } Experiment;
 
@@ -195,17 +192,14 @@ namespace renderer
 
     static bool SELF_CHECK = false;
     static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
-    static bool RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
-    static int VIEW_MODE=0, MATERIAL_MODE=1, REFLECTION_SLOT=0, REFLECTION_MESH=0;
-    static bool ROUGHNESS_OVERRIDE=true, REFLECTIVITY_OVERRIDE=true, ASSIGN_ALL=false;
-    static float ROUGHNESS=0.f, REFLECTIVITY=.673f;
-    static uint32_t CAPTURE_SERIAL=0u,REMOVE_SERIAL=0u,ASSIGNMENT_SERIAL=0u,REBAKE_SERIAL=0u;
-    static float BOX_MIN[4][3]{},BOX_MAX[4][3]{};
+    static bool RASTER_FRAME=false,CAMERA_HOVERED=false;
+    static int MATERIAL_MODE=1;
+    static float REFLECTIVITY=.673f;
     static luisa::float3 INITIAL_PROBE{};
-    static float EXPOSURE = 0.f, ERROR_GAIN = 2.f, ENVIRONMENT = .3f;
-    static bool SUN_ENABLED=true, SKY_ENABLED=true, EMITTERS_ENABLED=true;
-    static float SUN_COLOR[3]={1.f,1.f,1.f},SKY_COLOR[3]={1.f,1.f,1.f},EMITTER_COLOR[3]={1.f,1.f,1.f};
-    static float SUN_STRENGTH=2.f,EMITTER_STRENGTH=1.f,SUN_AZIMUTH=35.f,SUN_ELEVATION=65.f;
+    static float EXPOSURE=0.f,ERROR_GAIN=2.f,ENVIRONMENT=.3f;
+    static bool SUN_ENABLED=true,SKY_ENABLED=true;
+    static float SUN_COLOR[3]={1.f,1.f,1.f},SKY_COLOR[3]={1.f,1.f,1.f};
+    static float SUN_STRENGTH=2.f,SUN_AZIMUTH=35.f,SUN_ELEVATION=65.f;
     static uint64_t LIGHTING_REVISION=0u;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
@@ -241,102 +235,58 @@ namespace renderer
 
     static void controls()
     {
-        auto display = ImGui::GetIO().DisplaySize;
-        ImGui::SetNextWindowPos({5, 5}, ImGuiCond_Once);
-        ImGui::SetNextWindowSize({350, std::max(200.f, display.y - 10.f)}, ImGuiCond_Once);
-        if (ImGui::Begin("Direct lighting controls"))
+        auto display=ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos({5,5},ImGuiCond_Once);
+        ImGui::SetNextWindowSize({350,std::max(200.f,display.y-10.f)},ImGuiCond_Once);
+        if (ImGui::Begin("Research controls"))
         {
             ImGui::TextWrapped("%s", init::MODEL_PATH);
             ImGui::Text("%u x %u | %.1f FPS",
                 init::RESOLUTION.x, init::RESOLUTION.y, ImGui::GetIO().Framerate);
             ImGui::Text("Triangles: %zu | BVH nodes: %zu", TRIANGLES, NODES);
-            ImGui::TextUnformatted("Direct lighting + filtered reflections | no GI");
-            ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
-            ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
-            bool lighting_changed=false;
-            if(ImGui::CollapsingHeader("Sun",ImGuiTreeNodeFlags_DefaultOpen)){
-                lighting_changed|=ImGui::Checkbox("Enable sun",&SUN_ENABLED);
-                lighting_changed|=ImGui::ColorEdit3("Sun color",SUN_COLOR);
-                lighting_changed|=ImGui::SliderFloat("Sun strength",&SUN_STRENGTH,0.f,20.f);
-                lighting_changed|=ImGui::SliderFloat("Sun azimuth",&SUN_AZIMUTH,0.f,360.f,"%.1f deg");
-                lighting_changed|=ImGui::SliderFloat("Sun elevation",&SUN_ELEVATION,0.f,90.f,"%.1f deg");
-            }
-            if(ImGui::CollapsingHeader("Environment illumination",ImGuiTreeNodeFlags_DefaultOpen)){
-                lighting_changed|=ImGui::Checkbox("Enable environment",&SKY_ENABLED);
-                lighting_changed|=ImGui::ColorEdit3("Environment color",SKY_COLOR);
-                lighting_changed|=ImGui::SliderFloat("Environment strength",&ENVIRONMENT,0.f,4.f);
-            }
-            if(ImGui::CollapsingHeader("Emissive geometry",ImGuiTreeNodeFlags_DefaultOpen)){
-                lighting_changed|=ImGui::Checkbox("Enable emissive geometry",&EMITTERS_ENABLED);
-                lighting_changed|=ImGui::ColorEdit3("Emissive tint",EMITTER_COLOR);
-                lighting_changed|=ImGui::SliderFloat("Emissive strength",&EMITTER_STRENGTH,0.f,20.f);
-            }
+            ImGui::Text("Emitters: %u | GPU geometry: %.1f MiB",
+                GEOMETRY->light_count, GEOMETRY->bytes / 1048576.0);
+            ImGui::Text("Reference: %u SPP | revision %llu",
+                REFERENCE.spp, (unsigned long long)REVISION);
+
+            if (UNSUPPORTED)
+                ImGui::TextWrapped("Warning: %zu triangles use unsupported metallic/transparent materials.", UNSUPPORTED);
+
+            ImGui::Separator();
+            bool lighting_changed=ImGui::Checkbox("Sun",&SUN_ENABLED);
+            lighting_changed|=ImGui::ColorEdit3("Sun color",SUN_COLOR);
+            lighting_changed|=ImGui::SliderFloat("Sun strength",&SUN_STRENGTH,0.f,20.f);
+            lighting_changed|=ImGui::SliderFloat("Sun azimuth",&SUN_AZIMUTH,0.f,360.f);
+            lighting_changed|=ImGui::SliderFloat("Sun elevation",&SUN_ELEVATION,0.f,90.f);
+            lighting_changed|=ImGui::Checkbox("Sky environment",&SKY_ENABLED);
+            lighting_changed|=ImGui::ColorEdit3("Sky color",SKY_COLOR);
+            lighting_changed|=ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f);
             if(lighting_changed){++LIGHTING_REVISION;reset();}
-            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Captured cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0Sun only\0Reflection hit coverage\0Captured radial depth\0Captured geometric normals\0Captured triangle IDs\0");
-            ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random per-mesh materials\0");
-            ImGui::Checkbox("Override roughness",&ROUGHNESS_OVERRIDE);
-            ImGui::SliderFloat("Roughness",&ROUGHNESS,0.f,1.f);
-            ImGui::Checkbox("Override reflectivity",&REFLECTIVITY_OVERRIDE);
-            ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f);
-            if(ImGui::CollapsingHeader("Reflection probes",ImGuiTreeNodeFlags_DefaultOpen)){
-                ImGui::SliderInt("Cubemap slot",&REFLECTION_SLOT,0,3);
-                ImGui::SliderInt("Source mesh ID",&REFLECTION_MESH,0,int(std::max(GEOMETRY->mesh_count,1u)-1u));
-                if(ImGui::Button("Assign mesh to selected cubemap")){ASSIGN_ALL=false;++ASSIGNMENT_SERIAL;}
-                if(ImGui::Button("Assign all meshes")){ASSIGN_ALL=true;++ASSIGNMENT_SERIAL;}
-                ImGui::DragFloat3("Proxy box min",BOX_MIN[REFLECTION_SLOT],.1f);
-                ImGui::DragFloat3("Proxy box max",BOX_MAX[REFLECTION_SLOT],.1f);
-                if(ImGui::Button("Reset proxy to scene bounds")){
-                    for(int a=0;a<3;++a){
-                        BOX_MIN[REFLECTION_SLOT][a]=GEOMETRY->scene_min[a]-.001f;
-                        BOX_MAX[REFLECTION_SLOT][a]=GEOMETRY->scene_max[a]+.001f;
-                    }
-                }
-                if(ImGui::Button("Capture at camera"))++CAPTURE_SERIAL;
-                if(ImGui::Button("Rebake selected cubemap"))++REBAKE_SERIAL;
-                ImGui::SameLine();
-                if(ImGui::Button("Remove cubemap"))++REMOVE_SERIAL;
-            }
-            if(EXPERIMENTS.size()>1){
-                auto &e=*EXPERIMENTS[1]->algorithm;
-                ImGui::Text("Source shadow maps: %u / %u",e.ready_shadow_maps(),e.total_shadow_maps());
-                ImGui::Text("Sky visibility: %u / %u",e.ready_sky_samples(),e.total_sky_samples());
-                ImGui::Text("Reflection cubemaps: %u / %u",e.ready_probes(),e.capacity_probes());
-                auto p=e.probe_position(uint32_t(REFLECTION_SLOT));
-                ImGui::Text("Capture: %.2f %.2f %.2f",p.x,p.y,p.z);
-                if(e.ready_shadow_maps()<e.total_shadow_maps())ImGui::TextUnformatted("Building static source shadow maps");
-                else if(e.ready_sky_samples()<e.total_sky_samples())ImGui::TextUnformatted("Baking direct sky visibility");
-                else if(e.baking())ImGui::TextUnformatted("Capturing reflection cubemap");
-                else ImGui::TextUnformatted("Static lighting and reflections ready");
-            }
-            if (!NANITE_ERROR.empty())
-                ImGui::TextWrapped("Nanite preview: %s", NANITE_ERROR.c_str());
-            ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
-            if (ImGui::CollapsingHeader("Reference tools"))
+            if(ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f))COMPARISON.measured=false;
+            if(ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random materials\0"))COMPARISON.measured=false;
+            ImGui::Separator();
+            ImGui::Checkbox("Show reference",&SHOW_REFERENCE);
+            ImGui::Checkbox("Pause reference", &REFERENCE.paused);
+            if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
             {
-                ImGui::TextWrapped("Original reference: uniform white environment and imported emissive materials. New sun and source tints are not included.");
-                ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
-                ImGui::Checkbox("Pause reference", &REFERENCE.paused);
-                ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
-                ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
-                ImGui::SliderInt("SPP per frame", &REFERENCE.per_frame, 1, 16);
-                ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
-                ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
-                if (ImGui::Button("Reset reference")) reset();
+                CHECK_SPP = 0;
+                EXPERIMENTS[0]->valid = false;
+                COMPARISON.measured = false;
             }
+
+            ImGui::SliderInt("Reference SPP target", &REFERENCE.target, 1, 16384);
+            ImGui::SliderInt("SPP per frame", &REFERENCE.per_frame, 1, 16);
+
+            bool changed = ImGui::SliderInt("Maximum path depth", &REFERENCE.depth, 1, 64);
+            changed |= ImGui::Button("Reset reference and experiment");
+            if (changed) reset();
+
+            ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
+            ImGui::SliderFloat("Error gain", &ERROR_GAIN, .1f, 32.f);
             ImGui::Checkbox("Nanite geometry preview", &SHOW_NANITE);
 
             if (ImGui::SliderFloat("Nanite LOD", &LOD, .5f, 16.f) && init::NANITE && init::NANITE->renderer)
                 nanite_set_lod_pixels(init::NANITE->renderer, LOD);
-
-            ImGui::Checkbox("Isolated stage timings (sync)", &PROFILE);
-            if (PROFILE&&EXPERIMENTS.size()>1){
-                auto t=EXPERIMENTS[1]->algorithm->stage_timings();
-                ImGui::Text("Lighting / capture: %.3f ms",t[0]);
-                ImGui::Text("Primary raster: %.3f ms",t[1]);
-                ImGui::Text("Reflection trace: %.3f ms",t[2]);
-                ImGui::Text("Final shading: %.3f ms",t[3]);
-                if(SHOW_REFERENCE)ImGui::Text("Reference batch: %.3f ms",REFERENCE.milliseconds);
-            }
 
             ImGui::Text("Camera: %.3f %.3f %.3f", CAMERA->pos.x, CAMERA->pos.y, CAMERA->pos.z);
             ImGui::Text("Yaw %.3f | pitch %.3f", CAMERA->yaw, CAMERA->pitch);
@@ -359,59 +309,27 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            MATERIAL_MODE==0,
-            ROUGHNESS_OVERRIDE, REFLECTIVITY_OVERRIDE, ASSIGN_ALL,
-            ROUGHNESS, REFLECTIVITY, uint32_t(VIEW_MODE), uint32_t(REFLECTION_SLOT), uint32_t(REFLECTION_MESH),
-            CAPTURE_SERIAL, REMOVE_SERIAL, ASSIGNMENT_SERIAL, REBAKE_SERIAL,
-            luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0],BOX_MIN[REFLECTION_SLOT][1],BOX_MIN[REFLECTION_SLOT][2]),
-            luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0],BOX_MAX[REFLECTION_SLOT][1],BOX_MAX[REFLECTION_SLOT][2]),
-            INITIAL_PROBE,luisa::make_float3(BOX_MIN[0][0],BOX_MIN[0][1],BOX_MIN[0][2]),
-            luisa::make_float3(BOX_MAX[0][0],BOX_MAX[0][1],BOX_MAX[0][2]),
-            SUN_ENABLED,SKY_ENABLED,EMITTERS_ENABLED,
+            MATERIAL_MODE==0,REFLECTIVITY,INITIAL_PROBE,
+            SUN_ENABLED,SKY_ENABLED,
             luisa::make_float3(SUN_COLOR[0],SUN_COLOR[1],SUN_COLOR[2]),
             luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
-            luisa::make_float3(EMITTER_COLOR[0],EMITTER_COLOR[1],EMITTER_COLOR[2]),
-            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION,PROFILE
+            SUN_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION
         };
     }
 
-    template<typename F>
-    static void timed(double &milliseconds, F function)
-    {
-        if (PROFILE) init::STREAM.synchronize();
-        auto start = std::chrono::steady_clock::now();
-
-        function();
-
-        if (PROFILE)
-        {
-            init::STREAM.synchronize();
-            milliseconds = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - start
-            ).count();
-        }
-    }
-
     static void path_trace(
-        lcompute::Image<float> &image, uint32_t &spp, uint32_t seed, double &milliseconds)
+        lcompute::Image<float> &image, uint32_t &spp, uint32_t seed)
     {
         if (!SHOW_REFERENCE || REFERENCE.paused || spp >= static_cast<uint32_t>(REFERENCE.target))
             return;
 
         auto input = frame(seed);
 
-        timed(milliseconds, [&] {
-            for (int i = 0; i < REFERENCE.per_frame &&
-                spp < static_cast<uint32_t>(REFERENCE.target); ++i)
-            {
-                init::STREAM << init::PATH_SHADER(
-                    image, input.position, input.forward, input.right, input.up,
-                    input.tan_half_fov, spp, input.seed, input.max_depth, input.environment
-                ).dispatch(init::RESOLUTION);
-
-                ++spp;
-            }
-        });
+        for(int i=0;i<REFERENCE.per_frame&&spp<static_cast<uint32_t>(REFERENCE.target);++i){
+            init::STREAM<<init::PATH_SHADER(image,input.position,input.forward,input.right,input.up,
+                input.tan_half_fov,spp,input.seed,input.max_depth,input.environment).dispatch(init::RESOLUTION);
+            ++spp;
+        }
     }
 
     static void luisa()
@@ -441,12 +359,12 @@ namespace renderer
             }
         }
 
-        path_trace(REFERENCE.image, REFERENCE.spp, REFERENCE_SEED, REFERENCE.milliseconds);
+        path_trace(REFERENCE.image, REFERENCE.spp, REFERENCE_SEED);
 
         if (SELF_CHECK)
         {
             auto &check = *EXPERIMENTS[0];
-            path_trace(check.image, CHECK_SPP, CANDIDATE_SEED, check.milliseconds);
+            path_trace(check.image, CHECK_SPP, CANDIDATE_SEED);
             check.valid = CHECK_SPP != 0;
         }
 
@@ -454,13 +372,8 @@ namespace renderer
         {
             auto &experiment = *EXPERIMENTS[i];
 
-            timed(experiment.milliseconds, [&] {
-                auto input = frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u);
-                experiment.valid = experiment.algorithm->render(
-                    init::STREAM, input,
-                    experiment.image
-                );
-            });
+            auto input=frame(CANDIDATE_SEED+uint32_t(i)*0x9e3779b9u);
+            experiment.valid=experiment.algorithm->render(init::STREAM,input,experiment.image);
         }
     }
 
@@ -542,12 +455,10 @@ namespace renderer
             if (opened)
             {
                 if (i == 0) ImGui::Text("%u independent SPP", CHECK_SPP);
-                if (PROFILE) ImGui::Text("CPU+GPU: %.3f ms", experiment.milliseconds);
 
                 if (experiment.valid)
                 {
-                    uint32_t display_mode=uint32_t(VIEW_MODE);
-                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE, display_mode);
+                    init::STREAM << shader.dispatch(experiment.image, EXPOSURE);
                     image(shader);
                 }
                 else ImGui::TextUnformatted("No current output.");
@@ -593,12 +504,7 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            bool matching_sources=(!SUN_ENABLED||SUN_STRENGTH==0.f)&&SKY_ENABLED&&EMITTERS_ENABLED&&
-                EMITTER_STRENGTH==1.f&&SKY_COLOR[0]==1.f&&SKY_COLOR[1]==1.f&&SKY_COLOR[2]==1.f&&
-                EMITTER_COLOR[0]==1.f&&EMITTER_COLOR[1]==1.f&&EMITTER_COLOR[2]==1.f;
-            if (COMPARISON.selected != 0 && (VIEW_MODE != 4 || MATERIAL_MODE!=0 || !matching_sources))
-                ImGui::TextWrapped("For a meaningful reference comparison use direct lighting only, model materials, sun disabled, white environment and original emissive settings. The original reference can still contain indirect bounces.");
-            else if (REFERENCE.spp && experiment.valid)
+            if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
 
@@ -645,10 +551,6 @@ namespace init
             auto &camera = *::renderer::CAMERA;
             auto &geometry = *::renderer::GEOMETRY;
             ::renderer::INITIAL_PROBE=(geometry.scene_min+geometry.scene_max)*.5f;
-            for(int slot=0;slot<4;++slot)for(int a=0;a<3;++a){
-                ::renderer::BOX_MIN[slot][a]=geometry.scene_min[a]-.001f;
-                ::renderer::BOX_MAX[slot][a]=geometry.scene_max[a]+.001f;
-            }
             std::string path = MODEL_PATH;
             std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
                 return char(std::tolower(c));
@@ -709,17 +611,10 @@ namespace init
             experiment->name += "###algorithm" + std::to_string(index);
             experiment->image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
 
-            experiment->shader = shader<lcompute::Image<float>, float, uint32_t>(
-                experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
-                    if (index == 0) { research::display(image, source, exposure); return; }
-                    using namespace lcompute;
-                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u)|(mode==6u)|(mode==7u)|(mode==8u),[&]{research::display(image,source,exposure);}).else_([&]{
-                        auto xy=dispatch_id().xy();
-                        auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
-                        image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
-                    });
-                }
-            );
+            experiment->shader=shader<lcompute::Image<float>,float>(
+                experiment->name.c_str(),[](lcompute::ImageFloat image,lcompute::ImageFloat source,lcompute::Float exposure){
+                    research::display(image,source,exposure);
+                });
 
             ::renderer::EXPERIMENTS.push_back(std::move(experiment));
         }
