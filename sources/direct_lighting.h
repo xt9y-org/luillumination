@@ -25,6 +25,7 @@ namespace research
         U _next=0u,_sky_next=0u,_sun_offset=0u;
         uint64_t _revision=~uint64_t(0);
         bool _initialized=false,_sun_ready=false;
+        bool _need_sun=true,_need_sky=true,_need_emitters=true;
         float _azimuth=-1000.f,_elevation=-1000.f;
         F3 _sun_f{},_sun_r{},_sun_u{};
 
@@ -57,13 +58,13 @@ namespace research
             auto v=p-constant(center())+f*(2.f*radius());
             auto uv=make_float2(dot(v,r),-dot(v,u))/radius();
             auto pixel=(uv*.5f+.5f)*float(SUN_SIDE)-.5f;
-            auto cell=floor(pixel);
+            auto cell=floor(pixel+.5f);
             Float depth=dot(v,f),den=dot(gn,f);
             Float2 slopes=make_float2(0.f);
             if_(abs(den)>.02f,[&]{
                 slopes=make_float2(-dot(gn,r),dot(gn,u))*(2.f*radius()/float(SUN_SIDE))/den;
             });
-            Float value=0.f;
+            Float value=0.f,weights=0.f;
             // Small tent PCF with receiver-plane depth correction.
             for(auto k:dynamic_range(9u)){
                 Int x=cast<int>(cell.x)+cast<int>(k%3u)-1;
@@ -77,13 +78,7 @@ namespace research
                     Float stored=_sun_depth->read(cast<U>(y)*SUN_SIDE+cast<U>(x));
                     visible=ite(depth+dot(delta,slopes)<=stored+bias()*3.f,1.f,0.f);
                 });
-                value+=visible*w;
-            }
-            // Normalization accounts for the nonuniform fractional texel weights.
-            Float weights=0.f;
-            for(auto k:dynamic_range(9u)){
-                auto delta=make_float2(cast<float>(k%3u)-1.f,cast<float>(k/3u)-1.f)-(pixel-cell);
-                weights+=max(0.f,1.5f-abs(delta.x))*max(0.f,1.5f-abs(delta.y));
+                value+=visible*w;weights+=w;
             }
             return value/max(weights,1e-6f);
         }
@@ -153,11 +148,11 @@ namespace research
     public:
         static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u;
         explicit DirectLighting(const GpuScene &scene):_scene(scene){}
-        U total() const{return 1u+6u*_scene.direct_count;}
-        U completed() const{return _next+U(_sun_ready);}
-        U sky_total() const{return _scene.sky_count;}
-        U sky_completed() const{return _sky_next;}
-        bool ready() const{return _initialized&&completed()==total()&&_sky_next==sky_total();}
+        U total() const{return U(_need_sun)+(_need_emitters?6u*_scene.direct_count:0u);}
+        U completed() const{return U(_need_sun&&_sun_ready)+(_need_emitters?_next:0u);}
+        U sky_total() const{return _need_sky?_scene.sky_count:0u;}
+        U sky_completed() const{return _need_sky?_sky_next:0u;}
+        bool ready() const{return _initialized&&completed()==total()&&sky_completed()==sky_total();}
 
         static F3 face_axis(U face,U axis)
         {
@@ -255,6 +250,9 @@ namespace research
         template<typename Draw>
         void update(lcompute::Stream &stream,const Frame &frame,bool raster,Draw draw)
         {
+            _need_sun=frame.sun_enabled&&frame.sun_strength>0.f;
+            _need_sky=frame.sky_enabled&&frame.environment>0.f;
+            _need_emitters=frame.emitters_enabled&&frame.emitter_strength>0.f;
             if(!_initialized){
                 stream<<_params.copy_from(_data.data())<<_mark(0u,0u).dispatch(1u)
                     <<_mark(1u,U(_scene.sky_count==0u)).dispatch(1u)
@@ -275,7 +273,7 @@ namespace research
                     pack(frame.emitter_color*(frame.emitters_enabled?frame.emitter_strength:0.f)),
                     pack(_sun_f),pack(_sun_r),pack(_sun_u)).dispatch(1u);
             }
-            if(!_sun_ready){
+            if(_need_sun&&!_sun_ready){
                 auto eye=center()-_sun_f*(2.f*radius());
                 if(raster){
                     draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
@@ -289,7 +287,7 @@ namespace research
                 if(_sun_ready)stream<<_mark(0u,1u).dispatch(1u);
                 return;
             }
-            if(_next<6u*_scene.direct_count){
+            if(_need_emitters&&_next<6u*_scene.direct_count){
                 U map=_next++,face=map%6u;
                 auto f=face_axis(face,0u),r=face_axis(face,1u),u=face_axis(face,2u);
                 auto eye=_scene.direct[map/6u].position;
@@ -298,7 +296,7 @@ namespace research
                 if(_next==6u*_scene.direct_count)stream<<_mark(2u,1u).dispatch(1u);
                 return;
             }
-            if(_sky_next<_scene.sky_count){
+            if(_need_sky&&_sky_next<_scene.sky_count){
                 U count=std::min(512u,_scene.sky_count-_sky_next);
                 stream<<_bake_sky(_sky_next).dispatch(count);
                 _sky_next+=count;
