@@ -1,8 +1,8 @@
 #pragma once
 
 // Included after the cubemap coordinate helpers. Geometry is captured in
-// exactly the same six passes as radiance; no GI or scene BVH ray is used
-// during reflection lookup.
+// exactly the same six passes as radiance. Probe-only lookup stays ray-free;
+// exact mode optionally validates the nearest surface against the scene BVH.
 namespace research
 {
     class ReflectionGeometry
@@ -302,6 +302,82 @@ namespace research
                 });
             });
             return {best,best_id,best_texel,best_id!=INVALID,(best_id!=INVALID)|(t>=limit)};
+        }
+
+        lcompute::UInt hint(lcompute::UInt slot,lcompute::Float3 d)
+        {
+            using namespace lcompute;using namespace probes;
+            auto [face,uv]=coordinates(d);
+            auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
+            return _ids->read(slot*BASE+face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
+        }
+
+        // Closest-hit query on the existing scene BVH. A captured triangle
+        // is only a distance hint; it never replaces the occlusion query.
+        // Precompute reciprocal direction and watertight ray-space transform
+        // once per ray, instead of dividing at each box / triangle.
+        auto trace_exact(lcompute::UInt receiver,lcompute::UInt candidate_id,
+            lcompute::Float3 origin,lcompute::Float3 direction)
+        {
+            using namespace lcompute;
+            Float best=1e30f;UInt hit=INVALID;
+            Bool3 parallel=abs(direction)<make_float3(1e-20f);
+            Float3 inverse=make_float3(0.f);
+            for(U a=0u;a<3u;++a)if_(!parallel[a],[&]{inverse[a]=1.f/direction[a];});
+            UInt kz=0u;
+            if_(abs(direction.y)>abs(direction.x),[&]{kz=1u;});
+            if_(abs(direction.z)>abs(direction[kz]),[&]{kz=2u;});
+            UInt kx=(kz+1u)%3u,ky=(kx+1u)%3u;
+            if_(direction[kz]<0.f,[&]{UInt q=kx;kx=ky;ky=q;});
+            Float sx=direction[kx]/direction[kz],sy=direction[ky]/direction[kz],sz=1.f/direction[kz];
+            auto project=[&](Float3 p){
+                Float z=p[kz];return make_float3(p[kx]-sx*z,p[ky]-sy*z,z*sz);
+            };
+            auto edge=[](Float a,Float b,Float c,Float d){
+                Float cd=c*d;return fma(a,b,-cd)+fma(-c,d,cd);
+            };
+            auto test=[&](UInt id){
+                if_((id!=receiver)&(id<U(_scene.triangles.size()/5u)),[&]{
+                    auto p=_scene.triangles->read(id*5u).xyz();
+                    auto e1=_scene.triangles->read(id*5u+1u).xyz(),e2=_scene.triangles->read(id*5u+2u).xyz();
+                    auto a=project(p-origin),b=project(p+e1-origin),c=project(p+e2-origin);
+                    Float u=edge(c.x,b.y,c.y,b.x),v=edge(a.x,c.y,a.y,c.x),w=edge(b.x,a.y,b.y,a.x);
+                    Bool mixed=((u<0.f)|(v<0.f)|(w<0.f))&((u>0.f)|(v>0.f)|(w>0.f));
+                    Float det=u+v+w;
+                    if_(!mixed&(det!=0.f),[&]{
+                        Float t=(u*a.z+v*b.z+w*c.z)/det;
+                        if_((t>0.f)&(t<best),[&]{best=t;hit=id;});
+                    });
+                });
+            };
+            if_(candidate_id!=INVALID,[&]{test(candidate_id);});
+            UInt node=0u;
+            loop([&]{
+                if_(node>=_scene.node_count,[&]{break_();});
+                auto lo=_scene.bounds->read(node*2u).xyz(),hi=_scene.bounds->read(node*2u+1u).xyz();
+                auto meta=_scene.nodes->read(node);
+                Float near_t=0.f,far_t=best;Bool valid=true;
+                for(U a=0u;a<3u;++a){
+                    Float pad=max(1e-6f,(abs(lo[a])+abs(hi[a])+abs(origin[a]))*4e-7f);
+                    Float l=lo[a]-pad,h=hi[a]+pad;
+                    if_(parallel[a],[&]{
+                        // Exact zero outside the slab is a miss. For tiny
+                        // nonzero directions leave the interval conservative.
+                        if_(direction[a]==0.f,[&]{valid=valid&(origin[a]>=l)&(origin[a]<=h);});
+                    }).else_([&]{
+                        Float x=(l-origin[a])*inverse[a],y=(h-origin[a])*inverse[a];
+                        Float guard=max(abs(x),abs(y))*4e-7f;
+                        near_t=max(near_t,min(x,y)-guard);far_t=min(far_t,max(x,y)+guard);
+                    });
+                }
+                if_(valid&(near_t<=far_t),[&]{
+                    if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
+                        for(auto id:dynamic_range(meta.y,meta.y+meta.z))test(id);
+                        node=meta.x;
+                    });
+                }).else_([&]{node=meta.x;});
+            });
+            return std::pair{best,hit};
         }
 
         // A world-space first hit is already known. Test whether this
