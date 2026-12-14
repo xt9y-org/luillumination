@@ -148,6 +148,7 @@ namespace research
 }
 
 #include "sources/direct_lighting.h"
+#include "sources/reflection_geometry.h"
 
 namespace research
 {
@@ -162,11 +163,12 @@ namespace research
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, F3, float, U, U>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, float, U, U, float, U, U, U, U>;
+            float, float, float, U, U, float, U, U, U, U, U, U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
         DirectLighting _lighting;
+        ReflectionGeometry _reflection_geometry;
         B4 _atlas, _scratch, _source, _metadata, _lut;
         lcompute::Buffer<U> _mesh_probes;
         lcompute::Shader1D<U, U, U> _assign;
@@ -191,7 +193,7 @@ namespace research
         };
         std::array<Probe, probes::COUNT> _probes{};
         Probe _pending{};
-        U _active = 0u, _face = 0u, _source_level = 1u, _level = 1u, _offset = 0u;
+        U _active = 0u, _face = 0u, _geometry_level=0u, _source_level = 1u, _level = 1u, _offset = 0u;
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false;
         float _capture_env = .025f;
@@ -202,8 +204,8 @@ namespace research
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
-        auto lookup(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 r,
-            lcompute::Float roughness, lcompute::Bool corrected)
+        lcompute::Float3 box_direction(lcompute::UInt slot, lcompute::Float3 p, lcompute::Float3 r,
+            lcompute::Bool corrected)
         {
             using namespace lcompute;
             using namespace probes;
@@ -232,30 +234,77 @@ namespace research
                 if_(hit & (exit >= max(enter, 0.f)) & (t < 1e29f) &
                     (dot(v, v) > 1e-12f), [&] { d = normalize(v); });
             });
+            return d;
+        }
+
+        lcompute::Float3 filtered(lcompute::UInt slot,lcompute::Float3 d,lcompute::Float roughness,
+            lcompute::UInt id,lcompute::Float3 center,lcompute::Float3 hit)
+        {
+            using namespace lcompute;using namespace probes;
             Float mip = clamp(roughness, 0.f, 1.f) * float(LEVELS - 1u);
             UInt a = cast<U>(floor(mip)), b = min(a + 1u, LEVELS - 1u);
             UInt base = slot * TEXELS;
-            auto x = sample(_atlas, base, UInt(SIDE), SIDE >> a, d).xyz();
+            Float3 x=make_float3(0.f);
+            if_((id!=INVALID)&(a==0u),[&]{x=_reflection_geometry.sharp(_atlas,slot,id,center,hit);})
+                .else_([&]{x=sample(_atlas,base,UInt(SIDE),SIDE>>a,d).xyz();});
             auto y = sample(_atlas, base, UInt(SIDE), SIDE >> b, d).xyz();
             return safe_radiance(x + (y - x) * (mip - cast<float>(a)), make_float3(0.f));
         }
 
-        auto environment_reflection(lcompute::UInt triangle, lcompute::Float3 p,
-            lcompute::Float3 r, lcompute::Float roughness, lcompute::Float3 environment,
-            lcompute::Bool corrected)
+        struct Reflection {lcompute::Float3 radiance; lcompute::UInt coverage;};
+        Reflection environment_reflection(lcompute::UInt triangle,lcompute::Float3 p,lcompute::Float3 r,
+            lcompute::Float roughness,lcompute::Float3 environment,lcompute::Bool corrected,
+            lcompute::Bool depth_aware,lcompute::Bool legacy_fallback)
         {
-            using namespace lcompute;
-            using namespace probes;
-            // Each source mesh is explicitly associated with one cubemap.
-            // Neither camera distance nor a proxy overlap changes the association.
-            UInt mesh = min(cast<U>(_scene.triangles->read(triangle * 5u).w),
-                std::max(_scene.mesh_count, 1u) - 1u);
-            UInt slot = min(_mesh_probes->read(mesh), COUNT - 1u);
-            Float3 result = environment;
-            if_(_metadata->read(slot * 3u).w > .5f, [&] {
-                result = lookup(slot, p, r, roughness, corrected);
+            using namespace lcompute;using namespace probes;
+            UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),std::max(_scene.mesh_count,1u)-1u);
+            UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
+            UInt fallback=INVALID,best_slot=INVALID,best_id=INVALID;
+            Bool observed_sky=false;
+            Float3 best_center=make_float3(0.f),rgb=environment;
+            UInt coverage=0u;
+            auto host_center=(_scene.scene_min+_scene.scene_max)*.5f;
+            auto host_extent=_scene.scene_max-_scene.scene_min;
+            float radius=.51f*std::sqrt(host_extent.x*host_extent.x+host_extent.y*host_extent.y+host_extent.z*host_extent.z);
+            Float limit=length(p-make_float3(host_center.x,host_center.y,host_center.z))+max(radius,.01f)+.01f;
+            Float best=limit;
+            // Assigned probe wins exact-distance ties, but another probe can
+            // resolve a closer occluder or a surface hidden from that probe.
+            for(auto k:dynamic_range(COUNT)){
+                UInt slot=(assigned+k)%COUNT;
+                auto meta=_metadata->read(slot*3u);
+                if_(meta.w>.5f,[&]{
+                    if_(fallback==INVALID,[&]{fallback=slot;});
+                    if_(corrected&depth_aware,[&]{
+                        auto h=_reflection_geometry.intersect(slot,triangle,meta.xyz(),p,r,best);
+                        if_(h.valid&(h.distance<best),[&]{
+                            best=h.distance;best_slot=slot;best_id=h.id;best_center=meta.xyz();
+                        });
+                        // An open capture in the outgoing direction is an
+                        // approximate environment fallback, not a proven hit.
+                        auto q=p+r*limit-meta.xyz();
+                        observed_sky=observed_sky|_reflection_geometry.sky(slot,q);
+                    });
+                });
+            }
+            if_(best_slot!=INVALID,[&]{
+                auto hit=p+r*best;
+                auto d=normalize(hit-best_center);
+                rgb=filtered(best_slot,d,roughness,best_id,best_center,hit);
+                coverage=1u;
+            }).else_([&]{
+                if_(fallback!=INVALID,[&]{
+                    if_(!corrected|!depth_aware|legacy_fallback,[&]{
+                        auto d=box_direction(fallback,p,r,corrected);
+                        rgb=filtered(fallback,d,roughness,UInt(INVALID),make_float3(0.f),make_float3(0.f));
+                        coverage=2u;
+                    }).else_([&]{
+                        rgb=ite(observed_sky,environment,make_float3(0.f));
+                        coverage=ite(observed_sky,4u,3u);
+                    });
+                });
             });
-            return result;
+            return {rgb,coverage};
         }
 
         void compile()
@@ -400,11 +449,13 @@ namespace research
 
         auto shade(lcompute::UInt triangle, lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
             lcompute::Float3 color, lcompute::Float3 direct, lcompute::Float3 emission, lcompute::Float3 environment,
-            lcompute::Float mirror, lcompute::Float rough, lcompute::UInt mode, lcompute::Bool corrected)
+            lcompute::Float mirror, lcompute::Float rough, lcompute::UInt mode, lcompute::Bool corrected,
+            lcompute::Bool depth_aware,lcompute::Bool legacy_fallback)
         {
             using namespace lcompute;
             auto r = normalize(d - 2.f * dot(d, n) * n);
-            auto reflected = environment_reflection(triangle, p, r, rough, environment, corrected);
+            auto reflection=environment_reflection(triangle,p,r,rough,environment,corrected,depth_aware,legacy_fallback);
+            auto reflected=reflection.radiance;
             Float3 f0 = make_float3(1.f);
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
             // The split-sum lookup is a continuous 2D function of NdotV
@@ -425,7 +476,12 @@ namespace research
             // and specular remain separate; no diffuse cubemap sampling.
             auto specular = reflected * clamp(f0 * lut.x + lut.y, make_float3(0.f), make_float3(1.f));
             auto rgb = emission + direct * (1.f - mirror) + specular * mirror;
-            return safe_radiance(ite(mode == 1u, reflected, rgb), color);
+            Float3 debug=make_float3(.3f);
+            if_(reflection.coverage==1u,[&]{debug=make_float3(.05f,.85f,.1f);});
+            if_(reflection.coverage==2u,[&]{debug=make_float3(1.f,.65f,.04f);});
+            if_(reflection.coverage==3u,[&]{debug=make_float3(.95f,.03f,.03f);});
+            if_(reflection.coverage==4u,[&]{debug=make_float3(.05f,.55f,.95f);});
+            return safe_radiance(ite(mode==9u,debug,ite(mode==1u,reflected,rgb)),color);
         }
 
         struct RasterCamera {
@@ -621,6 +677,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     });
                     rgb+=_lighting.emission(_scene.triangles->read(id*5u+4u).xyz());
                 });
+                _reflection_geometry.capture(face*SIDE*SIDE+i,id,t,d);
                 _scratch->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
                 _source->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
             });
@@ -653,14 +710,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
-                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, UInt override_reflectivity) {
+                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, UInt override_reflectivity,UInt depth_aware,UInt legacy_fallback) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
                 Float3 sky=_lighting.environment();
                 Float3 rgb = ite((mode==7u)|(mode==8u),make_float3(0.f),sky);
-                if_(mode == 3u, [&] {
+                if_((mode==3u)|((mode>=10u)&(mode<=12u)), [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
                     if_(_metadata->read(selected * 3u).w > .5f, [&] {
@@ -668,11 +725,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         UInt face = min(cast<U>(cell.x), 2u) + 3u * min(cast<U>(cell.y), 1u);
                         Float2 q = (cell - floor(cell)) * 2.f - 1.f;
                         auto d = direction(face, q.x, q.y);
+                        if_(mode>=10u,[&]{rgb=_reflection_geometry.debug(selected,d,mode);}).else_([&]{
                         Float mip = clamp(roughness, 0.f, 1.f) * float(LEVELS - 1u);
                         UInt a = cast<U>(floor(mip)), b = min(a + 1u, LEVELS - 1u);
                         auto c0 = sample(_atlas, selected * TEXELS, UInt(SIDE), SIDE >> a, d).xyz();
                         auto c1 = sample(_atlas, selected * TEXELS, UInt(SIDE), SIDE >> b, d).xyz();
                         rgb = c0 + (c1 - c0) * (mip - cast<float>(a));
+                        });
                     });
                 }).else_([&] {
                     Float sx = (2.f * uv.x - 1.f) * cast<float>(size.x) / cast<float>(size.y);
@@ -711,16 +770,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                     ite(materials!=0u,.04f+.96f*metallic,random_mirror)),0.f,1.f);
                                 auto emission=_lighting.emission(mat.xyz());
                                 Float3 direct=make_float3(0.f);
-                                if_(mode!=1u,[&]{
+                                if_((mode!=1u)&(mode!=9u),[&]{
                                     UInt component=ite(mode==6u,1u,ite(mode==7u,2u,ite(mode==8u,3u,0u)));
                                     direct=albedo*_lighting.irradiance(id,p,n,gn,component);
                                 });
                                 if_((mode==4u)|(mode==6u)|(mode==7u)|(mode==8u),[&]{
                                     rgb=direct+ite((mode==6u)|(mode==8u),make_float3(0.f),emission);
                                 }).else_([&]{
-                                    if_((reflectivity>0.f)|(mode==1u),[&]{
+                                    if_((reflectivity>0.f)|(mode==1u)|(mode==9u),[&]{
                                         rgb=shade(id,p,n,d,albedo,direct,emission,sky,
-                                            reflectivity,rough,mode,corrected!=0u);
+                                            reflectivity,rough,mode,corrected!=0u,depth_aware!=0u,legacy_fallback!=0u);
                                     }).else_([&]{rgb=direct+emission;});
                                 });
                             });
@@ -735,7 +794,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             _active = slot;
             _pending = {p, lo, hi, false};
-            _face = 0u; _source_level = 1u; _level = 1u; _offset = 0u;
+            _face = 0u; _geometry_level=0u; _source_level = 1u; _level = 1u; _offset = 0u;
             _capture_env = frame.environment;
             _capture_lighting_revision=frame.lighting_revision;
             _capture_materials = frame.material_colors;
@@ -834,6 +893,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 ++_face;
                 return;
             }
+            if(_geometry_level<LEVELS){
+                _reflection_geometry.build(stream,_geometry_level,_pending.origin);
+                ++_geometry_level;return;
+            }
             if (_source_level < LEVELS)
             {
                 U w = SIDE >> _source_level;
@@ -850,6 +913,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 if (_offset == total) { ++_level; _offset = 0u; }
                 return;
             }
+            _reflection_geometry.publish(stream,_active);
             stream << _publish(_active).dispatch(TEXELS)
                 << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
             _pending.ready = true;
@@ -860,7 +924,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
 
     public:
         CubemapReflections(lcompute::Device &gpu, const GpuScene &scene, luisa::uint2 resolution)
-            : _gpu(gpu), _scene(scene), _lighting(scene)
+            : _gpu(gpu), _scene(scene), _lighting(scene), _reflection_geometry(scene)
         {
             using namespace probes;
             _atlas = gpu.create_buffer<F4>(COUNT * TEXELS);
@@ -871,6 +935,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _lut = gpu.create_buffer<F4>(64u * 64u);
             init_raster(resolution);
             _lighting.init(gpu,_static_raster?&_shadow_visibility:nullptr,_static_raster?&_sun_visibility:nullptr);
+            _reflection_geometry.init(gpu);
             compile();
             if(_static_raster){_raster=make_main(&_primary_visibility);_raster_capture=make_capture(&_cube_visibility);}
         }
@@ -905,7 +970,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             });
             update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
-            if (raster && frame.reflection_mode != 3u)
+            if (raster && frame.reflection_mode != 3u && frame.reflection_mode<10u)
             {
                 auto size = output.size();
                 draw(stream, _primary_visibility, _primary_depth, frame.position,
@@ -915,7 +980,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             stream << shader(output, frame.position, frame.forward, frame.right, frame.up,
                 frame.tan_half_fov, frame.environment, frame.reflectivity, frame.reflection_mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
-                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
+                std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override),U(frame.reflectivity_override),
+                U(frame.depth_reflections),U(frame.legacy_reflection_fallback)).dispatch(output.size());
             return true;
         }
     };
