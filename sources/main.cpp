@@ -198,7 +198,7 @@ namespace renderer
     static bool RASTER = true, RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
     static int VIEW_MODE=0, MATERIAL_MODE=0, REFLECTION_SLOT=0, REFLECTION_MESH=0;
     static bool PARALLAX=true, RASTER_CAPTURE=true, LIT_CAPTURE=true;
-    static bool DEPTH_REFLECTIONS=true,LEGACY_REFLECTION_FALLBACK=false;
+    static bool DEPTH_REFLECTIONS=true,LEGACY_REFLECTION_FALLBACK=false,EXACT_REFLECTION_VISIBILITY=true;
     static bool ROUGHNESS_OVERRIDE=true, REFLECTIVITY_OVERRIDE=true, ASSIGN_ALL=false;
     static float ROUGHNESS=.35f, REFLECTIVITY=.35f;
     static uint32_t CAPTURE_SERIAL=0u,REMOVE_SERIAL=0u,ASSIGNMENT_SERIAL=0u,REBAKE_SERIAL=0u;
@@ -283,12 +283,16 @@ namespace renderer
             ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f);
             ImGui::Checkbox("Parallax correction",&PARALLAX);
             ImGui::Checkbox("Depth-aware reflections",&DEPTH_REFLECTIONS);
+            ImGui::Checkbox("Exact reflection visibility",&EXACT_REFLECTION_VISIBILITY);
+            if(EXACT_REFLECTION_VISIBILITY&&DEPTH_REFLECTIONS&&PARALLAX)
+                ImGui::TextWrapped("Closest-hit visibility + validated GGX cubemaps. Hidden surfaces use direct shading.");
             ImGui::Checkbox("Legacy box fallback for missing hits",&LEGACY_REFLECTION_FALLBACK);
             if(VIEW_MODE==9){
-                ImGui::TextColored({.05f,.85f,.1f,1.f},"Green: validated captured geometry");
+                ImGui::TextColored({.05f,.85f,.1f,1.f},"Green: validated cubemap radiance");
                 ImGui::TextColored({1.f,.65f,.04f,1.f},"Amber: legacy projection");
                 ImGui::TextColored({.95f,.03f,.03f,1.f},"Red: unresolved geometry");
-                ImGui::TextColored({.05f,.55f,.95f,1.f},"Blue: captured-sky fallback");
+                ImGui::TextColored({.05f,.55f,.95f,1.f},"Blue: environment / sky");
+                ImGui::TextColored({.65f,.2f,.95f,1.f},"Purple: exact hit / direct radiance");
                 ImGui::TextUnformatted("Gray: no ready probe");
             }
             ImGui::Checkbox("Capture direct-lit geometry",&LIT_CAPTURE);
@@ -382,7 +386,7 @@ namespace renderer
             luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
             luisa::make_float3(EMITTER_COLOR[0],EMITTER_COLOR[1],EMITTER_COLOR[2]),
             SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION,
-            DEPTH_REFLECTIONS,LEGACY_REFLECTION_FALLBACK
+            DEPTH_REFLECTIONS,LEGACY_REFLECTION_FALLBACK,EXACT_REFLECTION_VISIBILITY
         };
     }
 
