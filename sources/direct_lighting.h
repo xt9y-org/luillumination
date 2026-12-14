@@ -233,12 +233,14 @@ namespace research
                     auto t=normalize(cross(axis,n)),b=cross(n,t);
                     Float visible=0.f;
                     for(auto k:dynamic_range(SKY_SPP)){
-                        Float u=(cast<float>(k)+.5f)/float(SKY_SPP);
-                        Float phi=2.f*probes::PI*probes::radical_inverse(k);
-                        Float r=sqrt(u);
-                        auto d=normalize(t*(r*cos(phi))+b*(r*sin(phi))+n*sqrt(1.f-u));
+                        // Concentrate quadrature near the hemisphere normal,
+                        // with the Jacobian 2*s preserving the cosine integral.
+                        // Narrow overhead openings receive sub-degree samples.
+                        Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
+                        Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
+                        auto d=normalize(t*(s*cos(phi))+b*(s*sin(phi))+n*sqrt(1.f-u));
                         auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
-                        visible+=ite(hit.second==0xffffffffu,1.f,0.f);
+                        visible+=ite(hit.second==0xffffffffu,2.f*s,0.f);
                     }
                     if_(side==0u,[&]{result.x=visible/float(SKY_SPP);})
                         .else_([&]{result.y=visible/float(SKY_SPP);});
