@@ -117,32 +117,38 @@ namespace research::reflections
                 Float3 normal,geometric;
                 Float u,v,area2;
                 Bool front;
+                UInt mesh;
             };
 
-            static Surface surface(const GpuScene &scene,UInt id,Float3 dir,Float3 p)
+            static Surface surface(const GpuScene &scene,UInt id,Float3 dir,Float3 p,Bool need_smooth)
             {
-                auto vertices=scene.vertices(id);
-                auto e1=vertices.b-vertices.a,e2=vertices.c-vertices.a;
+                auto info=scene.triangle_indices->read(id);
+                UInt base=scene.vertex_blocks->read(id/GpuScene::vertex_block_size),q=info.x;
+                auto a=scene.positions->read(base+(q&255u)).xyz();
+                auto e1=scene.positions->read(base+((q>>8u)&255u)).xyz()-a;
+                auto e2=scene.positions->read(base+((q>>16u)&255u)).xyz()-a;
                 auto g=cross(e1,e2);
                 Float area2=dot(g,g),den=max(area2,1e-20f);
                 Float3 gn=normalize(g);
                 Bool front=dot(gn,dir)<=0.f;
-                auto delta=p-vertices.a;
+                auto delta=p-a;
                 Float u=clamp(dot(cross(delta,e2),g)/den,0.f,1.f);
                 Float v=clamp(dot(cross(e1,delta),g)/den,0.f,1.f-u);
-                auto decode=[&](UInt k){
-                    UInt q=scene.corner_normals->read(id*3u+k);
-                    return make_float3(cast<float>(q&1023u),cast<float>((q>>10u)&1023u),
-                        cast<float>((q>>20u)&1023u))*(2.f/1023.f)-1.f;
-                };
-                auto smooth=decode(UInt(0u))*(1.f-u-v)+decode(UInt(1u))*u+decode(UInt(2u))*v;
                 Float3 n=gn;
-                if_(dot(smooth,smooth)>1e-8f,[&]{
-                    n=normalize(smooth);
-                    if_(dot(n,gn)<0.f,[&]{n=-n;});
+                if_(need_smooth,[&]{
+                    auto decode=[&](UInt k){
+                        UInt q=scene.corner_normals->read(id*3u+k);
+                        return make_float3(cast<float>(q&1023u),cast<float>((q>>10u)&1023u),
+                            cast<float>((q>>20u)&1023u))*(2.f/1023.f)-1.f;
+                    };
+                    auto smooth=decode(UInt(0u))*(1.f-u-v)+decode(UInt(1u))*u+decode(UInt(2u))*v;
+                    if_(dot(smooth,smooth)>1e-8f,[&]{
+                        n=normalize(smooth);
+                        if_(dot(n,gn)<0.f,[&]{n=-n;});
+                    });
                 });
                 if_(!front,[&]{n=-n;gn=-gn;});
-                return {n,gn,u,v,area2,front};
+                return {n,gn,u,v,area2,front,info.y};
             }
 
         }
@@ -730,18 +736,23 @@ namespace research::reflections
                 if(_acceleration.direct_count)if_(lights.emit_valid,[&]{
                     for(auto k:dynamic_range(_acceleration.direct_count)){
                         UInt i=k*3u;
-                        auto source=_params->read(i).xyz(),sn=_params->read(i+1u).xyz();
-                        auto flux=_params->read(i+2u);
+                        auto source=_params->read(i).xyz();
                         auto d=source-p;
                         Float d2=dot(d,d);
-                        Float nd=dot(n,d),gd=dot(gn,d),sd=abs(dot(sn,d));
-                        // Reject back-facing or coincident emitters before the
-                        // reciprocal square root and shadow-map sampling.
-                        if_((d2>bias()*bias())&(nd>0.f)&(gd>0.f)&(sd>0.f),[&]{
-                            Float inv=1.f/sqrt(max(d2,1e-12f));
-                            Float c=nd*inv,e=sd*inv;
-                            incoming+=flux.xyz()*(c*e*source_visibility(source,p,gn,k)/
-                                (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
+                        Float nd=dot(n,d),gd=dot(gn,d);
+                        if_((d2>bias()*bias())&(nd>0.f)&(gd>0.f),[&]{
+                            auto sn=_params->read(i+1u).xyz();
+                            Float sd=abs(dot(sn,d));
+                            if_(sd>0.f,[&]{
+                                Float visibility=source_visibility(source,p,gn,k);
+                                if_(visibility>0.f,[&]{
+                                    auto flux=_params->read(i+2u);
+                                    Float inv=1.f/sqrt(max(d2,1e-12f));
+                                    Float c=nd*inv,e=sd*inv;
+                                    incoming+=flux.xyz()*(c*e*visibility/
+                                        (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
+                                });
+                            });
                         });
                     }
                 });
@@ -1013,7 +1024,7 @@ namespace research::reflections
             if_(materials!=0u,[&]{
                 rgb=base_color_uv(_scene,id,surface.u,surface.v,surface.area2);
             }).else_([&]{
-                UInt hash=_scene.mesh(id)*0x9e3779b9u+1u;
+                UInt hash=surface.mesh*0x9e3779b9u+1u;
                 hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;
                 rgb=make_float3(cast<float>(hash&255u),cast<float>((hash>>8u)&255u),
                     cast<float>((hash>>16u)&255u))/255.f*.8f+.2f;
@@ -1028,7 +1039,7 @@ namespace research::reflections
             using namespace lcompute;
             Float3 result=_scene.field(id,4u).xyz();
             if_(detail::DirectLighting::has_light(lights),[&]{
-                auto surface=detail::probes::surface(_scene,id,ray,p);
+                auto surface=detail::probes::surface(_scene,id,ray,p,lights.sun_valid|lights.emit_valid);
                 result+=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
             });
             return safe_radiance(result,make_float3(0.f));
@@ -1090,7 +1101,7 @@ namespace research::reflections
                     UInt id=q.x;
                     if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
                     auto p=eye+d*t;
-                    auto surface=detail::probes::surface(_scene,id,d,p);
+                    auto surface=detail::probes::surface(_scene,id,d,p,Bool(true));
                     auto gn=surface.geometric;
                     auto n=reflection_normal(surface.normal,gn,d);
                     auto l=normalize(2.f*dot(-d,n)*n+d);
@@ -1268,17 +1279,19 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto t=primary_distance(q,d,forward);
                     UInt id=q.x;
                     if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
+                    auto emission=_scene.field(id,4u).xyz();
+                    rgb=emission;
+                    if_((mirror>0.f)|(light_valid!=0u),[&]{
                     auto p=eye+d*t;
-                    auto surface=detail::probes::surface(_scene,id,d,p);
-                    auto n=surface.normal,gn=surface.geometric;
                     auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
+                    auto surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
+                    auto n=surface.normal,gn=surface.geometric;
                     Float3 direct=make_float3(0.f);
                     // At unit reflectivity the existing Fresnel term is exactly
                     // one: primary diffuse illumination cannot contribute.
                     if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
                         direct=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
                     });
-                    auto emission=_scene.field(id,4u).xyz();
                     rgb=direct+emission;
                     if_(mirror>0.f,[&]{
                         n=reflection_normal(n,gn,d);
@@ -1294,6 +1307,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             });
                         });
                         rgb=emission+direct*(1.f-f)+reflected*f;
+                    });
                     });
                     });
                 });
