@@ -173,7 +173,7 @@ namespace research
         }
 
     public:
-        struct Hit {lcompute::Float distance; lcompute::UInt id; lcompute::Bool valid;};
+        struct Hit {lcompute::Float distance; lcompute::UInt id,texel; lcompute::Bool valid,complete;};
         explicit ReflectionGeometry(const GpuScene &scene):_scene(scene){}
 
         void init(lcompute::Device &gpu)
@@ -258,7 +258,7 @@ namespace research
         {
             using namespace lcompute;using namespace probes;
             Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-            Float t=epsilon,best=1e30f;UInt best_id=INVALID,level=LEVELS-1u,visits=0u;
+            Float t=epsilon,best=1e30f;UInt best_id=INVALID,best_texel=INVALID,level=LEVELS-1u,visits=0u;
             Float3 origin=p-center;
             loop([&]{
                 if_((t>=limit)|(visits>=128u)|(best_id!=INVALID),[&]{break_();});
@@ -283,18 +283,25 @@ namespace research
                 if_(overlap&(level>0u),[&]{level-=1u;}).else_([&]{
                     if_(overlap,[&]{
                         UInt central=face*SIDE*SIDE+y*SIDE+x;
+                        UInt main_id=_ids->read(slot*BASE+central);
+                        Float primary=candidate(slot,main_id,central,receiver,center,p,r,t,end,central,epsilon);
+                        if_(primary<best,[&]{best=primary;best_id=main_id;best_texel=central;});
                         for(auto k:dynamic_range(9u)){
-                            UInt texel=index(face,cast<int>(x)+cast<int>(k%3u)-1,
-                                cast<int>(y)+cast<int>(k/3u)-1);
-                            UInt id=_ids->read(slot*BASE+texel);
-                            Float hit=candidate(slot,id,texel,receiver,center,p,r,t,end,central,epsilon);
-                            if_(hit<best,[&]{best=hit;best_id=id;});
+                            if_(k!=4u,[&]{
+                                UInt texel=index(face,cast<int>(x)+cast<int>(k%3u)-1,
+                                    cast<int>(y)+cast<int>(k/3u)-1);
+                                UInt id=_ids->read(slot*BASE+texel);
+                                if_((id!=main_id)|(primary>=1e29f),[&]{
+                                    Float hit=candidate(slot,id,texel,receiver,center,p,r,t,end,central,epsilon);
+                                    if_(hit<best,[&]{best=hit;best_id=id;best_texel=texel;});
+                                });
+                            });
                         }
                     });
                     t=end+epsilon*.25f;level=min(level+1u,LEVELS-1u);
                 });
             });
-            return {best,best_id,best_id!=INVALID};
+            return {best,best_id,best_texel,best_id!=INVALID,(best_id!=INVALID)|(t>=limit)};
         }
 
         lcompute::Bool sky(lcompute::UInt slot,lcompute::Float3 d)
@@ -310,7 +317,7 @@ namespace research
         // Match the exact hit's triangle or a coplanar neighbour of the same
         // mesh. Higher roughness still uses the original GGX convolution.
         lcompute::Float3 sharp(const lcompute::Buffer<luisa::float4> &atlas,lcompute::UInt slot,
-            lcompute::UInt hit,lcompute::Float3 center,lcompute::Float3 p)
+            lcompute::UInt hit,lcompute::UInt winning_texel,lcompute::Float3 center,lcompute::Float3 p)
         {
             using namespace lcompute;using namespace probes;
             auto [face,uv]=coordinates(normalize(p-center));
@@ -340,7 +347,9 @@ namespace research
                     });
                 });
             }
-            return sum/max(total,1e-8f);
+            Float3 result=sum/max(total,1e-8f);
+            if_((total<=1e-8f)&(winning_texel<BASE),[&]{result=atlas->read(slot*TEXELS+winning_texel).xyz();});
+            return result;
         }
 
         lcompute::Float3 debug(lcompute::UInt slot,lcompute::Float3 d,lcompute::UInt mode)
