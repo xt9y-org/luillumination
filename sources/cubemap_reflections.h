@@ -236,6 +236,7 @@ namespace research
         uint64_t _capture_lighting_revision=~uint64_t(0);
         bool _capture_materials = false;
         std::array<bool,probes::COUNT> _refresh{},_published{};
+        std::array<double,4> _stage_ms{};
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
@@ -956,6 +957,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         }
         U capacity_probes() const override { return probes::COUNT; }
         bool baking() const override { return _baking; }
+        std::array<double,4> stage_timings() const override{return _stage_ms;}
         U ready_shadow_maps() const override{return _lighting.completed();}
         U total_shadow_maps() const override{return _lighting.total();}
         U ready_sky_samples() const override{return _lighting.sky_completed();}
@@ -967,6 +969,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         }
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
+            using Clock=std::chrono::steady_clock;
+            if(frame.profile)stream.synchronize();
+            auto start=Clock::now();
+            auto stage=[&](U i){
+                if(!frame.profile)return;
+                stream.synchronize();
+                auto end=Clock::now();
+                _stage_ms[i]=std::chrono::duration<double,std::milli>(end-start).count();
+                start=end;
+            };
             _lighting.update(stream,frame,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
                 auto &depth=sun?_sun_depth:_shadow_depth;
@@ -974,18 +986,22 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
             });
             update(stream, frame);
+            stage(0u);
             if (frame.reflection_mode != 3u && frame.reflection_mode<10u)
             {
                 auto size = output.size();
                 draw(stream, _primary_visibility, _primary_depth, frame.position,
                     frame.forward, frame.right, frame.up, frame.tan_half_fov, .0001f, size.x, size.y);
             }
+            stage(1u);
             if(frame.reflection_mode==0u||frame.reflection_mode==1u||frame.reflection_mode==9u)stream<<_trace_raster(frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov,
                 frame.reflectivity,frame.reflection_mode,U(frame.material_colors),frame.reflection_roughness,
                 U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
+            stage(2u);
             stream << _raster(output,frame.position,frame.forward,frame.right,frame.up,
                 frame.tan_half_fov,frame.reflectivity,frame.reflection_mode,U(frame.material_colors),frame.reflection_roughness,
                 std::min(frame.reflection_slot,probes::COUNT-1u),U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
+            stage(3u);
             return true;
         }
     };

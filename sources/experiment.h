@@ -22,6 +22,7 @@ namespace research
         luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f),emitter_color=luisa::make_float3(1.f);
         float sun_strength=2.f,emitter_strength=1.f,sun_azimuth=35.f,sun_elevation=65.f;
         uint64_t lighting_revision=0u;
+        bool profile=false;
     };
 
     class Experiment
@@ -36,6 +37,7 @@ namespace research
         virtual uint32_t ready_sky_samples() const{return 0u;}
         virtual uint32_t total_sky_samples() const{return 0u;}
         virtual bool baking() const{return false;}
+        virtual std::array<double,4> stage_timings() const{return {};}
         virtual luisa::float3 probe_position(uint32_t) const{return {};}
         virtual bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) = 0;
     };

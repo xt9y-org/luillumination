@@ -329,8 +329,14 @@ namespace renderer
                 nanite_set_lod_pixels(init::NANITE->renderer, LOD);
 
             ImGui::Checkbox("Isolated stage timings (sync)", &PROFILE);
-            if (PROFILE)
-                ImGui::Text("Reference batch (CPU+GPU): %.3f ms", REFERENCE.milliseconds);
+            if (PROFILE&&EXPERIMENTS.size()>1){
+                auto t=EXPERIMENTS[1]->algorithm->stage_timings();
+                ImGui::Text("Lighting / capture: %.3f ms",t[0]);
+                ImGui::Text("Primary raster: %.3f ms",t[1]);
+                ImGui::Text("Reflection trace: %.3f ms",t[2]);
+                ImGui::Text("Final shading: %.3f ms",t[3]);
+                if(SHOW_REFERENCE)ImGui::Text("Reference batch: %.3f ms",REFERENCE.milliseconds);
+            }
 
             ImGui::Text("Camera: %.3f %.3f %.3f", CAMERA->pos.x, CAMERA->pos.y, CAMERA->pos.z);
             ImGui::Text("Yaw %.3f | pitch %.3f", CAMERA->yaw, CAMERA->pitch);
@@ -365,7 +371,7 @@ namespace renderer
             luisa::make_float3(SUN_COLOR[0],SUN_COLOR[1],SUN_COLOR[2]),
             luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
             luisa::make_float3(EMITTER_COLOR[0],EMITTER_COLOR[1],EMITTER_COLOR[2]),
-            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION
+            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION,PROFILE
         };
     }
 
