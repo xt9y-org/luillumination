@@ -31,21 +31,39 @@ namespace research
         float bias() const{return std::max(.0001f,radius()*1e-5f);}
         F3 center() const{return (_scene.scene_min+_scene.scene_max)*.5f;}
 
-        static F3 sky_axis(U index,U axis)
+        // Equal-area latitude bands. Each azimuth sample represents its
+        // actual solid angle. The polar caps explicitly sample zenith/nadir,
+        // important for narrow openings that oblique rays cannot see.
+        struct SkySample { F3 f,r,u; float weight; };
+        static SkySample sky_sample(U index)
         {
-            constexpr float a=.5257311121f,b=.8506508084f;
-            static constexpr float dirs[12][3]={
-                {0,a,b},{0,a,-b},{0,-a,b},{0,-a,-b},
-                {a,b,0},{a,-b,0},{-a,b,0},{-a,-b,0},
-                {b,0,a},{b,0,-a},{-b,0,a},{-b,0,-a}
-            };
-            auto f=luisa::make_float3(dirs[index][0],dirs[index][1],dirs[index][2]);
+            constexpr float pi=3.14159265359f;
+            constexpr U per_hemisphere=21u;
+            U j=index%per_hemisphere;
+            float sign=index<per_hemisphere?-1.f:1.f;
+            float y=1.f,phi=0.f,weight=.04f;
+            if(j>0u){
+                constexpr U counts[]={4u,6u,10u};
+                constexpr float edges[]={.96f,.80f,.50f,0.f};
+                --j;
+                for(U ring=0u;ring<3u;++ring){
+                    if(j<counts[ring]){
+                        y=.5f*(edges[ring]+edges[ring+1u]);
+                        phi=2.f*pi*(float(j)+(ring==1u?.5f:0.f))/float(counts[ring]);
+                        weight=(edges[ring]-edges[ring+1u])/float(counts[ring]);
+                        break;
+                    }
+                    j-=counts[ring];
+                }
+            }
+            float horizontal=std::sqrt(std::max(0.f,1.f-y*y));
+            auto f=luisa::make_float3(horizontal*std::cos(phi),sign*y,horizontal*std::sin(phi));
             F3 r=luisa::make_float3(f.z,0.f,-f.x);
-            if(std::abs(f.y)>.8f)r=luisa::make_float3(0.f,f.z,-f.y);
+            if(horizontal<1e-6f)r=luisa::make_float3(1.f,0.f,0.f);
             float len=std::sqrt(r.x*r.x+r.y*r.y+r.z*r.z);
             r=r*(1.f/std::max(len,1e-6f));
             auto u=luisa::make_float3(f.y*r.z-f.z*r.y,f.z*r.x-f.x*r.z,f.x*r.y-f.y*r.x);
-            return axis==0u?f:axis==1u?r:u;
+            return {f,r,u,2.f*pi*weight};
         }
 
         lcompute::Float visibility(lcompute::UInt map,lcompute::Float2 uv,
@@ -93,7 +111,7 @@ namespace research
         }
 
     public:
-        static constexpr U SIDE=512u,SKY_MAPS=12u;
+        static constexpr U SIDE=512u,SKY_MAPS=42u;
         explicit DirectLighting(const GpuScene &scene):_scene(scene){}
         U total() const{return SKY_MAPS+6u*_scene.direct_count;}
         U completed() const{return _next;}
@@ -115,8 +133,11 @@ namespace research
             _depth=gpu.create_buffer<float>(size_t(total())*SIDE*SIDE);
             _valid=gpu.create_buffer<U>(1u);
             _data.resize((SKY_MAPS+_scene.direct_count)*3u);
-            for(U k=0;k<SKY_MAPS;++k)for(U a=0;a<3u;++a){
-                auto v=sky_axis(k,a);_data[k*3u+a]=luisa::make_float4(v.x,v.y,v.z,0.f);
+            for(U k=0;k<SKY_MAPS;++k){
+                auto q=sky_sample(k);
+                _data[k*3u]=luisa::make_float4(q.f.x,q.f.y,q.f.z,q.weight);
+                _data[k*3u+1u]=luisa::make_float4(q.r.x,q.r.y,q.r.z,0.f);
+                _data[k*3u+2u]=luisa::make_float4(q.u.x,q.u.y,q.u.z,0.f);
             }
             for(U k=0;k<_scene.direct_count;++k){
                 const auto &v=_scene.direct[k];U i=(SKY_MAPS+k)*3u;
@@ -171,7 +192,7 @@ namespace research
                 f=face_axis(face,0u);r=face_axis(face,1u);u=face_axis(face,2u);
                 eye=_scene.direct[(map-SKY_MAPS)/6u].position;
             }else{
-                f=sky_axis(map,0u);r=sky_axis(map,1u);u=sky_axis(map,2u);
+                auto q=sky_sample(map);f=q.f;r=q.r;u=q.u;
                 eye=center()-f*(2.f*radius());
             }
             if(raster){
@@ -184,16 +205,18 @@ namespace research
         // Lambertian incident irradiance / pi from original sky and emitters.
         // No reflected surface radiance enters this function.
         lcompute::Float3 irradiance(lcompute::Float3 p,lcompute::Float3 n,
-            lcompute::Float3 gn,lcompute::Float environment)
+            lcompute::Float3 gn,lcompute::Float environment,lcompute::UInt component)
         {
             using namespace lcompute;
             Float3 incoming=make_float3(0.f);
             if_(_valid->read(0u)!=0u,[&]{
+                if_((component!=2u)&(environment>0.f),[&]{
                 Float sky=0.f,weight=0.f;
                 for(auto k:dynamic_range(SKY_MAPS)){
-                    auto f=_params->read(k*3u).xyz(),r=_params->read(k*3u+1u).xyz(),u=_params->read(k*3u+2u).xyz();
+                    auto entry=_params->read(k*3u);
+                    auto f=entry.xyz(),r=_params->read(k*3u+1u).xyz(),u=_params->read(k*3u+2u).xyz();
                     auto l=-f;
-                    Float w=max(dot(n,l),0.f);weight+=w;
+                    Float w=max(dot(n,l),0.f)*entry.w;weight+=w;
                     if_((w>0.f)&(dot(gn,l)>0.f),[&]{
                         auto v=p-constant(center())+f*(2.f*radius());
                         auto uv=make_float2(dot(v,r),-dot(v,u))/radius();
@@ -206,6 +229,8 @@ namespace research
                     });
                 }
                 incoming+=make_float3(environment*sky/max(weight,1e-6f));
+                });
+                if_(component!=1u,[&]{
                 for(auto k:dynamic_range(_scene.direct_count)){
                     UInt i=(SKY_MAPS+k)*3u;
                     auto source=_params->read(i).xyz(),sn=_params->read(i+1u).xyz();
@@ -219,6 +244,7 @@ namespace research
                             (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
                     });
                 }
+                });
             });
             return safe_radiance(incoming,make_float3(0.f));
         }
