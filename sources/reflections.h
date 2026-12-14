@@ -841,10 +841,14 @@ namespace research::reflections
                 auto edge=[](Float a,Float b,Float c,Float d){
                     Float cd=c*d;return fma(a,b,-cd)+fma(-c,d,cd);
                 };
-                auto test=[&](UInt id){
+                // The leaf's triangle IDs are contiguous in the existing
+                // compressed vertex layout. Hoist the dependent block-base read.
+                auto test_with_base=[&](UInt id,UInt base){
                     if_((id!=receiver)&(id<U(_scene.triangle_count)),[&]{
-                        auto vertices=_scene.vertices(id);
-                        auto a=project(vertices.a-origin),b=project(vertices.b-origin),c=project(vertices.c-origin);
+                        UInt q=_scene.triangle_indices->read(id).x;
+                        auto a=project(_scene.positions->read(base+(q&255u)).xyz()-origin);
+                        auto b=project(_scene.positions->read(base+((q>>8u)&255u)).xyz()-origin);
+                        auto c=project(_scene.positions->read(base+((q>>16u)&255u)).xyz()-origin);
                         Float u=edge(c.x,b.y,c.y,b.x),v=edge(a.x,c.y,a.y,c.x),w=edge(b.x,a.y,b.y,a.x);
                         Bool mixed=((u<0.f)|(v<0.f)|(w<0.f))&((u>0.f)|(v>0.f)|(w>0.f));
                         Float det=u+v+w;
@@ -853,6 +857,11 @@ namespace research::reflections
                             Float sign=ite(det<0.f,-1.f,1.f);
                             if_((scaled*sign>0.f)&(scaled*sign<best*abs(det)),[&]{best=scaled/det;hit=id;});
                         });
+                    });
+                };
+                auto test=[&](UInt id){
+                    if_((id!=receiver)&(id<U(_scene.triangle_count)),[&]{
+                        test_with_base(id,_scene.vertex_blocks->read(id/GpuScene::vertex_block_size));
                     });
                 };
                 // A previous-frame ID is only a candidate, never an accepted
@@ -865,6 +874,19 @@ namespace research::reflections
                 // This triangle was already tested against this exact ray.
                 // Its distance has already tightened best; revisiting it cannot improve it.
                 UInt tested_hit=hit;
+                auto test_leaf=[&](UInt first,UInt count){
+                    UInt block=first/GpuScene::vertex_block_size;
+                    UInt base=_scene.vertex_blocks->read(block),other=base;
+                    // Current source BVH leaves contain at most four triangles.
+                    // Handle a block boundary without repeating reads per triangle.
+                    UInt end=first+count;
+                    if_((end-1u)/GpuScene::vertex_block_size!=block,[&]{
+                        other=_scene.vertex_blocks->read((end-1u)/GpuScene::vertex_block_size);
+                    });
+                    for(auto id:dynamic_range(first,end))if_(id!=tested_hit,[&]{
+                        test_with_base(id,ite(id/GpuScene::vertex_block_size==block,base,other));
+                    });
+                };
                 // A short per-ray stack reduces local-memory pressure. If a
                 // particular group would exceed it, finish just that original
                 // binary subtree and resume the already-pending siblings.
@@ -890,7 +912,7 @@ namespace research::reflections
                         }
                         if_(valid&(near_t<=far_t),[&]{
                             if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
-                                for(auto id:dynamic_range(meta.y,meta.y+meta.z))if_(id!=tested_hit,[&]{test(id);});
+                                test_leaf(meta.y,meta.z);
                                 node=meta.x;
                             });
                         }).else_([&]{node=meta.x;});
@@ -914,7 +936,7 @@ namespace research::reflections
                     UInt next=INVALID;
                     if_((group&SceneData::wide_leaf)!=0u,[&]{
                         UInt first=group&0x00ffffffu,count=(group>>24u)&127u;
-                        for(auto i:dynamic_range(first,first+count))if_(i!=tested_hit,[&]{test(i);});
+                        test_leaf(first,count);
                     }).else_([&]{
                         UInt address=group*stride;
                         UInt child_count=0u,first_live=INVALID;
@@ -923,6 +945,14 @@ namespace research::reflections
                         auto d=_acceleration.wide_nodes->read(address+1u);
                         auto base=make_float3(as<float>(b.x),as<float>(b.y),as<float>(b.z));
                         auto step=make_float3(as<float>(d.x),as<float>(d.y),as<float>(d.z));
+                        // One conservative rounding envelope per node axis,
+                        // shared by all four/eight quantized child bounds.
+                        // Since each child lies in [base,base+255*step], these
+                        // scalar bounds are never smaller than its old guards.
+                        auto extent_hi=base+step*255.f;
+                        auto pad=max(make_float3(1e-6f),(2.f*max(abs(base),abs(extent_hi))+abs(origin))*4.1e-7f);
+                        auto guard=max(abs((base-pad-origin)*inverse),
+                            abs((extent_hi+pad-origin)*inverse))*4.1e-7f;
                         for(U k=0;k<width/4u;++k){
                             auto ref=_acceleration.wide_nodes->read(address+2u+k*3u);
                             auto ql=_acceleration.wide_nodes->read(address+3u+k*3u);
@@ -932,8 +962,7 @@ namespace research::reflections
                             for(U a=0;a<3u;++a){
                                 Float4 lo=base[a]+step[a]*cast<float4>((ql>>(8u*a))&make_uint4(255u));
                                 Float4 hi=base[a]+step[a]*cast<float4>((qh>>(8u*a))&make_uint4(255u));
-                                Float4 pad=max(make_float4(1e-6f),(abs(lo)+abs(hi)+abs(origin[a]))*4e-7f);
-                                lo-=pad;hi+=pad;
+                                lo-=pad[a];hi+=pad[a];
                                 if_(parallel[a],[&]{
                                     if_(direction[a]==0.f,[&]{
                                         auto lower=make_float4(origin[a])>=lo;
@@ -942,8 +971,7 @@ namespace research::reflections
                                     });
                                 }).else_([&]{
                                     Float4 x=(lo-origin[a])*inverse[a],y=(hi-origin[a])*inverse[a];
-                                    Float4 guard=max(abs(x),abs(y))*4e-7f;
-                                    near_t=max(near_t,min(x,y)-guard);far_t=min(far_t,max(x,y)+guard);
+                                    near_t=max(near_t,min(x,y)-guard[a]);far_t=min(far_t,max(x,y)+guard[a]);
                                 });
                             }
                             auto interval=near_t<=far_t;
@@ -951,11 +979,12 @@ namespace research::reflections
                                 auto live=valid[j]&interval[j]&(near_t[j]<1e29f);
                                 refs[k*4u+j]=ref[j];
                                 distances[k*4u+j]=ite(live,near_t[j],1e30f);
+                                Bool first=live&(child_count==0u);
+                                first_live=ite(first,ref[j],first_live);
+                                first_live_t=ite(first,near_t[j],first_live_t);
+                                next=ite(live,ref[j],next);
+                                last_live_t=ite(live,near_t[j],last_live_t);
                                 child_count+=ite(live,1u,0u);
-                                if_(live,[&]{
-                                    if_(child_count==1u,[&]{first_live=ref[j];first_live_t=near_t[j];});
-                                    next=ref[j];last_live_t=near_t[j];
-                                });
                             }
                         }
                         // One live child needs neither sorting nor a stack
