@@ -39,6 +39,92 @@ namespace research
         std::array<DirectSample,direct_samples> direct{};
         uint32_t direct_count=0u;
 
+        // Static receiver sampling for direct environment visibility only.
+        lcompute::Buffer<luisa::uint2> sky_receivers;
+        lcompute::Buffer<uint32_t> sky_indices;
+        lcompute::Buffer<luisa::float4> sky_points;
+        uint32_t sky_count=0u;
+
+        void build_sky_receivers(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
+        {
+            // Small triangles share nearby, similarly oriented surface samples.
+            // Large triangles get a subdivided barycentric lattice, so a floor
+            // is never assigned a single constant visibility value.
+            using Key=std::array<int64_t,8>;
+            struct Hash {
+                size_t operator()(const Key &k) const noexcept {
+                    size_t h=0;
+                    for(auto v:k)h^=std::hash<int64_t>{}(v)+size_t(0x9e3779b9u)+(h<<6u)+(h>>2u);
+                    return h;
+                }
+            };
+            using U=uint32_t;
+            std::vector<luisa::uint2> receivers;
+            std::vector<U> indices;
+            std::vector<luisa::float4> points;
+            float spacing=std::max(extent/160.f,.015f);
+            constexpr U target=262144u;
+            for(U attempt=0;attempt<5u;++attempt){
+                receivers.clear();indices.clear();points.clear();
+                receivers.reserve(geometry.triangles.size());
+                std::unordered_map<Key,U,Hash> samples;
+                samples.reserve(target);
+                auto sample=[&](V p,V n,U mesh){
+                    V q=sub(p,geometry.lo);
+                    // Position and plane quantization are distinct: parallel
+                    // opposing surfaces or nearby thin walls should not merge.
+                    float cell=spacing*.5f,plane=std::max(spacing*.04f,1e-5f);
+                    Key key={int64_t(std::floor(q[0]/cell)),int64_t(std::floor(q[1]/cell)),
+                        int64_t(std::floor(q[2]/cell)),int64_t(std::round(n[0]*8.f)),
+                        int64_t(std::round(n[1]*8.f)),int64_t(std::round(n[2]*8.f)),
+                        int64_t(std::round(dot(q,n)/plane)),int64_t(mesh)};
+                    auto it=samples.find(key);
+                    if(it!=samples.end())return it->second;
+                    U id=U(points.size()/2u);
+                    samples.emplace(key,id);
+                    points.push_back(luisa::make_float4(p[0],p[1],p[2],0.f));
+                    points.push_back(luisa::make_float4(n[0],n[1],n[2],0.f));
+                    return id;
+                };
+                bool retry=false;
+                for(const auto &t:geometry.triangles){
+                    auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),e3=sub(t.c,t.b);
+                    auto g=cross(e1,e2);
+                    float len=std::sqrt(dot(g,g));
+                    V n=len>1e-20f?scale(g,1.f/len):V{0.f,1.f,0.f};
+                    float edge=std::sqrt(std::max({dot(e1,e1),dot(e2,e2),dot(e3,e3)}));
+                    U grid=edge<=spacing?0u:U(std::clamp(std::ceil(edge/spacing),2.f,48.f));
+                    if(grid==0u){
+                        receivers.push_back(luisa::make_uint2(sample(t.center(),n,t.mesh_id),0u));
+                    }else{
+                        receivers.push_back(luisa::make_uint2(U(indices.size()),grid));
+                        for(U y=0;y<=grid;++y)for(U x=0;x<=grid;++x){
+                            float u=float(x)/float(grid),v=float(y)/float(grid)*(1.f-u);
+                            auto p=add(t.a,add(scale(e1,u),scale(e2,v)));
+                            // Keep edge samples on the originating triangle.
+                            p=add(scale(p,.999f),scale(t.center(),.001f));
+                            indices.push_back(sample(p,n,t.mesh_id));
+                        }
+                    }
+                    if(attempt<4u&&points.size()/2u>target){retry=true;break;}
+                }
+                if(!retry)break;
+                spacing*=1.6f;
+            }
+            sky_count=U(points.size()/2u);
+            if(receivers.empty())receivers.push_back(luisa::make_uint2(0u));
+            if(indices.empty())indices.push_back(0u);
+            if(points.empty())points.resize(2u);
+            sky_receivers=gpu.create_buffer<luisa::uint2>(receivers.size());
+            sky_indices=gpu.create_buffer<U>(indices.size());
+            sky_points=gpu.create_buffer<luisa::float4>(points.size());
+            stream<<sky_receivers.copy_from(receivers.data())<<sky_indices.copy_from(indices.data())
+                <<sky_points.copy_from(points.data())<<lcompute::synchronize();
+            bytes+=receivers.size()*sizeof(receivers[0])+indices.size()*sizeof(indices[0])+points.size()*sizeof(points[0]);
+            std::fprintf(stderr,"[sky] %u surface samples | spacing %.3f | %zu lattice references\n",
+                sky_count,spacing,indices.size());
+        }
+
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
             std::vector<luisa::float4> t, b;
@@ -231,6 +317,10 @@ namespace research
                 << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
                 << lcompute::synchronize();
+            // Release temporary geometry upload storage before building receiver data.
+            std::vector<luisa::float4>().swap(t);std::vector<luisa::float4>().swap(b);
+            std::vector<luisa::uint4>().swap(n);std::vector<uint32_t>().swap(normals);
+            build_sky_receivers(gpu,stream,geometry);
         }
     };
 
