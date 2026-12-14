@@ -181,7 +181,8 @@ namespace research
         MainShader _main, _raster;
         lcompute::Image<uint32_t> _primary_visibility, _cube_visibility;
         lcompute::DepthBuffer _primary_depth, _cube_depth, _shadow_depth;
-        lcompute::Image<U> _shadow_visibility;
+        lcompute::Image<U> _shadow_visibility,_sun_visibility;
+        lcompute::DepthBuffer _sun_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
 
         struct Probe {
@@ -194,6 +195,7 @@ namespace research
         U _capture_serial = 0u, _remove_serial = 0u, _assignment_serial = 0u, _rebake_serial = 0u;
         bool _initialized = false, _baking = false;
         float _capture_env = .025f;
+        uint64_t _capture_lighting_revision=~uint64_t(0);
         bool _capture_materials = false;
         bool _capture_raster = false, _capture_lit = true;
         std::array<bool,probes::COUNT> _refresh{};
@@ -239,7 +241,7 @@ namespace research
         }
 
         auto environment_reflection(lcompute::UInt triangle, lcompute::Float3 p,
-            lcompute::Float3 r, lcompute::Float roughness, lcompute::Float environment,
+            lcompute::Float3 r, lcompute::Float roughness, lcompute::Float3 environment,
             lcompute::Bool corrected)
         {
             using namespace lcompute;
@@ -249,7 +251,7 @@ namespace research
             UInt mesh = min(cast<U>(_scene.triangles->read(triangle * 5u).w),
                 std::max(_scene.mesh_count, 1u) - 1u);
             UInt slot = min(_mesh_probes->read(mesh), COUNT - 1u);
-            Float3 result = make_float3(environment);
+            Float3 result = environment;
             if_(_metadata->read(slot * 3u).w > .5f, [&] {
                 result = lookup(slot, p, r, roughness, corrected);
             });
@@ -397,7 +399,7 @@ namespace research
         }
 
         auto shade(lcompute::UInt triangle, lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
-            lcompute::Float3 color, lcompute::Float3 direct, lcompute::Float3 emission, lcompute::Float environment,
+            lcompute::Float3 color, lcompute::Float3 direct, lcompute::Float3 emission, lcompute::Float3 environment,
             lcompute::Float mirror, lcompute::Float rough, lcompute::UInt mode, lcompute::Bool corrected)
         {
             using namespace lcompute;
@@ -509,6 +511,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _cube_depth = _gpu.create_depth_buffer(DepthFormat::D32, luisa::make_uint2(probes::SIDE));
             _shadow_visibility=_gpu.create_image<U>(PixelStorage::INT2,luisa::make_uint2(DirectLighting::SIDE),1u,false,true);
             _shadow_depth=_gpu.create_depth_buffer(DepthFormat::D32,luisa::make_uint2(DirectLighting::SIDE));
+            _sun_visibility=_gpu.create_image<U>(PixelStorage::INT2,luisa::make_uint2(DirectLighting::SUN_SIDE),1u,false,true);
+            _sun_depth=_gpu.create_depth_buffer(DepthFormat::D32,luisa::make_uint2(DirectLighting::SUN_SIDE));
         }
 
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
@@ -605,7 +609,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto exact = trace(_scene, center, d, 1e30f);
                     t = exact.first; id = exact.second;
                 }
-                Float3 rgb = make_float3(environment);
+                Float3 rgb = _lighting.environment();
                 if_(id != INVALID, [&] {
                     auto p = center + t * d;
                     rgb = geometry_color(id, p, materials);
@@ -613,9 +617,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto gn=probes::normal(_scene,id,d,p);
                         Float3 geometric=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),_scene.triangles->read(id*5u+2u).xyz()));
                         if_(dot(geometric,d)>0.f,[&]{geometric=-geometric;});
-                        rgb*= _lighting.irradiance(p,gn,geometric,environment,UInt(0u));
+                        rgb*= _lighting.irradiance(id,p,gn,geometric,UInt(0u));
                     });
-                    rgb+=_scene.triangles->read(id*5u+4u).xyz();
+                    rgb+=_lighting.emission(_scene.triangles->read(id*5u+4u).xyz());
                 });
                 _scratch->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
                 _source->write(face * SIDE * SIDE + i, make_float4(rgb, 1.f));
@@ -654,7 +658,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
                     make_float2(cast<float>(size.x), cast<float>(size.y));
-                Float3 rgb = make_float3(ite(mode==7u,0.f,environment));
+                Float3 sky=_lighting.environment();
+                Float3 rgb = ite((mode==7u)|(mode==8u),make_float3(0.f),sky);
                 if_(mode == 3u, [&] {
                     // Show the actual stored cube, including the selected GGX mip.
                     rgb = make_float3(.03f);
@@ -704,17 +709,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                     ite(materials!=0u,mat.w,random_rough)),0.f,1.f);
                                 Float reflectivity=clamp(ite(override_reflectivity!=0u,mirror,
                                     ite(materials!=0u,.04f+.96f*metallic,random_mirror)),0.f,1.f);
-                                auto emission=mat.xyz();
+                                auto emission=_lighting.emission(mat.xyz());
                                 Float3 direct=make_float3(0.f);
                                 if_(mode!=1u,[&]{
-                                    UInt component=ite(mode==6u,1u,ite(mode==7u,2u,0u));
-                                    direct=albedo*_lighting.irradiance(p,n,gn,environment,component);
+                                    UInt component=ite(mode==6u,1u,ite(mode==7u,2u,ite(mode==8u,3u,0u)));
+                                    direct=albedo*_lighting.irradiance(id,p,n,gn,component);
                                 });
-                                if_((mode==4u)|(mode==6u)|(mode==7u),[&]{
-                                    rgb=direct+ite(mode==6u,make_float3(0.f),emission);
+                                if_((mode==4u)|(mode==6u)|(mode==7u)|(mode==8u),[&]{
+                                    rgb=direct+ite((mode==6u)|(mode==8u),make_float3(0.f),emission);
                                 }).else_([&]{
                                     if_((reflectivity>0.f)|(mode==1u),[&]{
-                                        rgb=shade(id,p,n,d,albedo,direct,emission,environment,
+                                        rgb=shade(id,p,n,d,albedo,direct,emission,sky,
                                             reflectivity,rough,mode,corrected!=0u);
                                     }).else_([&]{rgb=direct+emission;});
                                 });
@@ -722,7 +727,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         });
                     });
                 });
-                output.write(xy, make_float4(safe_radiance(rgb, make_float3(environment)), 1.f));
+                output.write(xy, make_float4(safe_radiance(rgb, sky), 1.f));
             });
         }
 
@@ -732,6 +737,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _pending = {p, lo, hi, false};
             _face = 0u; _source_level = 1u; _level = 1u; _offset = 0u;
             _capture_env = frame.environment;
+            _capture_lighting_revision=frame.lighting_revision;
             _capture_materials = frame.material_colors;
             _capture_raster = frame.raster_capture;
             _capture_lit = frame.lit_capture;
@@ -775,7 +781,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     .dispatch(frame.assign_all ? std::max(_scene.mesh_count, 1u) : 1u);
             }
             if (frame.material_colors!=_capture_materials || frame.environment!=_capture_env ||
-                frame.lit_capture!=_capture_lit)
+                frame.lit_capture!=_capture_lit || frame.lighting_revision!=_capture_lighting_revision)
             {
                 for(U k=0;k<COUNT;++k)_refresh[k]=_probes[k].ready;
                 U slot=_baking?_active:selected;
@@ -785,7 +791,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     begin(slot,q.origin,q.lo,q.hi,frame);_refresh[slot]=false;
                 }else{
                     _capture_materials=frame.material_colors;_capture_env=frame.environment;
-                    _capture_lit=frame.lit_capture;
+                    _capture_lit=frame.lit_capture;_capture_lighting_revision=frame.lighting_revision;
                 }
             }
             if (frame.rebake_serial != _rebake_serial)
@@ -860,7 +866,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _mesh_probes = gpu.create_buffer<U>(std::max(scene.mesh_count, 1u));
             _lut = gpu.create_buffer<F4>(64u * 64u);
             init_raster(resolution);
-            _lighting.init(gpu,_static_raster?&_shadow_visibility:nullptr);
+            _lighting.init(gpu,_static_raster?&_shadow_visibility:nullptr,_static_raster?&_sun_visibility:nullptr);
             compile();
             if(_static_raster){_raster=make_main(&_primary_visibility);_raster_capture=make_capture(&_cube_visibility);}
         }
@@ -877,6 +883,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         bool baking() const override { return _baking; }
         U ready_shadow_maps() const override{return _lighting.completed();}
         U total_shadow_maps() const override{return _lighting.total();}
+        U ready_sky_samples() const override{return _lighting.sky_completed();}
+        U total_sky_samples() const override{return _lighting.sky_total();}
         F3 probe_position(U slot) const override
         {
             slot = std::min(slot, probes::COUNT - 1u);
@@ -885,9 +893,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         bool render(lcompute::Stream &stream, const Frame &frame, Image &output) override
         {
             bool native=bool(_static_raster);
-            _lighting.update(stream,native,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho){
-                draw(stream,_shadow_visibility,_shadow_depth,eye,f,r,u,extent,.0001f,
-                    DirectLighting::SIDE,DirectLighting::SIDE,ortho);
+            _lighting.update(stream,frame,native,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
+                auto &visibility=sun?_sun_visibility:_shadow_visibility;
+                auto &depth=sun?_sun_depth:_shadow_depth;
+                U side=sun?DirectLighting::SUN_SIDE:DirectLighting::SIDE;
+                draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
             });
             update(stream, frame);
             bool raster = frame.raster && _static_raster && _raster;
