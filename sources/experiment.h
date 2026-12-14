@@ -23,6 +23,7 @@ namespace research
         luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f),emitter_color=luisa::make_float3(1.f);
         float sun_strength=2.f,emitter_strength=1.f,sun_azimuth=35.f,sun_elevation=65.f;
         uint64_t lighting_revision=0u;
+        bool depth_reflections=true,legacy_reflection_fallback=false;
     };
 
     class Experiment
