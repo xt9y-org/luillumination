@@ -163,7 +163,7 @@ namespace research
         using S1 = lcompute::Shader1D<>;
         using CaptureShader = lcompute::Shader1D<U, F3, float, U, U>;
         using MainShader = lcompute::Shader2D<Image, F3, F3, F3, F3,
-            float, float, float, U, U, float, U, U, U, U, U, U>;
+            float, float, float, U, U, float, U, U, U, U, U, U, U, U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -448,10 +448,106 @@ namespace research
             return h;
         }
 
+        // Exact hit shading is deliberately nonrecursive: the hit receives
+        // the same direct light as a cubemap capture, never another reflection
+        // or a diffuse bounce. This also covers surfaces invisible to all probes.
+        lcompute::Float3 hit_radiance(lcompute::UInt id,lcompute::Float3 p,
+            lcompute::Float3 ray,lcompute::UInt materials,lcompute::Bool lit)
+        {
+            using namespace lcompute;
+            Float3 result=geometry_color(id,p,materials);
+            if_(lit,[&]{
+                auto n=probes::normal(_scene,id,ray,p);
+                Float3 gn=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
+                    _scene.triangles->read(id*5u+2u).xyz()));
+                if_(dot(gn,ray)>0.f,[&]{gn=-gn;});
+                result*=_lighting.irradiance(id,p,n,gn,UInt(0u));
+            });
+            return safe_radiance(result+_lighting.emission(_scene.triangles->read(id*5u+4u).xyz()),
+                make_float3(0.f));
+        }
+
+        Reflection exact_reflection(lcompute::UInt triangle,lcompute::Float3 p,
+            lcompute::Float3 gn,lcompute::Float3 r,lcompute::Float roughness,
+            lcompute::Float3 environment,lcompute::UInt materials,lcompute::Bool lit)
+        {
+            using namespace lcompute;using namespace probes;
+            // Do not run the expensive angular-cell traversal as well.
+            // One closest-hit query establishes the actual nearest surface,
+            // including geometry hidden from the cubemap's capture position.
+            Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+            Float3 origin=p+gn*epsilon;
+            auto [distance,id]=reference_trace(_scene,origin,r,1e30f);
+            Float3 rgb=environment;
+            UInt coverage=4u;
+            Bool need_rough_fallback=true;
+            if_(id!=INVALID,[&]{
+                Float3 hit=origin+r*distance;
+                Float3 normal=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
+                    _scene.triangles->read(id*5u+2u).xyz()));
+                if_(dot(normal,r)>0.f,[&]{normal=-normal;});
+                rgb=hit_radiance(id,hit,r,materials,lit);
+                coverage=5u;
+                // Keep the sharp surface signal in world space. A probe
+                // supplies only the filtered roughness lobe, and only if
+                // its capture contains the same visible surface.
+                if_(roughness>.035f,[&]{
+                    UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),
+                        std::max(_scene.mesh_count,1u)-1u);
+                    UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u),best_slot=INVALID;
+                    Float best_score=0.f;
+                    Float3 center=make_float3(0.f);
+                    for(auto k:dynamic_range(COUNT)){
+                        UInt slot=(assigned+k)%COUNT;
+                        auto meta=_metadata->read(slot*3u);
+                        if_(meta.w>.5f,[&]{
+                            Float score=_reflection_geometry.visibility_score(slot,id,meta.xyz(),hit,normal,distance);
+                            if_(score>best_score,[&]{best_score=score;best_slot=slot;center=meta.xyz();});
+                        });
+                    }
+                    if_((best_slot!=INVALID)&(best_score>.12f),[&]{
+                        auto delta=hit-center;
+                        // GGX alpha is perceptual roughness squared. Scale
+                        // its angular footprint by the ratio of hit distances.
+                        Float ratio=clamp(distance/max(length(delta),1e-5f),.0625f,16.f);
+                        Float adjusted=clamp(roughness*sqrt(ratio),0.f,1.f);
+                        auto blurred=filtered(best_slot,normalize(delta),adjusted,UInt(INVALID),UInt(INVALID),
+                            center,hit);
+                        Float blend=clamp((roughness-.035f)/.18f,0.f,1.f);
+                        blend=blend*blend*(3.f-2.f*blend);
+                        rgb=rgb+(blurred-rgb)*blend;
+                        coverage=1u;need_rough_fallback=false;
+                    });
+                });
+            });
+            // When the lobe cannot be reconstructed from any probe, use a
+            // small, deterministic receiver-space GGX quadrature instead of
+            // stretching a foreground cube across unrelated background.
+            // Bounded to three additional first-hit queries, no history.
+            if_(need_rough_fallback&(roughness>.12f),[&]{
+                Float3 sum=rgb;Float weight=1.f;
+                for(auto k:dynamic_range(3u)){
+                    auto h=ggx(r,roughness,(cast<float>(k)+.5f)/3.f,
+                        (cast<float>(k)+1.f)/4.f);
+                    auto l=normalize(2.f*dot(r,h)*h-r);
+                    Float w=max(dot(r,l),0.f);
+                    if_((w>0.f)&(dot(gn,l)>0.f),[&]{
+                        auto [t,j]=reference_trace(_scene,origin,l,1e30f);
+                        Float3 value=environment;
+                        if_(j!=INVALID,[&]{value=hit_radiance(j,origin+l*t,l,materials,lit);});
+                        sum+=value*w;weight+=w;
+                    });
+                }
+                rgb=sum/max(weight,1e-6f);
+            });
+            return {rgb,coverage};
+        }
+
         auto shade(lcompute::UInt triangle, lcompute::Float3 p, lcompute::Float3 n, lcompute::Float3 d,
             lcompute::Float3 color, lcompute::Float3 direct, lcompute::Float3 emission, lcompute::Float3 environment,
             lcompute::Float mirror, lcompute::Float rough, lcompute::UInt mode, lcompute::Bool corrected,
-            lcompute::Bool depth_aware,lcompute::Bool legacy_fallback)
+            lcompute::Bool depth_aware,lcompute::Bool legacy_fallback,lcompute::Bool exact_visibility,
+            lcompute::UInt materials,lcompute::Bool lit)
         {
             using namespace lcompute;
             Float3 gn=normalize(cross(_scene.triangles->read(triangle*5u+1u).xyz(),
@@ -461,8 +557,14 @@ namespace research
             // A smooth shading normal must not launch the reflection into
             // the actual receiver triangle at a grazing angle.
             if_(dot(r,gn)<=0.f,[&]{r=normalize(d-2.f*dot(d,gn)*gn);});
-            auto reflection=environment_reflection(triangle,p,r,rough,environment,corrected,depth_aware,legacy_fallback);
-            auto reflected=reflection.radiance;
+            Float3 reflected=environment;UInt coverage=0u;
+            if_(corrected&depth_aware&exact_visibility,[&]{
+                auto reflection=exact_reflection(triangle,p,gn,r,rough,environment,materials,lit);
+                reflected=reflection.radiance;coverage=reflection.coverage;
+            }).else_([&]{
+                auto reflection=environment_reflection(triangle,p,r,rough,environment,corrected,depth_aware,legacy_fallback);
+                reflected=reflection.radiance;coverage=reflection.coverage;
+            });
             Float3 f0 = make_float3(1.f);
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
             // The split-sum lookup is a continuous 2D function of NdotV
@@ -484,10 +586,11 @@ namespace research
             auto specular = reflected * clamp(f0 * lut.x + lut.y, make_float3(0.f), make_float3(1.f));
             auto rgb = emission + direct * (1.f - mirror) + specular * mirror;
             Float3 debug=make_float3(.3f);
-            if_(reflection.coverage==1u,[&]{debug=make_float3(.05f,.85f,.1f);});
-            if_(reflection.coverage==2u,[&]{debug=make_float3(1.f,.65f,.04f);});
-            if_(reflection.coverage==3u,[&]{debug=make_float3(.95f,.03f,.03f);});
-            if_(reflection.coverage==4u,[&]{debug=make_float3(.05f,.55f,.95f);});
+            if_(coverage==1u,[&]{debug=make_float3(.05f,.85f,.1f);});
+            if_(coverage==2u,[&]{debug=make_float3(1.f,.65f,.04f);});
+            if_(coverage==3u,[&]{debug=make_float3(.95f,.03f,.03f);});
+            if_(coverage==4u,[&]{debug=make_float3(.05f,.55f,.95f);});
+            if_(coverage==5u,[&]{debug=make_float3(.65f,.2f,.95f);});
             return safe_radiance(ite(mode==9u,debug,ite(mode==1u,reflected,rgb)),color);
         }
 
@@ -717,7 +820,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace probes;
             return _gpu.compile<2>([&, visibility_buffer](ImageFloat output, Float3 eye,
                 Float3 forward, Float3 right, Float3 up, Float tan_fov, Float environment,
-                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, UInt override_reflectivity,UInt depth_aware,UInt legacy_fallback) {
+                Float mirror, UInt mode, UInt materials, Float roughness, UInt corrected, UInt selected, UInt override_roughness, UInt override_reflectivity,UInt depth_aware,UInt legacy_fallback,UInt exact_visibility,UInt lit_capture) {
                 auto xy = dispatch_id().xy();
                 auto size = dispatch_size().xy();
                 Float2 uv = (make_float2(cast<float>(xy.x), cast<float>(xy.y)) + .5f) /
@@ -786,7 +889,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                 }).else_([&]{
                                     if_((reflectivity>0.f)|(mode==1u)|(mode==9u),[&]{
                                         rgb=shade(id,p,n,d,albedo,direct,emission,sky,
-                                            reflectivity,rough,mode,corrected!=0u,depth_aware!=0u,legacy_fallback!=0u);
+                                            reflectivity,rough,mode,corrected!=0u,depth_aware!=0u,legacy_fallback!=0u,
+                                            exact_visibility!=0u,materials,lit_capture!=0u);
                                     }).else_([&]{rgb=direct+emission;});
                                 });
                             });
@@ -988,7 +1092,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 frame.tan_half_fov, frame.environment, frame.reflectivity, frame.reflection_mode,
                 U(frame.material_colors), frame.reflection_roughness, U(frame.parallax),
                 std::min(frame.reflection_slot, probes::COUNT - 1u), U(frame.roughness_override),U(frame.reflectivity_override),
-                U(frame.depth_reflections),U(frame.legacy_reflection_fallback)).dispatch(output.size());
+                U(frame.depth_reflections),U(frame.legacy_reflection_fallback),
+                U(frame.exact_reflection_visibility),U(frame.lit_capture)).dispatch(output.size());
             return true;
         }
     };
