@@ -20,6 +20,7 @@ namespace research
     public:
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
+        virtual void bake_progress() const {}
 
         virtual bool render(
             lcompute::Stream &stream, const Frame &frame, lcompute::Image<float> &output
@@ -41,6 +42,7 @@ namespace research
             : _settings(settings),_renderer(gpu,stream,scene,geometry,resolution,probe_origin){}
 
         const char *name() const override{return "Direct lighting + parallax reflections";}
+        void bake_progress() const override{_renderer.bake_progress(_settings);}
 
         bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) override
         {

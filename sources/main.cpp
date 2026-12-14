@@ -249,6 +249,8 @@ namespace renderer
 
             ImGui::Separator();
             if(research::reflections::edit_settings(REFLECTIONS))reset();
+            for(const auto &experiment:EXPERIMENTS)
+                if(experiment->algorithm)experiment->algorithm->bake_progress();
             ImGui::Separator();
             ImGui::Checkbox("Show reference",&SHOW_REFERENCE);
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);

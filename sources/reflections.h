@@ -644,6 +644,11 @@ namespace research::reflections
                 return changed;
             }
 
+            U submitted_shadow_faces() const{return _next;}
+            U total_shadow_faces() const{return 6u*_acceleration.direct_count;}
+            U submitted_sky_receivers() const{return _sky_next;}
+            U total_sky_receivers() const{return _acceleration.sky_count;}
+
             lcompute::Float3 environment(){return _settings->read(1u).xyz();}
 
             struct State {
@@ -1255,6 +1260,21 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         Renderer(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,
             const Geometry &geometry,luisa::uint2 resolution)
             : Renderer(gpu,stream,scene,geometry,resolution,(scene.scene_min+scene.scene_max)*.5f){}
+
+        // CPU submission counters: never stall the graphics stream for UI readback.
+        void bake_progress(const Settings &settings) const
+        {
+            char label[96];
+            std::snprintf(label,sizeof(label),"Cubemap: %u/6 faces%s",_face,
+                _face<6u?(settings.reflectivity>0.f?" queued":" (paused)"):" queued");
+            ImGui::ProgressBar(float(_face)/6.f,ImVec2(-1.f,0.f),label);
+            auto total=_lighting.total_shadow_faces(),done=_lighting.submitted_shadow_faces();
+            if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued",done,total);
+            if(settings.sky_enabled&&settings.environment>0.f&&
+                _lighting.submitted_sky_receivers()<_lighting.total_sky_receivers())
+                ImGui::Text("Sky bake: %.1f%% queued",100.f*float(_lighting.submitted_sky_receivers())/
+                    float(_lighting.total_sky_receivers()));
+        }
 
         // retain_output is only for a persistent image not written by any other pass.
         // The default API always writes the requested output.
