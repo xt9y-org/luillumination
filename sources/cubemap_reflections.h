@@ -477,7 +477,13 @@ namespace research
             // including geometry hidden from the cubemap's capture position.
             Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
             Float3 origin=p+gn*epsilon;
-            auto [distance,id]=reference_trace(_scene,origin,r,1e30f);
+            UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),
+                std::max(_scene.mesh_count,1u)-1u);
+            UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u),candidate=INVALID;
+            if_(_metadata->read(assigned*3u).w>.5f,[&]{
+                candidate=_reflection_geometry.hint(assigned,box_direction(assigned,p,r,Bool(true)));
+            });
+            auto [distance,id]=_reflection_geometry.trace_exact(triangle,candidate,origin,r);
             Float3 rgb=environment;
             UInt coverage=4u;
             Bool need_rough_fallback=true;
@@ -492,9 +498,7 @@ namespace research
                 // supplies only the filtered roughness lobe, and only if
                 // its capture contains the same visible surface.
                 if_(roughness>.035f,[&]{
-                    UInt mesh=min(cast<U>(_scene.triangles->read(triangle*5u).w),
-                        std::max(_scene.mesh_count,1u)-1u);
-                    UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u),best_slot=INVALID;
+                    UInt best_slot=INVALID;
                     Float best_score=0.f;
                     Float3 center=make_float3(0.f);
                     for(auto k:dynamic_range(COUNT)){
@@ -532,7 +536,7 @@ namespace research
                     auto l=normalize(2.f*dot(r,h)*h-r);
                     Float w=max(dot(r,l),0.f);
                     if_((w>0.f)&(dot(gn,l)>0.f),[&]{
-                        auto [t,j]=reference_trace(_scene,origin,l,1e30f);
+                        auto [t,j]=_reflection_geometry.trace_exact(triangle,UInt(INVALID),origin,l);
                         Float3 value=environment;
                         if_(j!=INVALID,[&]{value=hit_radiance(j,origin+l*t,l,materials,lit);});
                         sum+=value*w;weight+=w;
