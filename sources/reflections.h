@@ -1031,6 +1031,8 @@ namespace research::reflections
         bool _reflection_valid=false;
         bool _reflection_history=false;
         bool _capture_turn=false;
+        bool _bake_deferred=false;
+        U _still_frames=0u;
         std::optional<Settings> _shaded_settings;
         const Image *_shaded_output=nullptr;
 
@@ -1312,41 +1314,59 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const auto p0=f+r*inv_x,p1=f-r*inv_x,p2=f+u*inv_y,p3=f-u*inv_y;
             const std::array<F3,5> normals{p0,p1,p2,p3,f};
             const std::array<double,5> constants{0.,0.,0.,0.,-double(near_plane)};
+            const double scale=1.+std::abs(double(inv_x))+std::abs(double(inv_y));
             auto outside=[&](const RasterRange &range){
+                auto absolute_extent=[](float lo,float hi,float eye){
+                    return std::max(std::abs(double(lo)),std::abs(double(hi)))+std::abs(double(eye));
+                };
+                double extent=absolute_extent(range.lo.x,range.hi.x,eye.x)+
+                    absolute_extent(range.lo.y,range.hi.y,eye.y)+absolute_extent(range.lo.z,range.hi.z,eye.z);
+                double guard=1e-5*(1.+extent*scale);
                 for(U k=0;k<5u;++k){
                     auto n=normals[k];
                     double x=double(n.x)*(double(n.x>=0.f?range.hi.x:range.lo.x)-eye.x);
                     double y=double(n.y)*(double(n.y>=0.f?range.hi.y:range.lo.y)-eye.y);
                     double z=double(n.z)*(double(n.z>=0.f?range.hi.z:range.lo.z)-eye.z);
-                    // Account for cancellation in shader projection (not just
-                    // in the already combined plane coefficient).
-                    auto absolute_extent=[](float lo,float hi,float eye){
-                        return std::max(std::abs(double(lo)),std::abs(double(hi)))+std::abs(double(eye));
-                    };
-                    double extent=absolute_extent(range.lo.x,range.hi.x,eye.x)+
-                        absolute_extent(range.lo.y,range.hi.y,eye.y)+absolute_extent(range.lo.z,range.hi.z,eye.z);
-                    double scale=1.+std::abs(double(inv_x))+std::abs(double(inv_y));
-                    double guard=1e-5*(1.+extent*scale);
                     if(x+y+z+constants[k]<-guard)return true;
                 }
                 return false;
             };
             // Keep the fullscreen background primitive and original triangle
             // IDs. Coalesce nearby visible ranges to bound CPU draw overhead.
-            U first=0u,end=0u;
-            auto emit=[&](U a,U b){
-                if(b>a)draws.emplace_back(luisa::span<VertexBufferView const>{},
-                    (b-a)*3u,1u,0u,int(a*3u+3u));
-            };
-            bool have=false;
-            draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
+            struct Span {U first,end;};
+            std::vector<Span> spans;
+            spans.reserve(_raster_ranges.size());
             for(const auto &range:_raster_ranges){
                 if(outside(range))continue;
-                if(!have){first=range.first;end=range.end;have=true;}
-                else if(range.first<=end+512u)end=range.end;
-                else{emit(first,end);first=range.first;end=range.end;}
+                if(!spans.empty()&&range.first<=spans.back().end+512u)
+                    spans.back().end=range.end;
+                else spans.push_back({range.first,range.end});
             }
-            if(have)emit(first,end);
+            // Bound draw-call overhead by filling the smallest rejected gaps
+            // first. This can only submit extra geometry, never remove it.
+            constexpr size_t max_spans=64u;
+            if(spans.size()>max_spans){
+                struct Gap {U size;size_t index;};
+                std::vector<Gap> gaps;
+                gaps.reserve(spans.size()-1u);
+                for(size_t i=1u;i<spans.size();++i)
+                    gaps.push_back({spans[i].first-spans[i-1u].end,i});
+                const size_t merge_count=spans.size()-max_spans;
+                std::nth_element(gaps.begin(),gaps.begin()+merge_count,gaps.end(),
+                    [](const Gap &a,const Gap &b){return a.size<b.size;});
+                std::vector<bool> merge(spans.size(),false);
+                for(size_t i=0u;i<merge_count;++i)merge[gaps[i].index]=true;
+                size_t write=0u;
+                for(size_t i=1u;i<spans.size();++i){
+                    if(merge[i])spans[write].end=spans[i].end;
+                    else spans[++write]=spans[i];
+                }
+                spans.resize(write+1u);
+            }
+            draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
+            for(const auto &span:spans)
+                draws.emplace_back(luisa::span<VertexBufferView const>{},
+                    (span.end-span.first)*3u,1u,0u,int(span.first*3u+3u));
         }
 
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
@@ -1491,14 +1511,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             char label[96];
             std::snprintf(label,sizeof(label),"Cubemap: %u/6 faces%s",_face,
-                _face<6u?(settings.reflectivity>0.f?" queued":" (paused)"):" queued");
+                _face<6u?(settings.reflectivity>0.f&&!_bake_deferred?" queued":" (paused)"):" queued");
             ImGui::ProgressBar(float(_face)/6.f,ImVec2(-1.f,0.f),label);
             auto total=_lighting.total_shadow_faces(),done=_lighting.submitted_shadow_faces();
-            if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued",done,total);
+            if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued%s",done,total,
+                _bake_deferred?" (paused while moving)":"");
             if(detail::DirectLighting::needs_sky(settings)&&
                 _lighting.submitted_sky_receivers()<_lighting.total_sky_receivers())
-                ImGui::Text("Sky bake: %.1f%% queued",100.f*float(_lighting.submitted_sky_receivers())/
-                    float(_lighting.total_sky_receivers()));
+                ImGui::Text("Sky bake: %.1f%% queued%s",100.f*float(_lighting.submitted_sky_receivers())/
+                    float(_lighting.total_sky_receivers()),_bake_deferred?" (paused while moving)":"");
         }
 
         // retain_output is only for a persistent image not written by any other pass.
@@ -1514,14 +1535,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const auto ray_right=view.right*(view.tan_half_fov*float(size.x)/float(size.y));
             const auto ray_up=view.up*view.tan_half_fov;
             const bool capture_pending=_face<6u&&settings.reflectivity>0.f;
-            const bool capture_now=capture_pending&&(_capture_turn||!_lighting.pending(settings));
-            if(capture_pending)_capture_turn=!_capture_turn;
+            // Do not submit a full shadow/cubemap draw or a sky ray batch
+            // alongside interactive camera motion. Resume after a short
+            // quiet period so intermittent input does not cause bake spikes.
+            _still_frames=moving?0u:std::min(_still_frames+1u,3u);
+            const bool allow_bake=_still_frames>=3u;
+            _bake_deferred=!allow_bake&&(capture_pending||_lighting.pending(settings));
+            const bool capture_now=allow_bake&&capture_pending&&(_capture_turn||!_lighting.pending(settings));
+            if(allow_bake&&capture_pending)_capture_turn=!_capture_turn;
             bool changed=_lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
                 auto &depth=sun?_sun_depth:_shadow_depth;
                 U side=sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
-            },!capture_now,moving);
+            },allow_bake&&!capture_now,moving);
             if(capture_now){
                 raster_capture(stream,_probe_origin,_face);
                 ++_face;
