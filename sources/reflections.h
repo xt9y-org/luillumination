@@ -424,11 +424,17 @@ namespace research::reflections
                 });
                 Float value=0.f,weights=0.f;
                 // Small tent PCF with receiver-plane depth correction.
-                for(auto k:dynamic_range(9u)){
-                    Int x=cast<int>(cell.x)+cast<int>(k%3u)-1;
-                    Int y=cast<int>(cell.y)+cast<int>(k/3u)-1;
-                    auto delta=make_float2(cast<float>(x),cast<float>(y))-pixel;
-                    Float w=max(0.f,1.5f-abs(delta.x))*max(0.f,1.5f-abs(delta.y));
+                Int cx=cast<int>(cell.x),cy=cast<int>(cell.y);
+                auto offset=cell-pixel;
+                for(auto j:dynamic_range(3u)){
+                    Int y=cy+cast<int>(j)-1;
+                    Float dy=offset.y+cast<float>(j)-1.f;
+                    Float wy=max(0.f,1.5f-abs(dy));
+                    for(auto i:dynamic_range(3u)){
+                    Int x=cx+cast<int>(i)-1;
+                    Float dx=offset.x+cast<float>(i)-1.f;
+                    auto delta=make_float2(dx,dy);
+                    Float w=max(0.f,1.5f-abs(dx))*wy;
                     // Clamp only texture addressing, never extrapolate from a
                     // border texel when the receiver is outside the shadow view.
                     Float visible=1.f;
@@ -438,6 +444,7 @@ namespace research::reflections
                         visible=ite(depth+dot(delta,slopes)<=stored+bias()*3.f,1.f,0.f);
                     });
                     value+=visible*w;weights+=w;
+                    }
                 }
                 return value/max(weights,1e-6f);
             }
@@ -673,7 +680,8 @@ namespace research::reflections
                 using namespace lcompute;
                 Float3 sun=_settings->read(0u).xyz();
                 Bool sv=(_valid->read(0u)!=0u)&(dot(sun,sun)>0.f);
-                Bool kv=(_valid->read(1u)!=0u)&(dot(sky,sky)>0.f);
+                Bool kv=false;
+                if(_acceleration.sky_count)kv=(_valid->read(1u)!=0u)&(dot(sky,sky)>0.f);
                 Bool ev=false;
                 if(_acceleration.direct_count)ev=_valid->read(2u)!=0u;
                 Float3 f=make_float3(0.f),r=make_float3(0.f),u=make_float3(0.f);
@@ -687,6 +695,11 @@ namespace research::reflections
 
             // All values are incident irradiance / pi, ready for multiplication
             // by the receiver's diffuse albedo. Sun strength is normal irradiance.
+            static lcompute::Bool has_light(const State &lights)
+            {
+                return lights.sun_valid|lights.sky_valid|lights.emit_valid;
+            }
+
             lcompute::Float3 irradiance(lcompute::UInt id,lcompute::Float3 p,
                 const probes::Surface &surface,const State &lights)
             {
@@ -1002,10 +1015,12 @@ namespace research::reflections
             lcompute::Float3 ray,lcompute::UInt materials,const detail::DirectLighting::State &lights)
         {
             using namespace lcompute;
-            auto surface=detail::probes::surface(_scene,id,ray,p);
-            Float3 result=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
-            return safe_radiance(result+_scene.field(id,4u).xyz(),
-                make_float3(0.f));
+            Float3 result=_scene.field(id,4u).xyz();
+            if_(detail::DirectLighting::has_light(lights),[&]{
+                auto surface=detail::probes::surface(_scene,id,ray,p);
+                result+=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
+            });
+            return safe_radiance(result,make_float3(0.f));
         }
 
         static lcompute::Float3 reflection_normal(lcompute::Float3 n,lcompute::Float3 gn,lcompute::Float3 d)
@@ -1231,8 +1246,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto surface=detail::probes::surface(_scene,id,d,p);
                     auto n=surface.normal,gn=surface.geometric;
                     auto lights=_lighting.state(sky);
-                    auto albedo=geometry_color(id,surface,materials);
-                    auto direct=albedo*_lighting.irradiance(id,p,surface,lights);
+                    Float3 direct=make_float3(0.f);
+                    // At unit reflectivity the existing Fresnel term is exactly
+                    // one: primary diffuse illumination cannot contribute.
+                    if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
+                        direct=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
+                    });
                     auto emission=_scene.field(id,4u).xyz();
                     rgb=direct+emission;
                     if_(mirror>0.f,[&]{
