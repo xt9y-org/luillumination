@@ -587,7 +587,11 @@ namespace research::reflections
                     _sun_ready=false;
                     stream<<_mark(0u,0u).dispatch(1u);
                 }
-                if(!_previous||*_previous!=settings){
+                if(!_previous||_previous->sun_enabled!=settings.sun_enabled||
+                _previous->sky_enabled!=settings.sky_enabled||_previous->sun_color!=settings.sun_color||
+                _previous->sky_color!=settings.sky_color||_previous->sun_strength!=settings.sun_strength||
+                _previous->sun_azimuth!=settings.sun_azimuth||_previous->sun_elevation!=settings.sun_elevation||
+                _previous->environment!=settings.environment){
                     _previous=settings;
                     auto color=[](const std::array<float,3> &v){return luisa::make_float3(v[0],v[1],v[2]);};
                     stream<<_set(pack(color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f)),
@@ -866,6 +870,15 @@ namespace research::reflections
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
         U _face=0u;
         F3 _probe_origin;
+        std::optional<View> _visibility_view;
+        bool _reflection_valid=false;
+
+        static bool same_view(const View &a,const View &b)
+        {
+            auto same=[](F3 x,F3 y){return x.x==y.x&&x.y==y.y&&x.z==y.z;};
+            return same(a.position,b.position)&&same(a.forward,b.forward)&&same(a.right,b.right)&&
+                same(a.up,b.up)&&a.tan_half_fov==b.tan_half_fov;
+        }
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
@@ -1204,16 +1217,24 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 U side=sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
             });
-            if(_face<6u){
+            if(_face<6u&&settings.reflectivity>0.f){
                 raster_capture(stream,_probe_origin,_face);
                 ++_face;
             }
             auto size=output.size();
-            draw(stream,_primary_visibility,_primary_depth,view.position,view.forward,view.right,view.up,
-                view.tan_half_fov,.0001f,size.x,size.y);
-            if(settings.reflectivity>0.f)
+            if(!_visibility_view||!same_view(*_visibility_view,view)){
+                draw(stream,_primary_visibility,_primary_depth,view.position,view.forward,view.right,view.up,
+                    view.tan_half_fov,.0001f,size.x,size.y);
+                _visibility_view=view;
+                _reflection_valid=false;
+            }
+            // Static geometry, fixed camera: the exact hit IDs and distances
+            // do not depend on lighting, material colors or reflection weight.
+            if(settings.reflectivity>0.f&&!_reflection_valid){
                 stream<<_trace_raster(view.position,view.forward,view.right,view.up,_probe_origin,
                     view.tan_half_fov,U(_face==6u)).dispatch(size);
+                _reflection_valid=true;
+            }
             stream<<_raster(output,view.position,view.forward,view.right,view.up,
                 view.tan_half_fov,settings.reflectivity,U(settings.model_materials)).dispatch(size);
         }
