@@ -594,8 +594,11 @@ namespace renderer
 
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
-            if (COMPARISON.selected != 0 && (VIEW_MODE != 4 || MATERIAL_MODE!=0))
-                ImGui::TextWrapped("Select direct lighting only and model materials. For comparison disable sun and use the original white environment and emitter settings; depth 2 includes direct sky paths.");
+            bool matching_sources=(!SUN_ENABLED||SUN_STRENGTH==0.f)&&SKY_ENABLED&&EMITTERS_ENABLED&&
+                EMITTER_STRENGTH==1.f&&SKY_COLOR[0]==1.f&&SKY_COLOR[1]==1.f&&SKY_COLOR[2]==1.f&&
+                EMITTER_COLOR[0]==1.f&&EMITTER_COLOR[1]==1.f&&EMITTER_COLOR[2]==1.f;
+            if (COMPARISON.selected != 0 && (VIEW_MODE != 4 || MATERIAL_MODE!=0 || !matching_sources))
+                ImGui::TextWrapped("For a meaningful reference comparison use direct lighting only, model materials, sun disabled, white environment and original emissive settings. The original reference can still contain indirect bounces.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
