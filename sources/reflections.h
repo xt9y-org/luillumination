@@ -368,12 +368,9 @@ namespace research::reflections
             const SceneData &_acceleration;
             lcompute::Buffer<float> _depth;
             const lcompute::Image<U> *_sun_raster=nullptr;
-            lcompute::Buffer<F4> _params,_settings;
+            lcompute::Buffer<F4> _params;
             lcompute::Buffer<luisa::float2> _sky;
-            lcompute::Buffer<U> _valid;
             lcompute::Shader1D<U> _copy;
-            lcompute::Shader1D<U,U> _mark;
-            lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
             lcompute::Shader1D<> _prepare_sky_pattern;
             lcompute::Buffer<F4> _sky_pattern;
             lcompute::Shader1D<U> _prepare_sky_receivers;
@@ -530,7 +527,6 @@ namespace research::reflections
                 using namespace lcompute;
                 _depth=gpu.create_buffer<float>(std::max(size_t(1),size_t(_acceleration.direct_count)*6u*SIDE*SIDE));
                 _sun_raster=&sun_raster;
-                _valid=gpu.create_buffer<U>(3u);
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
                 _sky_pattern=gpu.create_buffer<F4>(SKY_SPP);
@@ -548,12 +544,6 @@ namespace research::reflections
                     _data[i+2u]=luisa::make_float4(v.flux.x,v.flux.y,v.flux.z,v.area);
                 }
                 _params=gpu.create_buffer<F4>(_data.size());
-                _settings=gpu.create_buffer<F4>(5u);
-                _mark=gpu.compile<1>([&](UInt i,UInt v){_valid->write(i,v);});
-                _set=gpu.compile<1>([&](Float4 sun,Float4 sky,Float4 f,Float4 r,Float4 u){
-                    _settings->write(0u,sun);_settings->write(1u,sky);
-                    _settings->write(2u,f);_settings->write(3u,r);_settings->write(4u,u);
-                });
                 {
                     _copy=gpu.compile<1>([&,raster=&raster](UInt map){
                         UInt i=dispatch_id().x;
@@ -620,10 +610,8 @@ namespace research::reflections
                 _need_sun=settings.sun_enabled&&settings.sun_strength>0.f;
                 _need_sky=settings.sky_enabled&&settings.environment>0.f;
                 if(!_initialized){
-                    stream<<_prepare_sky_pattern().dispatch(SKY_SPP)
-                        <<_params.copy_from(_data.data())<<_mark(0u,0u).dispatch(1u)
-                        <<_mark(1u,U(_acceleration.sky_count==0u)).dispatch(1u)
-                        <<_mark(2u,U(_acceleration.direct_count==0u)).dispatch(1u);
+                    stream<<_prepare_sky_pattern().dispatch(SKY_SPP);
+                    if(_acceleration.direct_count)stream<<_params.copy_from(_data.data());
                     _initialized=true;
                     changed=true;
                 }
@@ -631,7 +619,6 @@ namespace research::reflections
                     _azimuth=settings.sun_azimuth;_elevation=settings.sun_elevation;
                     sun_basis(_azimuth,_elevation);
                     _sun_ready=false;
-                    stream<<_mark(0u,0u).dispatch(1u);
                     changed=true;
                 }
                 if(!_previous||_previous->sun_enabled!=settings.sun_enabled||
@@ -641,17 +628,13 @@ namespace research::reflections
                 _previous->environment!=settings.environment){
                     _previous=settings;
                     changed=true;
-                    auto color=[](const std::array<float,3> &v){return luisa::make_float3(v[0],v[1],v[2]);};
-                    stream<<_set(pack(color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f)),
-                        pack(color(settings.sky_color)*(settings.sky_enabled?settings.environment:0.f)),
-                        pack(_sun_f),pack(_sun_r),pack(_sun_u)).dispatch(1u);
+
                 }
                 if(!bake)return changed;
                 if(_need_sun&&!_sun_ready){
                     auto eye=center()-_sun_f*(2.f*radius());
                     draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
                     _sun_ready=true;
-                    stream<<_mark(0u,1u).dispatch(1u);
                     return true;
                 }
                 if(_next<6u*_acceleration.direct_count){
@@ -660,7 +643,6 @@ namespace research::reflections
                     auto eye=_acceleration.direct[map/6u].position;
                     draw(eye,f,r,u,1.f,0.f,false);stream<<_copy(map).dispatch(SIDE*SIDE);
                     if(_next==6u*_acceleration.direct_count){
-                        stream<<_mark(2u,1u).dispatch(1u);
                         return true;
                     }
                     return changed;
@@ -672,7 +654,6 @@ namespace research::reflections
                         <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
                     if(_sky_next==_acceleration.sky_count){
-                        stream<<_mark(1u,1u).dispatch(1u);
                         return true;
                     }
                 }
@@ -684,30 +665,34 @@ namespace research::reflections
             U submitted_sky_receivers() const{return _sky_next;}
             U total_sky_receivers() const{return _acceleration.sky_count;}
 
-            lcompute::Float3 environment(){return _settings->read(1u).xyz();}
+            // The same ordered stream writes the baked maps before shading.
+            // Their publication state and light parameters are dispatch uniforms,
+            // not per-pixel storage-buffer reads or separate update kernels.
+            struct Uniforms {
+                F3 sun,sky,f,r,u;
+                U valid;
+            };
+            Uniforms uniforms(const Settings &settings) const
+            {
+                auto color=[](const std::array<float,3> &v){return luisa::make_float3(v[0],v[1],v[2]);};
+                auto sun=color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
+                auto sky=color(settings.sky_color)*(settings.sky_enabled?settings.environment:0.f);
+                auto nonzero=[](F3 c){return c.x!=0.f||c.y!=0.f||c.z!=0.f;};
+                U valid=(_sun_ready&&nonzero(sun)?1u:0u)|
+                    (_acceleration.sky_count&&_sky_next==_acceleration.sky_count&&nonzero(sky)?2u:0u)|
+                    (_acceleration.direct_count&&_next==6u*_acceleration.direct_count?4u:0u);
+                return {sun,sky,_sun_f,_sun_r,_sun_u,valid};
+            }
 
             struct State {
                 lcompute::Float3 sun,sky,f,r,u;
                 lcompute::Bool sun_valid,sky_valid,emit_valid;
             };
 
-            // All shaded surfaces in this pixel see the same published lights.
-            State state(lcompute::Float3 sky)
+            static State state(lcompute::Float3 sun,lcompute::Float3 sky,
+                lcompute::Float3 f,lcompute::Float3 r,lcompute::Float3 u,lcompute::UInt valid)
             {
-                using namespace lcompute;
-                Float3 sun=_settings->read(0u).xyz();
-                Bool sv=(_valid->read(0u)!=0u)&(dot(sun,sun)>0.f);
-                Bool kv=false;
-                if(_acceleration.sky_count)kv=(_valid->read(1u)!=0u)&(dot(sky,sky)>0.f);
-                Bool ev=false;
-                if(_acceleration.direct_count)ev=_valid->read(2u)!=0u;
-                Float3 f=make_float3(0.f),r=make_float3(0.f),u=make_float3(0.f);
-                if_(sv,[&]{
-                    f=_settings->read(2u).xyz();
-                    r=_settings->read(3u).xyz();
-                    u=_settings->read(4u).xyz();
-                });
-                return {sun,sky,f,r,u,sv,kv,ev};
+                return {sun,sky,f,r,u,(valid&1u)!=0u,(valid&2u)!=0u,(valid&4u)!=0u};
             }
 
             // All values are incident irradiance / pi, ready for multiplication
@@ -948,7 +933,7 @@ namespace research::reflections
         using F3=luisa::float3;
         using U=uint32_t;
         using Image=lcompute::Image<float>;
-        using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,float,U>;
+        using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,float,U,F3,F3,F3,F3,F3,U>;
         using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,float,U>;
 
         lcompute::Device &_gpu;
@@ -1250,19 +1235,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             using namespace lcompute;using namespace detail::probes;
             return _gpu.compile<2>([&](ImageFloat output,Float3 eye,Float3 forward,Float3 right,Float3 up,
-                Float tan_fov,Float mirror,UInt materials){
+                Float tan_fov,Float mirror,UInt materials,Float3 sun,Float3 sky,
+                Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 auto uv=(make_float2(cast<float>(xy.x),cast<float>(xy.y))+.5f)/
                     make_float2(cast<float>(size.x),cast<float>(size.y));
                 auto d=normalize(forward+tan_fov*((2.f*uv.x-1.f)*cast<float>(size.x)/cast<float>(size.y)*right+
                     (1.f-2.f*uv.y)*up));
-                Float3 sky=_lighting.environment(),rgb=sky;
+                Float3 rgb=sky;
                 auto [t,id]=primary_hit(xy,d,forward);
                 if_(id!=INVALID,[&]{
                     auto p=eye+d*t;
                     auto surface=detail::probes::surface(_scene,id,d,p);
                     auto n=surface.normal,gn=surface.geometric;
-                    auto lights=_lighting.state(sky);
+                    auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
                     Float3 direct=make_float3(0.f);
                     // At unit reflectivity the existing Fresnel term is exactly
                     // one: primary diffuse illumination cannot contribute.
@@ -1363,8 +1349,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
                 return false;
+            const auto lights=_lighting.uniforms(settings);
             stream<<_raster(output,view.position,view.forward,view.right,view.up,
-                view.tan_half_fov,settings.reflectivity,U(settings.model_materials)).dispatch(size);
+                view.tan_half_fov,settings.reflectivity,U(settings.model_materials),
+                lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
             _shaded_settings=settings;
             _shaded_output=&output;
             return true;
