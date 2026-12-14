@@ -386,9 +386,7 @@ namespace research::reflections
             lcompute::Buffer<float> _sky_ray_results;
             std::vector<F4> _data;
             U _next=0u,_sky_next=0u;
-            std::optional<Settings> _previous;
-            bool _initialized=false,_sun_ready=false;
-            bool _need_sun=true,_need_sky=true;
+            bool _sun_ready=false;
             bool _pattern_ready=false;
             float _azimuth=-1000.f,_elevation=-1000.f;
             F3 _sun_f{},_sun_r{},_sun_u{};
@@ -540,7 +538,7 @@ namespace research::reflections
                 return luisa::make_float3(basis[face][axis][0],basis[face][axis][1],basis[face][axis][2]);
             }
 
-            void init(lcompute::Device &gpu,const lcompute::Image<U> &raster,const lcompute::Image<U> &sun_raster)
+            void init(lcompute::Device &gpu,lcompute::Stream &stream,const lcompute::Image<U> &raster,const lcompute::Image<U> &sun_raster)
             {
                 using namespace lcompute;
                 _depth=gpu.create_buffer<float>(std::max(size_t(1),size_t(_acceleration.direct_count)*6u*SIDE*SIDE));
@@ -562,6 +560,7 @@ namespace research::reflections
                     _data[i+2u]=luisa::make_float4(v.flux.x,v.flux.y,v.flux.z,v.area);
                 }
                 _params=gpu.create_buffer<F4>(_data.size());
+                if(_acceleration.direct_count)stream<<_params.copy_from(_data.data());
                 {
                     _copy=gpu.compile<1>([&,raster=&raster](UInt map){
                         UInt i=dispatch_id().x;
@@ -647,31 +646,16 @@ namespace research::reflections
             template<typename Draw>
             bool update(lcompute::Stream &stream,const Settings &settings,Draw draw,bool bake,bool moving)
             {
-                bool changed=false;
-                _need_sun=needs_sun(settings);
-                _need_sky=needs_sky(settings);
-                if(!_initialized){
-                    if(_acceleration.direct_count)stream<<_params.copy_from(_data.data());
-                    _initialized=true;
-                    changed=true;
-                }
+                const bool need_sun=needs_sun(settings),need_sky=needs_sky(settings);
                 if(settings.sun_azimuth!=_azimuth||settings.sun_elevation!=_elevation){
                     _azimuth=settings.sun_azimuth;_elevation=settings.sun_elevation;
                     sun_basis(_azimuth,_elevation);
                     _sun_ready=false;
-                    changed=true;
                 }
-                if(!_previous||_previous->sun_enabled!=settings.sun_enabled||
-                _previous->sky_enabled!=settings.sky_enabled||_previous->sun_color!=settings.sun_color||
-                _previous->sky_color!=settings.sky_color||_previous->sun_strength!=settings.sun_strength||
-                _previous->sun_azimuth!=settings.sun_azimuth||_previous->sun_elevation!=settings.sun_elevation||
-                _previous->environment!=settings.environment){
-                    _previous=settings;
-                    changed=true;
-
-                }
-                if(!bake)return changed;
-                if(_need_sun&&!_sun_ready){
+                // The caller already compares Settings for cached output.
+                // This function reports only newly published bake data.
+                if(!bake)return false;
+                if(need_sun&&!_sun_ready){
                     auto eye=center()-_sun_f*(2.f*radius());
                     draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
                     _sun_ready=true;
@@ -682,12 +666,9 @@ namespace research::reflections
                     auto f=face_axis(face,0u),r=face_axis(face,1u),u=face_axis(face,2u);
                     auto eye=_acceleration.direct[map/6u].position;
                     draw(eye,f,r,u,1.f,0.f,false);stream<<_copy(map).dispatch(SIDE*SIDE);
-                    if(_next==6u*_acceleration.direct_count){
-                        return true;
-                    }
-                    return changed;
+                    return _next==6u*_acceleration.direct_count;
                 }
-                if(_need_sky&&_sky_next<_acceleration.sky_count){
+                if(need_sky&&_sky_next<_acceleration.sky_count){
                     if(!_pattern_ready){
                         stream<<_prepare_sky_pattern().dispatch(SKY_SPP);
                         _pattern_ready=true;
@@ -697,11 +678,9 @@ namespace research::reflections
                         <<_bake_sky().dispatch(count*2u*SKY_SPP)
                         <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
-                    if(_sky_next==_acceleration.sky_count){
-                        return true;
-                    }
+                    return _sky_next==_acceleration.sky_count;
                 }
-                return changed;
+                return false;
             }
 
             U submitted_shadow_faces() const{return _next;}
@@ -1068,6 +1047,21 @@ namespace research::reflections
             return rgb;
         }
 
+        // Lighting is nonnegative and finite after irradiance sanitization.
+        // A zero contribution needs no material or texture reads.
+        lcompute::Float3 diffuse_radiance(lcompute::UInt id,lcompute::Float3 p,
+            const detail::probes::Surface &surface,lcompute::UInt materials,
+            const detail::DirectLighting::State &lights)
+        {
+            using namespace lcompute;
+            auto incoming=_lighting.irradiance(id,p,surface,lights);
+            Float3 result=make_float3(0.f);
+            if_((incoming.x>0.f)|(incoming.y>0.f)|(incoming.z>0.f),[&]{
+                result=geometry_color(id,surface,materials)*incoming;
+            });
+            return result;
+        }
+
         // Shade the exact reflected surface directly, without recursive transport.
         lcompute::Float3 hit_radiance(lcompute::UInt id,lcompute::Float3 p,
             lcompute::Float3 ray,lcompute::UInt materials,const detail::DirectLighting::State &lights)
@@ -1076,7 +1070,7 @@ namespace research::reflections
             Float3 result=_scene.field(id,4u).xyz();
             if_(detail::DirectLighting::has_light(lights),[&]{
                 auto surface=detail::probes::surface(_scene,id,ray,p,lights.sun_valid|lights.emit_valid);
-                result+=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
+                result+=diffuse_radiance(id,p,surface,materials,lights);
             });
             return safe_radiance(result,make_float3(0.f));
         }
@@ -1136,16 +1130,16 @@ namespace research::reflections
                     auto t=primary_distance(q,d,forward);
                     UInt id=q.x;
                     if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
-                    auto p=eye+d*t;
-                    auto surface=detail::probes::surface(_scene,id,d,p,Bool(true));
-                    auto gn=surface.geometric;
-                    auto n=reflection_normal(surface.normal,gn,d);
-                    auto l=normalize(2.f*dot(-d,n)*n+d);
-                    if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                        Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                        auto result=trace_sample(id,p,p+gn*eps,l,probe,ready);
-                        dist=result.first;hit=result.second;
-                    });
+                        auto p=eye+d*t;
+                        auto surface=detail::probes::surface(_scene,id,d,p,Bool(true));
+                        auto gn=surface.geometric;
+                        auto n=reflection_normal(surface.normal,gn,d);
+                        auto l=normalize(2.f*dot(-d,n)*n+d);
+                        if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                            Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready);
+                            dist=result.first;hit=result.second;
+                        });
                     });
                 });
                 _reflection_hits->write(pixel,make_uint2(hit,as<U>(dist)));
@@ -1280,8 +1274,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Viewport{0u, 0u, width, height}, state, &depth, visibility.view());
         }
 
-        // Validate attachment IDs and reconstruct distance from the actual
-        // triangle plane. Depth from the attachment is only a consistency check.
+        // Capture visible triangle IDs for the exact reflection distance hint.
         void raster_capture(lcompute::Stream &stream,F3 p,U face)
         {
             static constexpr float forward[6][3] = {
@@ -1315,36 +1308,36 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     auto t=primary_distance(q,d,forward);
                     UInt id=q.x;
                     if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
-                    auto emission=_scene.field(id,4u).xyz();
-                    rgb=emission;
-                    if_((mirror>0.f)|(light_valid!=0u),[&]{
-                    auto p=eye+d*t;
-                    auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
-                    auto surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
-                    auto n=surface.normal,gn=surface.geometric;
-                    Float3 direct=make_float3(0.f);
-                    // At unit reflectivity the existing Fresnel term is exactly
-                    // one: primary diffuse illumination cannot contribute.
-                    if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
-                        direct=geometry_color(id,surface,materials)*_lighting.irradiance(id,p,surface,lights);
-                    });
-                    rgb=direct+emission;
-                    if_(mirror>0.f,[&]{
-                        n=reflection_normal(n,gn,d);
-                        auto l=normalize(2.f*dot(-d,n)*n+d);
-                        auto f=fresnel(make_float3(mirror),dot(n,-d));
-                        Float3 reflected=make_float3(0.f);
-                        if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                            auto q=_reflection_hits->read(xy.y*size.x+xy.x);
-                            reflected=sky;
-                            if_(q.x!=INVALID,[&]{
-                                Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                                reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials,lights);
+                        auto emission=_scene.field(id,4u).xyz();
+                        rgb=emission;
+                        if_((mirror>0.f)|(light_valid!=0u),[&]{
+                            auto p=eye+d*t;
+                            auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
+                            auto surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
+                            auto n=surface.normal,gn=surface.geometric;
+                            Float3 direct=make_float3(0.f);
+                            // At unit reflectivity the existing Fresnel term is exactly
+                            // one: primary diffuse illumination cannot contribute.
+                            if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
+                                direct=diffuse_radiance(id,p,surface,materials,lights);
+                            });
+                            rgb=direct+emission;
+                            if_(mirror>0.f,[&]{
+                                n=reflection_normal(n,gn,d);
+                                auto l=normalize(2.f*dot(-d,n)*n+d);
+                                auto f=fresnel(make_float3(mirror),dot(n,-d));
+                                Float3 reflected=make_float3(0.f);
+                                if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                                    auto q=_reflection_hits->read(xy.y*size.x+xy.x);
+                                    reflected=sky;
+                                    if_(q.x!=INVALID,[&]{
+                                        Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                                        reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials,lights);
+                                    });
+                                });
+                                rgb=emission+direct*(1.f-f)+reflected*f;
                             });
                         });
-                        rgb=emission+direct*(1.f-f)+reflected*f;
-                    });
-                    });
                     });
                 });
                 output.write(xy,make_float4(safe_radiance(rgb,sky),1.f));
@@ -1369,7 +1362,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream<<_prepare_srgb().dispatch(256u);
             }
             init_raster(resolution);
-            _lighting.init(gpu,_shadow_visibility,_sun_visibility);
+            _lighting.init(gpu,stream,_shadow_visibility,_sun_visibility);
             _reflection_geometry.init(gpu,_cube_visibility);
             _raster=make_main();_trace_raster=make_trace();
         }
