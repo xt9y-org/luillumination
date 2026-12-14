@@ -818,8 +818,9 @@ namespace research::reflections
             // is only a distance hint; it never replaces the occlusion query.
             // Precompute reciprocal direction and watertight ray-space transform
             // once per ray, instead of dividing at each box / triangle.
-            auto trace_exact(lcompute::UInt receiver,lcompute::UInt candidate_id,
-                lcompute::Float3 origin,lcompute::Float3 direction)
+            template<typename Hint>
+            auto trace_exact(lcompute::UInt receiver,lcompute::UInt previous_id,
+                lcompute::Float3 origin,lcompute::Float3 direction,Hint hint)
             {
                 using namespace lcompute;
                 Float best=1e30f;UInt hit=INVALID;
@@ -852,7 +853,13 @@ namespace research::reflections
                         });
                     });
                 };
-                if_(candidate_id!=INVALID,[&]{test(candidate_id);});
+                // A previous-frame ID is only a candidate, never an accepted
+                // visibility result. If it misses, use the geometry cubemap.
+                if_(previous_id!=INVALID,[&]{test(previous_id);});
+                if_(hit==INVALID,[&]{
+                    auto candidate_id=hint();
+                    if_((candidate_id!=INVALID)&(candidate_id!=previous_id),[&]{test(candidate_id);});
+                });
                 // Four child slabs evaluated in parallel; BVH8 contains two
                 // such blocks. Near-first ordering tightens the closest interval
                 // before visiting distant siblings.
@@ -998,7 +1005,7 @@ namespace research::reflections
         using U=uint32_t;
         using Image=lcompute::Image<float>;
         using MainShader=lcompute::Shader2D<Image,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
-        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,U>;
+        using TraceShader=lcompute::Shader2D<F3,F3,F3,F3,F3,U,U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -1022,6 +1029,7 @@ namespace research::reflections
         std::vector<RasterRange> _raster_ranges;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
+        bool _reflection_history=false;
         bool _capture_turn=false;
         std::optional<Settings> _shaded_settings;
         const Image *_shaded_output=nullptr;
@@ -1120,12 +1128,14 @@ namespace research::reflections
         }
 
         auto trace_sample(lcompute::UInt triangle,lcompute::Float3 p,lcompute::Float3 origin,
-            lcompute::Float3 l,lcompute::Float3 probe,lcompute::UInt ready)
+            lcompute::Float3 l,lcompute::Float3 probe,lcompute::UInt ready,lcompute::UInt previous)
         {
             using namespace lcompute;using namespace detail::probes;
-            UInt candidate=INVALID;
-            if_(ready!=0u,[&]{candidate=_reflection_geometry.hint(box_direction(probe,p,l),ready);});
-            return _reflection_geometry.trace_exact(triangle,candidate,origin,l);
+            return _reflection_geometry.trace_exact(triangle,previous,origin,l,[&]{
+                UInt candidate=INVALID;
+                if_(ready!=0u,[&]{candidate=_reflection_geometry.hint(box_direction(probe,p,l),ready);});
+                return candidate;
+            });
         }
 
         // Raster owns the primary hit. The perspective-correct camera-space
@@ -1157,7 +1167,7 @@ namespace research::reflections
         {
             using namespace lcompute;using namespace detail::probes;
             return _gpu.compile<2>([&](Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
-                UInt ready){
+                UInt ready,UInt history){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 UInt pixel=xy.y*size.x+xy.x;
                 auto q=_primary_visibility->read(xy);
@@ -1174,7 +1184,11 @@ namespace research::reflections
                         auto l=normalize(2.f*dot(-d,n)*n+d);
                         if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
                             Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready);
+                            UInt previous=INVALID;
+                            // Each invocation reads and overwrites only its own
+                            // old pixel, so no additional history image is needed.
+                            if_(history!=0u,[&]{previous=_reflection_hits->read(pixel).x;});
+                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,previous);
                             dist=result.first;hit=result.second;
                         });
                     });
@@ -1523,8 +1537,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // do not depend on lighting, material colors or reflection weight.
             if(settings.reflectivity>0.f&&!_reflection_valid){
                 stream<<_trace_raster(view.position,view.forward,ray_right,ray_up,_probe_origin,
-                    _face).dispatch(size);
+                    _face,U(_reflection_history)).dispatch(size);
                 _reflection_valid=true;
+                _reflection_history=true;
                 changed=true;
             }
             if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
