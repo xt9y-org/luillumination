@@ -11,8 +11,6 @@ namespace research
     {
         using namespace lcompute;
         static constexpr uint32_t SIDE = 256u;
-        static constexpr uint32_t LEVELS = 9u;
-        static constexpr uint32_t TEXELS = 8u * SIDE * SIDE - 2u;
         static constexpr uint32_t COUNT = 4u;
         static constexpr uint32_t INVALID = 0xffffffffu;
         static constexpr float PI = 3.14159265359f;
@@ -153,10 +151,6 @@ namespace research
             return fresnel(f0,dot(v,h))*((1.f+lv)/(1.f+lv+ll));
         }
 
-        static auto trace(const GpuScene &scene,Float3 origin,Float3 dir,Float far_t)
-        {
-            return reference_trace(scene,origin,dir,far_t);
-        }
 
         static auto normal(const GpuScene &scene, UInt id, Float3 dir, Float3 p)
         {
@@ -292,9 +286,7 @@ namespace research
             });
             _build_lut = _gpu.compile<1>([&] {
                 UInt i = dispatch_id().x;
-                auto reflection=exact_reflection(triangle,p,gn,n,-d,r,rough,f0,environment,materials,pixel);
-            auto reflected=reflection.radiance;auto coverage=reflection.coverage;
-            Float nv = (cast<float>(i % 64u) + .5f) / 64.f;
+                Float nv = (cast<float>(i % 64u) + .5f) / 64.f;
                 Float rough = (cast<float>(i / 64u) + .5f) / 64.f;
                 Float3 n = make_float3(0.f, 0.f, 1.f);
                 Float3 v = make_float3(sqrt(max(1.f - nv * nv, 0.f)), 0.f, nv);
@@ -477,17 +469,14 @@ namespace research
         // Exact receiver-space specular integration. A mirror needs one
         // query; rough materials use a fixed Hammersley VNDF quadrature.
         // No blend between mirror and blurred probe, or roughness remapping.
-        Reflection exact_reflection(lcompute::UInt triangle,lcompute::Float3 p,
-            lcompute::Float3 gn,lcompute::Float3 n,lcompute::Float3 v,lcompute::Float3 r,
+        Reflection exact_reflection(lcompute::Float3 p,
+            lcompute::Float3 gn,lcompute::Float3 n,lcompute::Float3 v,
             lcompute::Float roughness,lcompute::Float3 f0,
             lcompute::Float3 environment,lcompute::UInt materials,lcompute::UInt pixel)
         {
             using namespace lcompute;using namespace probes;
             Float epsilon=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
             Float3 origin=p+gn*epsilon;
-            UInt mesh=min(_scene.mesh(triangle),
-                std::max(_scene.mesh_count,1u)-1u);
-            UInt assigned=min(_mesh_probes->read(mesh),COUNT-1u);
             Float3 rgb=make_float3(0.f);
             UInt coverage=4u;
             UInt samples=ite(roughness<=1e-4f,1u,MAX_RAYS);
@@ -521,10 +510,11 @@ namespace research
                 _scene.field(triangle,2u).xyz()));
             if_(dot(gn,d)>0.f,[&]{gn=-gn;});
             n=reflection_normal(n,gn,d);
-            Float3 r=normalize(d-2.f*dot(d,n)*n);
             Float3 f0=clamp(ite(metallic>0.f,make_float3(.04f)*(1.f-metallic)+color*metallic,make_float3(mirror)),
                 make_float3(0.f),make_float3(1.f));
             // An explicit reflectivity override is supplied as metallic=0.
+            auto reflection=exact_reflection(p,gn,n,-d,rough,f0,environment,materials,pixel);
+            auto reflected=reflection.radiance;auto coverage=reflection.coverage;
             Float nv = clamp(dot(n, -d), 0.f, 1.f);
             // The split-sum lookup is a continuous 2D function of NdotV
             // and perceptual roughness. Bilinear filtering avoids banding.
@@ -543,7 +533,7 @@ namespace research
             Float3 directional_albedo=clamp(f0*lut.x+lut.y,make_float3(0.f),make_float3(1.f));
             if_(rough<=1e-4f,[&]{directional_albedo=probes::fresnel(f0,nv);});
             // Exact VNDF samples already include F*G/pdf; applying the LUT
-            // again would double count the BRDF. The LUT is for probe IBL.
+            // again would double count the BRDF. It only partitions diffuse energy.
             auto specular=reflected;
             auto rgb=emission+direct*(1.f-metallic)*(1.f-directional_albedo)+specular;
             Float3 debug=make_float3(.3f);
@@ -780,7 +770,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Float3 sky=_lighting.environment();
                 Float3 rgb = ite((mode==7u)|(mode==8u)|(mode==9u),make_float3(0.f),sky);
                 if_((mode==3u)|((mode>=10u)&(mode<=12u)), [&] {
-                    // Show the actual stored cube, including the selected GGX mip.
+                    // Show the captured radiance cube.
                     rgb = make_float3(.03f);
                     if_(_metadata->read(selected * 3u).w > .5f, [&] {
                         Float2 cell = uv * make_float2(3.f, 2.f);
@@ -990,9 +980,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 draw(stream, _primary_visibility, _primary_depth, frame.position,
                     frame.forward, frame.right, frame.up, frame.tan_half_fov, .0001f, size.x, size.y);
             }
-            bool split=
-                (frame.reflection_mode==0u||frame.reflection_mode==1u||frame.reflection_mode==9u);
-            if(split)stream<<_trace_raster(frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov,
+            if(frame.reflection_mode==0u||frame.reflection_mode==1u||frame.reflection_mode==9u)stream<<_trace_raster(frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov,
                 frame.reflectivity,frame.reflection_mode,U(frame.material_colors),frame.reflection_roughness,
                 U(frame.roughness_override),U(frame.reflectivity_override)).dispatch(output.size());
             stream << _raster(output,frame.position,frame.forward,frame.right,frame.up,

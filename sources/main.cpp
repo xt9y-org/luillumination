@@ -305,7 +305,7 @@ namespace renderer
                 ImGui::Text("Capture: %.2f %.2f %.2f",p.x,p.y,p.z);
                 if(e.ready_shadow_maps()<e.total_shadow_maps())ImGui::TextUnformatted("Building static source shadow maps");
                 else if(e.ready_sky_samples()<e.total_sky_samples())ImGui::TextUnformatted("Baking direct sky visibility");
-                else if(e.baking())ImGui::TextUnformatted("Filtering reflection cubemap");
+                else if(e.baking())ImGui::TextUnformatted("Capturing reflection cubemap");
                 else ImGui::TextUnformatted("Static lighting and reflections ready");
             }
             if (!NANITE_ERROR.empty())
