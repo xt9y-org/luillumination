@@ -21,6 +21,7 @@ namespace research
         virtual ~Experiment() = default;
         virtual const char *name() const = 0;
         virtual void bake_progress() const {}
+        virtual bool motion_preview_active() const noexcept{return false;}
         // Zero means the host must refresh the display on every frame.
         virtual uint64_t output_revision() const{return 0u;}
 
@@ -46,6 +47,7 @@ namespace research
 
         const char *name() const override{return "Direct lighting + parallax reflections";}
         void bake_progress() const override{_renderer.bake_progress(_settings);}
+        bool motion_preview_active() const noexcept override{return _renderer.preview_active();}
         uint64_t output_revision() const override{return _output_revision;}
 
         bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) override
