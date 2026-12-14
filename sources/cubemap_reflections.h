@@ -198,7 +198,7 @@ namespace research
         uint64_t _capture_lighting_revision=~uint64_t(0);
         bool _capture_materials = false;
         bool _capture_raster = false, _capture_lit = true;
-        std::array<bool,probes::COUNT> _refresh{};
+        std::array<bool,probes::COUNT> _refresh{},_published{};
 
         // The proxy box and capture location are independent. The ray is
         // intersected in world space; no camera-centred movement or depth warping.
@@ -770,7 +770,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 _remove_serial = frame.remove_serial;
                 if (_baking && _active == selected) _baking = false;
-                _probes[selected].ready = false;_refresh[selected]=false;
+                _probes[selected].ready = false;_refresh[selected]=false;_published[selected]=false;
                 stream << _remove(selected).dispatch(1u);
             }
             if (frame.assignment_serial != _assignment_serial)
@@ -783,7 +783,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if (frame.material_colors!=_capture_materials || frame.environment!=_capture_env ||
                 frame.lit_capture!=_capture_lit || frame.lighting_revision!=_capture_lighting_revision)
             {
-                for(U k=0;k<COUNT;++k)_refresh[k]=_probes[k].ready;
+                for(U k=0;k<COUNT;++k){
+                    _refresh[k]=_probes[k].ready;
+                    if(_published[k]){stream<<_remove(k).dispatch(1u);_published[k]=false;}
+                }
                 U slot=_baking?_active:selected;
                 auto q=_baking?_pending:_probes[slot];
                 if(!_baking&&!q.ready){slot=0u;q=_probes[0u];}
@@ -851,6 +854,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 << _publish_meta(_active, _pending.origin, _pending.lo, _pending.hi).dispatch(1u);
             _pending.ready = true;
             _probes[_active] = _pending;
+            _published[_active]=true;
             _baking = false;
         }
 
@@ -875,7 +879,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         U ready_probes() const override
         {
             U count = 0u;
-            for (const auto &p : _probes) count += p.ready;
+            for (bool published : _published) count += published;
             return count;
         }
         U capacity_probes() const override { return probes::COUNT; }
