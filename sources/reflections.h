@@ -376,7 +376,9 @@ namespace research::reflections
             lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
             lcompute::Shader1D<> _prepare_sky_pattern;
             lcompute::Buffer<F4> _sky_pattern;
-            lcompute::Shader1D<U> _bake_sky;
+            lcompute::Shader1D<U> _prepare_sky_receivers;
+            lcompute::Buffer<F4> _sky_receiver_frames;
+            lcompute::Shader1D<> _bake_sky;
             lcompute::Shader1D<U> _reduce_sky;
             lcompute::Buffer<float> _sky_ray_results;
             std::vector<F4> _data;
@@ -532,6 +534,7 @@ namespace research::reflections
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
                 _sky_pattern=gpu.create_buffer<F4>(SKY_SPP);
+                _sky_receiver_frames=gpu.create_buffer<F4>(SKY_BATCH*3u);
                 _prepare_sky_pattern=gpu.compile<1>([&]{
                     UInt k=dispatch_id().x;
                     Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
@@ -569,17 +572,30 @@ namespace research::reflections
                 // No emissive contribution or bounced radiance is ever stored.
                 // One invocation per ray, instead of serializing 128
                 // independent traversals inside each receiver invocation.
-                _bake_sky=gpu.compile<1>([&](UInt start){
-                    UInt index=dispatch_id().x;
-                    UInt i=start+index/(2u*SKY_SPP);
-                    UInt side=(index/SKY_SPP)%2u,k=index%SKY_SPP;
-                    auto p=_acceleration.sky_points->read(i*2u).xyz();
-                    auto gn=_acceleration.sky_points->read(i*2u+1u).xyz();
+                // Every receiver shares one frame across both hemispheres.
+                // Reversing the normal reverses the tangent, but not the bitangent.
+                _prepare_sky_receivers=gpu.compile<1>([&](UInt start){
+                    UInt i=dispatch_id().x,source=(start+i)*2u;
+                    auto p=_acceleration.sky_points->read(source).xyz();
+                    auto gn=_acceleration.sky_points->read(source+1u).xyz();
                     Float eps=max(1e-5f,1e-7f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                    auto n=ite(side==0u,gn,-gn);
                     Float3 axis=make_float3(0.f,1.f,0.f);
-                    if_(abs(n.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
-                    auto t=normalize(cross(axis,n)),b=cross(n,t);
+                    if_(abs(gn.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
+                    auto tangent=normalize(cross(axis,gn));
+                    _sky_receiver_frames->write(i*3u,make_float4(p,eps));
+                    _sky_receiver_frames->write(i*3u+1u,make_float4(gn,0.f));
+                    _sky_receiver_frames->write(i*3u+2u,make_float4(tangent,0.f));
+                });
+                _bake_sky=gpu.compile<1>([&]{
+                    UInt index=dispatch_id().x;
+                    UInt i=index/(2u*SKY_SPP);
+                    UInt side=(index/SKY_SPP)%2u,k=index%SKY_SPP;
+                    auto position=_sky_receiver_frames->read(i*3u);
+                    auto gn=_sky_receiver_frames->read(i*3u+1u).xyz();
+                    auto tangent=_sky_receiver_frames->read(i*3u+2u).xyz();
+                    auto p=position.xyz();Float eps=position.w;
+                    auto n=ite(side==0u,gn,-gn);
+                    auto t=ite(side==0u,tangent,-tangent),b=cross(n,t);
                     auto sample=_sky_pattern->read(k);
                     auto d=normalize(t*sample.x+b*sample.y+n*sample.z);
                     auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
@@ -651,7 +667,8 @@ namespace research::reflections
                 }
                 if(_need_sky&&_sky_next<_acceleration.sky_count){
                     U count=std::min(moving?SKY_MOVING_BATCH:SKY_BATCH,_acceleration.sky_count-_sky_next);
-                    stream<<_bake_sky(_sky_next).dispatch(count*2u*SKY_SPP)
+                    stream<<_prepare_sky_receivers(_sky_next).dispatch(count)
+                        <<_bake_sky().dispatch(count*2u*SKY_SPP)
                         <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
                     if(_sky_next==_acceleration.sky_count){
