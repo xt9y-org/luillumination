@@ -370,6 +370,8 @@ namespace research::reflections
             lcompute::Shader1D<U,U> _mark;
             lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
             lcompute::Shader1D<U> _bake_sky;
+            lcompute::Shader1D<U> _reduce_sky;
+            lcompute::Buffer<float> _sky_ray_results;
             std::vector<F4> _data;
             U _next=0u,_sky_next=0u;
             std::optional<Settings> _previous;
@@ -489,7 +491,7 @@ namespace research::reflections
 
 
         public:
-            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u;
+            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u,SKY_BATCH=512u;
             DirectLighting(const GpuScene &scene,const SceneData &acceleration):_scene(scene),_acceleration(acceleration){}
             static F3 face_axis(U face,U axis)
             {
@@ -508,6 +510,7 @@ namespace research::reflections
                 _sun_depth=gpu.create_buffer<float>(SUN_SIDE*SUN_SIDE);
                 _valid=gpu.create_buffer<U>(3u);
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
+                _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
                 _data.resize(std::max(_acceleration.direct_count*3u,1u));
                 for(U k=0;k<_acceleration.direct_count;++k){
                     const auto &v=_acceleration.direct[k];U i=k*3u;
@@ -542,32 +545,34 @@ namespace research::reflections
                 // Cosine-weighted hemisphere visibility. The same escape test as
                 // the reference tracer, but terminated at the very first hit.
                 // No emissive contribution or bounced radiance is ever stored.
+                // One invocation per ray, instead of serializing 128
+                // independent traversals inside each receiver invocation.
                 _bake_sky=gpu.compile<1>([&](UInt start){
-                    UInt i=start+dispatch_id().x;
+                    UInt index=dispatch_id().x;
+                    UInt i=start+index/(2u*SKY_SPP);
+                    UInt side=(index/SKY_SPP)%2u,k=index%SKY_SPP;
                     auto p=_acceleration.sky_points->read(i*2u).xyz();
                     auto gn=_acceleration.sky_points->read(i*2u+1u).xyz();
                     Float eps=max(1e-5f,1e-7f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                    Float2 result=make_float2(0.f);
-                    for(auto side:dynamic_range(2u)){
-                        auto n=ite(side==0u,gn,-gn);
-                        Float3 axis=make_float3(0.f,1.f,0.f);
-                        if_(abs(n.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
-                        auto t=normalize(cross(axis,n)),b=cross(n,t);
-                        Float visible=0.f;
-                        for(auto k:dynamic_range(SKY_SPP)){
-                            // Concentrate quadrature near the hemisphere normal,
-                            // with the Jacobian 2*s preserving the cosine integral.
-                            // Narrow overhead openings receive sub-degree samples.
-                            Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
-                            Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
-                            auto d=normalize(t*(s*cos(phi))+b*(s*sin(phi))+n*sqrt(1.f-u));
-                            auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
-                            visible+=ite(hit.second==0xffffffffu,2.f*s,0.f);
-                        }
-                        if_(side==0u,[&]{result.x=visible/float(SKY_SPP);})
-                            .else_([&]{result.y=visible/float(SKY_SPP);});
+                    auto n=ite(side==0u,gn,-gn);
+                    Float3 axis=make_float3(0.f,1.f,0.f);
+                    if_(abs(n.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
+                    auto t=normalize(cross(axis,n)),b=cross(n,t);
+                    Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
+                    Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
+                    auto d=normalize(t*(s*cos(phi))+b*(s*sin(phi))+n*sqrt(1.f-u));
+                    auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
+                    _sky_ray_results->write(index,ite(hit.second==0xffffffffu,2.f*s,0.f));
+                });
+                // Keep the original sample weights and summation order.
+                _reduce_sky=gpu.compile<1>([&](UInt start){
+                    UInt i=dispatch_id().x,base=i*2u*SKY_SPP;
+                    Float front=0.f,back=0.f;
+                    for(auto k:dynamic_range(SKY_SPP)){
+                        front+=_sky_ray_results->read(base+k);
+                        back+=_sky_ray_results->read(base+SKY_SPP+k);
                     }
-                    _sky->write(i,result);
+                    _sky->write(start+i,make_float2(front,back)/float(SKY_SPP));
                 });
             }
 
@@ -616,8 +621,9 @@ namespace research::reflections
                     return;
                 }
                 if(_need_sky&&_sky_next<_acceleration.sky_count){
-                    U count=std::min(512u,_acceleration.sky_count-_sky_next);
-                    stream<<_bake_sky(_sky_next).dispatch(count);
+                    U count=std::min(SKY_BATCH,_acceleration.sky_count-_sky_next);
+                    stream<<_bake_sky(_sky_next).dispatch(count*2u*SKY_SPP)
+                        <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
                     if(_sky_next==_acceleration.sky_count)stream<<_mark(1u,1u).dispatch(1u);
                 }
