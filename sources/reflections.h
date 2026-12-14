@@ -1047,7 +1047,7 @@ namespace research::reflections
         U _face=0u;
         F3 _probe_origin;
         // A flat view of existing CPU BVH subtrees, not a second hierarchy.
-        struct RasterRange {F3 lo,hi;U first,end;};
+        struct RasterRange {F3 lo,hi;U first,end;double extent;};
         std::vector<RasterRange> _raster_ranges;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
@@ -1194,7 +1194,7 @@ namespace research::reflections
                 Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
                 UInt ready,UInt history,Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
-                auto q=_primary_visibility->read(xy);
+                auto q=_primary_visibility->read(xy).xy();
                 UInt hit=INVALID;Float dist=1e30f;
                 if_(valid_primary(q),[&]{
                     auto d=camera_ray(xy,size,forward,right,up);
@@ -1246,15 +1246,18 @@ namespace research::reflections
             // Each existing subtree covers a contiguous range in the exact
             // source triangle ordering. Retain a coarse cut, avoiding a full
             // CPU copy of the binary hierarchy or per-triangle culling.
-            constexpr U target_triangles=8192u;
+            const U target_triangles=_scene.triangle_count>=1000000u?2048u:1024u;
             const auto &nodes=geometry.nodes;
             const U total=U(geometry.triangles.size());
             for(U i=0u;i<nodes.size();){
                 const auto &node=nodes[i];
                 const U end=node.escape<nodes.size()?nodes[node.escape].first:total;
                 if(node.count||end-node.first<=target_triangles){
+                    const double extent=std::max(std::abs(double(node.lo[0])),std::abs(double(node.hi[0])))+
+                        std::max(std::abs(double(node.lo[1])),std::abs(double(node.hi[1])))+
+                        std::max(std::abs(double(node.lo[2])),std::abs(double(node.hi[2])));
                     _raster_ranges.push_back({luisa::make_float3(node.lo[0],node.lo[1],node.lo[2]),
-                        luisa::make_float3(node.hi[0],node.hi[1],node.hi[2]),node.first,end});
+                        luisa::make_float3(node.hi[0],node.hi[1],node.hi[2]),node.first,end,extent});
                     i=node.escape;
                 }else ++i;
             }
@@ -1352,19 +1355,23 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const std::array<F3,5> normals{p0,p1,p2,p3,f};
             const std::array<double,5> constants{0.,0.,0.,0.,-double(near_plane)};
             const double scale=1.+std::abs(double(inv_x))+std::abs(double(inv_y));
+            const double eye_extent=std::abs(double(eye.x))+std::abs(double(eye.y))+std::abs(double(eye.z));
+            struct Plane {double x,y,z,d;bool px,py,pz;};
+            std::array<Plane,5> planes{};
+            for(U k=0;k<5u;++k){
+                const auto n=normals[k];
+                planes[k]={double(n.x),double(n.y),double(n.z),
+                    constants[k]-double(n.x)*eye.x-double(n.y)*eye.y-double(n.z)*eye.z,
+                    n.x>=0.f,n.y>=0.f,n.z>=0.f};
+            }
             auto outside=[&](const RasterRange &range){
-                auto absolute_extent=[](float lo,float hi,float eye){
-                    return std::max(std::abs(double(lo)),std::abs(double(hi)))+std::abs(double(eye));
-                };
-                double extent=absolute_extent(range.lo.x,range.hi.x,eye.x)+
-                    absolute_extent(range.lo.y,range.hi.y,eye.y)+absolute_extent(range.lo.z,range.hi.z,eye.z);
-                double guard=1e-5*(1.+extent*scale);
-                for(U k=0;k<5u;++k){
-                    auto n=normals[k];
-                    double x=double(n.x)*(double(n.x>=0.f?range.hi.x:range.lo.x)-eye.x);
-                    double y=double(n.y)*(double(n.y>=0.f?range.hi.y:range.lo.y)-eye.y);
-                    double z=double(n.z)*(double(n.z>=0.f?range.hi.z:range.lo.z)-eye.z);
-                    if(x+y+z+constants[k]<-guard)return true;
+                const double extent=range.extent+eye_extent;
+                const double guard=1e-5*(1.+extent*scale);
+                for(const auto &n:planes){
+                    const double x=n.x*double(n.px?range.hi.x:range.lo.x);
+                    const double y=n.y*double(n.py?range.hi.y:range.lo.y);
+                    const double z=n.z*double(n.pz?range.hi.z:range.lo.z);
+                    if(x+y+z+n.d<-guard)return true;
                 }
                 return false;
             };
@@ -1375,13 +1382,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             spans.reserve(_raster_ranges.size());
             for(const auto &range:_raster_ranges){
                 if(outside(range))continue;
-                if(!spans.empty()&&range.first<=spans.back().end+512u)
+                if(!spans.empty()&&range.first<=spans.back().end+128u)
                     spans.back().end=range.end;
                 else spans.push_back({range.first,range.end});
             }
             // Bound draw-call overhead by filling the smallest rejected gaps
             // first. This can only submit extra geometry, never remove it.
-            constexpr size_t max_spans=64u;
+            const size_t max_spans=_scene.triangle_count>=1000000u?128u:64u;
             if(spans.size()>max_spans){
                 struct Gap {U size;size_t index;};
                 std::vector<Gap> gaps;
@@ -1400,6 +1407,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
                 spans.resize(write+1u);
             }
+            draws.reserve(spans.size()+1u);
             draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
             for(const auto &span:spans)
                 draws.emplace_back(luisa::span<VertexBufferView const>{},
@@ -1474,7 +1482,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 Float3 rgb=sky;
-                auto q=_primary_visibility->read(xy);
+                auto q=_primary_visibility->read(xy).xy();
                 if_(valid_primary(q),[&]{
                     auto d=camera_ray(xy,size,forward,right,up);
                     auto t=primary_distance(q,d,forward);
