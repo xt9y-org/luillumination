@@ -204,6 +204,10 @@ namespace renderer
     static float BOX_MIN[4][3]{},BOX_MAX[4][3]{};
     static luisa::float3 INITIAL_PROBE{};
     static float EXPOSURE = 0.f, ERROR_GAIN = 2.f, ENVIRONMENT = .3f;
+    static bool SUN_ENABLED=true, SKY_ENABLED=true, EMITTERS_ENABLED=true;
+    static float SUN_COLOR[3]={1.f,1.f,1.f},SKY_COLOR[3]={1.f,1.f,1.f},EMITTER_COLOR[3]={1.f,1.f,1.f};
+    static float SUN_STRENGTH=2.f,EMITTER_STRENGTH=1.f,SUN_AZIMUTH=35.f,SUN_ELEVATION=65.f;
+    static uint64_t LIGHTING_REVISION=0u;
     static float LOD = 1.0f;
     static std::string NANITE_ERROR;
 
@@ -250,9 +254,27 @@ namespace renderer
             ImGui::TextUnformatted("Direct lighting + filtered reflections | no GI");
             ImGui::Text("Emissive triangles: %u", GEOMETRY->light_count);
             ImGui::Text("Loaded diffuse textures: %u", GEOMETRY->texture_count);
-            if(ImGui::SliderFloat("Environment radiance",&ENVIRONMENT,0.f,4.f)) reset();
+            bool lighting_changed=false;
+            if(ImGui::CollapsingHeader("Sun",ImGuiTreeNodeFlags_DefaultOpen)){
+                lighting_changed|=ImGui::Checkbox("Enable sun",&SUN_ENABLED);
+                lighting_changed|=ImGui::ColorEdit3("Sun color",SUN_COLOR);
+                lighting_changed|=ImGui::SliderFloat("Sun strength",&SUN_STRENGTH,0.f,20.f);
+                lighting_changed|=ImGui::SliderFloat("Sun azimuth",&SUN_AZIMUTH,0.f,360.f,"%.1f deg");
+                lighting_changed|=ImGui::SliderFloat("Sun elevation",&SUN_ELEVATION,0.f,90.f,"%.1f deg");
+            }
+            if(ImGui::CollapsingHeader("Environment illumination",ImGuiTreeNodeFlags_DefaultOpen)){
+                lighting_changed|=ImGui::Checkbox("Enable environment",&SKY_ENABLED);
+                lighting_changed|=ImGui::ColorEdit3("Environment color",SKY_COLOR);
+                lighting_changed|=ImGui::SliderFloat("Environment strength",&ENVIRONMENT,0.f,4.f);
+            }
+            if(ImGui::CollapsingHeader("Emissive geometry",ImGuiTreeNodeFlags_DefaultOpen)){
+                lighting_changed|=ImGui::Checkbox("Enable emissive geometry",&EMITTERS_ENABLED);
+                lighting_changed|=ImGui::ColorEdit3("Emissive tint",EMITTER_COLOR);
+                lighting_changed|=ImGui::SliderFloat("Emissive strength",&EMITTER_STRENGTH,0.f,20.f);
+            }
+            if(lighting_changed){++LIGHTING_REVISION;reset();}
             ImGui::Checkbox("Rasterized primary visibility",&RASTER);
-            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0");
+            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0Sun only\0");
             ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random per-mesh materials\0");
             ImGui::Checkbox("Override roughness",&ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Roughness",&ROUGHNESS,0.f,1.f);
@@ -281,11 +303,13 @@ namespace renderer
             }
             if(EXPERIMENTS.size()>1){
                 auto &e=*EXPERIMENTS[1]->algorithm;
-                ImGui::Text("Shadow maps: %u / %u",e.ready_shadow_maps(),e.total_shadow_maps());
+                ImGui::Text("Source shadow maps: %u / %u",e.ready_shadow_maps(),e.total_shadow_maps());
+                ImGui::Text("Sky visibility: %u / %u",e.ready_sky_samples(),e.total_sky_samples());
                 ImGui::Text("Reflection cubemaps: %u / %u",e.ready_probes(),e.capacity_probes());
                 auto p=e.probe_position(uint32_t(REFLECTION_SLOT));
                 ImGui::Text("Capture: %.2f %.2f %.2f",p.x,p.y,p.z);
                 if(e.ready_shadow_maps()<e.total_shadow_maps())ImGui::TextUnformatted("Building static source shadow maps");
+                else if(e.ready_sky_samples()<e.total_sky_samples())ImGui::TextUnformatted("Baking direct sky visibility");
                 else if(e.baking())ImGui::TextUnformatted("Filtering reflection cubemap");
                 else ImGui::TextUnformatted("Static lighting and reflections ready");
                 if(!e.raster_probes())ImGui::TextWrapped("Native raster unavailable; using exact BVH capture.");
@@ -295,7 +319,7 @@ namespace renderer
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             if (ImGui::CollapsingHeader("Reference tools"))
             {
-                ImGui::TextWrapped("Independent path-traced reference; not part of the direct renderer.");
+                ImGui::TextWrapped("Original reference: uniform white environment and imported emissive materials. New sun and source tints are not included.");
                 ImGui::Checkbox("Show reference", &SHOW_REFERENCE);
                 ImGui::Checkbox("Pause reference", &REFERENCE.paused);
                 ImGui::Checkbox("Independent reference self-check", &SELF_CHECK);
@@ -342,7 +366,12 @@ namespace renderer
             luisa::make_float3(BOX_MIN[REFLECTION_SLOT][0],BOX_MIN[REFLECTION_SLOT][1],BOX_MIN[REFLECTION_SLOT][2]),
             luisa::make_float3(BOX_MAX[REFLECTION_SLOT][0],BOX_MAX[REFLECTION_SLOT][1],BOX_MAX[REFLECTION_SLOT][2]),
             INITIAL_PROBE,luisa::make_float3(BOX_MIN[0][0],BOX_MIN[0][1],BOX_MIN[0][2]),
-            luisa::make_float3(BOX_MAX[0][0],BOX_MAX[0][1],BOX_MAX[0][2])
+            luisa::make_float3(BOX_MAX[0][0],BOX_MAX[0][1],BOX_MAX[0][2]),
+            SUN_ENABLED,SKY_ENABLED,EMITTERS_ENABLED,
+            luisa::make_float3(SUN_COLOR[0],SUN_COLOR[1],SUN_COLOR[2]),
+            luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
+            luisa::make_float3(EMITTER_COLOR[0],EMITTER_COLOR[1],EMITTER_COLOR[2]),
+            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION
         };
     }
 
@@ -566,7 +595,7 @@ namespace renderer
             auto &experiment = *EXPERIMENTS[COMPARISON.selected];
 
             if (COMPARISON.selected != 0 && (VIEW_MODE != 4 || MATERIAL_MODE!=0))
-                ImGui::TextWrapped("Select direct lighting only and model materials; reference depth 2 isolates direct paths (including environment).");
+                ImGui::TextWrapped("Select direct lighting only and model materials. For comparison disable sun and use the original white environment and emitter settings; depth 2 includes direct sky paths.");
             else if (REFERENCE.spp && experiment.valid)
             {
                 init::STREAM << shader.dispatch(REFERENCE.image, experiment.image, ERROR_GAIN);
@@ -682,7 +711,7 @@ namespace init
                 experiment->name.c_str(), [index](lcompute::ImageFloat image, lcompute::ImageFloat source, lcompute::Float exposure,lcompute::UInt mode) {
                     if (index == 0) { research::display(image, source, exposure); return; }
                     using namespace lcompute;
-                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u)|(mode==6u)|(mode==7u),[&]{research::display(image,source,exposure);}).else_([&]{
+                    if_((mode==0u)|(mode==1u)|(mode==3u)|(mode==4u)|(mode==6u)|(mode==7u)|(mode==8u),[&]{research::display(image,source,exposure);}).else_([&]{
                         auto xy=dispatch_id().xy();
                         auto rgb=research::safe_radiance(source.read(xy).xyz(),make_float3(0.f));
                         image.write(xy,make_float4(clamp(rgb,make_float3(0.f),make_float3(1.f)),1.f));
