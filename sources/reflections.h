@@ -2,6 +2,7 @@
 
 #include "sources/reference.h"
 #include <luisa/backends/ext/native_shader_ext.h>
+#include <luisa/runtime/event.h>
 #include <imgui.h>
 #include <array>
 #include <algorithm>
@@ -557,7 +558,7 @@ namespace research::reflections
 
 
         public:
-            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u,SKY_BATCH=512u,SKY_MOVING_BATCH=64u;
+            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u,SKY_BATCH=128u,SKY_MOVING_BATCH=64u;
             DirectLighting(const GpuScene &scene,const SceneData &acceleration):_scene(scene),_acceleration(acceleration){}
             static F3 face_axis(U face,U axis)
             {
@@ -1109,6 +1110,8 @@ namespace research::reflections
         U _preview_index=0u,_preview_step=4u;
         std::optional<View> _preview_view;
         bool _preview_active=false;
+        lcompute::Event _background_done;
+        bool _background_inflight=false;
         U _refine_row=0u;
         static constexpr auto MOTION_QUIET=std::chrono::milliseconds(160);
         std::chrono::steady_clock::time_point _last_motion=std::chrono::steady_clock::now();
@@ -1505,7 +1508,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         // the native perspective shader. A double-precision support-point
         // test and a rounding guard retain geometry touching a clip plane.
         void visible_geometry(luisa::vector<lcompute::RasterMesh> &draws,
-            F3 eye,F3 f,F3 r,F3 u,float inv_x,float inv_y,float near_plane)
+            F3 eye,F3 f,F3 r,F3 u,float inv_x,float inv_y,float near_plane,bool primary)
         {
             using namespace lcompute;
             const auto p0=f+r*inv_x,p1=f-r*inv_x,p2=f+u*inv_y,p3=f-u*inv_y;
@@ -1563,11 +1566,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
                 spans.resize(write+1u);
             }
-            _submitted_triangles=0u;_submitted_spans=U(spans.size());
+            if(primary){_submitted_triangles=0u;_submitted_spans=U(spans.size());}
             draws.reserve(spans.size()+1u);
             draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
             for(const auto &span:spans){
-                _submitted_triangles+=span.end-span.first;
+                if(primary)_submitted_triangles+=span.end-span.first;
                 draws.emplace_back(luisa::span<VertexBufferView const>{},
                     (span.end-span.first)*3u,1u,0u,int(span.first*3u+3u));
             }
@@ -1600,8 +1603,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             launcher.add_uniform(camera);
             luisa::vector<RasterMesh> geometry;
-            if(&visibility==&_primary_visibility&&ortho_range==0.f)
-                visible_geometry(geometry,eye,forward,right,up,camera.right[3],camera.up[3],near_plane);
+            if(ortho_range==0.f)
+                visible_geometry(geometry,eye,forward,right,up,camera.right[3],camera.up[3],near_plane,
+                    &visibility==&_primary_visibility);
             else
                 geometry.emplace_back(luisa::span<VertexBufferView const>{},
                     U(_scene.triangle_count * 3u + 3u),1u,0u);
@@ -1874,6 +1878,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 const auto n=std::strtoul(v,nullptr,10);
                 if(n==32u||n==64u||n==128u||n==256u)_trace_group_y=U(n/8u);
             }
+            _background_done=gpu.create_event();
             for(auto &hits:_reflection_hits)hits=gpu.create_image<U>(lcompute::PixelStorage::INT2,resolution);
             const auto preview_size=luisa::make_uint2((resolution.x+1u)/2u,(resolution.y+1u)/2u);
             for(auto &hits:_preview_hits)hits=gpu.create_image<U>(lcompute::PixelStorage::INT4,preview_size);
@@ -1965,20 +1970,28 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 settings.motion_reflection_step>=8u?8u:settings.motion_reflection_step>=4u?4u:
                 settings.motion_reflection_step>=2u?2u:1u;
             const bool preview=settings.reflectivity>0.f&&step>1u&&!settled;
-            // Never queue a heavy bake in the same frame as an exact strip.
-            const bool allow_bake=settled&&!(settings.reflectivity>0.f&&!_reflection_valid);
+            // Never stack up idle work behind the GPU. Query completion
+            // without a CPU wait; camera rendering can still submit immediately.
+            if(_background_inflight&&_background_done.is_completed())_background_inflight=false;
+            const bool background_ready=!_background_inflight;
+            const bool allow_bake=settled&&background_ready&&!(settings.reflectivity>0.f&&!_reflection_valid);
             _bake_deferred=!allow_bake&&(capture_pending||_lighting.pending(settings));
-            const bool capture_now=allow_bake&&capture_pending&&(_capture_turn||!_lighting.pending(settings));
+            const bool lighting_pending=_lighting.pending(settings);
+            const bool capture_now=allow_bake&&capture_pending&&(_capture_turn||!lighting_pending);
             if(allow_bake&&capture_pending)_capture_turn=!_capture_turn;
             bool changed=_lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
                 auto &depth=sun?_sun_depth:_shadow_depth;
                 U side=sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
-            },allow_bake&&!capture_now,moving);
+            },allow_bake&&!capture_now,now-_last_motion<std::chrono::seconds(1));
             if(capture_now){
                 raster_capture(stream,_probe_origin,_face);
                 ++_face;
+            }
+            if(capture_now||(allow_bake&&lighting_pending)){
+                stream<<_background_done.signal();
+                _background_inflight=true;
             }
             if(moving){
                 draw(stream,_primary_visibility,_primary_depth,view.position,view.forward,view.right,view.up,
@@ -2023,14 +2036,22 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 // refinement, and the final full-resolution image is published
                 // only after every row is complete.
                 const U next=_hit_index^1u;
-                const U rows_per_frame=std::max(1u,size.y/32u);
-                const U rows=std::min(rows_per_frame,size.y-_refine_row);
-                stream<<_trace_raster(hint_image,_reflection_hits[next],
-                    view.position,view.forward,ray_right,ray_up,_probe_origin,
-                    _face,history,hint_view.position,hint_view.forward,old_right,old_up,_refine_row)
-                    .dispatch(luisa::make_uint2(size.x,rows));
-                _refine_row+=rows;
-                if(_refine_row<size.y){
+                if(background_ready&&_refine_row<size.y){
+                    // At most the smaller of 1/32 screen and the current
+                    // preview ray budget. Never queue another strip until the
+                    // GPU completes the previous one.
+                    const U rows_per_frame=std::max(1u,std::min(size.y/32u,
+                        (size.y+step*step-1u)/(step*step)));
+                    const U rows=std::min(rows_per_frame,size.y-_refine_row);
+                    stream<<_trace_raster(hint_image,_reflection_hits[next],
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,
+                        _face,history,hint_view.position,hint_view.forward,old_right,old_up,_refine_row)
+                        .dispatch(luisa::make_uint2(size.x,rows));
+                    stream<<_background_done.signal();
+                    _background_inflight=true;
+                    _refine_row+=rows;
+                }
+                if(_refine_row<size.y||_background_inflight){
                     if(retain_output)return false;
                     stream<<_preview_resolve(output,_preview_color,_preview_hits[_preview_index],
                         view.position,view.forward,ray_right,ray_up,_probe_origin,_preview_step,_face,
