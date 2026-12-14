@@ -36,9 +36,9 @@ namespace research
         const reflections::Settings &_settings;
         reflections::Renderer _renderer;
     public:
-        ReflectionExperiment(lcompute::Device &gpu,const GpuScene &scene,luisa::uint2 resolution,
-            const reflections::Settings &settings,luisa::float3 probe_origin)
-            : _settings(settings),_renderer(gpu,scene,resolution,probe_origin){}
+        ReflectionExperiment(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,
+            const Geometry &geometry,luisa::uint2 resolution,const reflections::Settings &settings,luisa::float3 probe_origin)
+            : _settings(settings),_renderer(gpu,stream,scene,geometry,resolution,probe_origin){}
 
         const char *name() const override{return "Direct lighting + parallax reflections";}
 
@@ -51,11 +51,11 @@ namespace research
     };
 
     static std::vector<std::unique_ptr<Experiment>> make_experiments(
-        lcompute::Device &gpu,const GpuScene &scene,luisa::uint2 resolution,
-        const reflections::Settings &settings,luisa::float3 probe_origin)
+        lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,const Geometry &geometry,
+        luisa::uint2 resolution,const reflections::Settings &settings,luisa::float3 probe_origin)
     {
         std::vector<std::unique_ptr<Experiment>> experiments;
-        experiments.push_back(std::make_unique<ReflectionExperiment>(gpu,scene,resolution,settings,probe_origin));
+        experiments.push_back(std::make_unique<ReflectionExperiment>(gpu,stream,scene,geometry,resolution,settings,probe_origin));
         return experiments;
     }
 }

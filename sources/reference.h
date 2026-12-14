@@ -34,9 +34,6 @@ namespace research
         lcompute::Buffer<uint32_t> lights;
         lcompute::Buffer<float> light_cdf;
         uint32_t node_count{}, light_count{}, material_count{};
-        lcompute::Buffer<luisa::uint4> wide_nodes;
-        uint32_t wide_count=0u,wide_width=8u;
-        static constexpr uint32_t wide_invalid=0xffffffffu,wide_leaf=0x80000000u;
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
@@ -64,165 +61,6 @@ namespace research
         }
 
         lcompute::UInt mesh(lcompute::UInt id) const {return triangle_indices->read(id).y;}
-
-        // Fixed power-stratified quadrature of the original emissive triangles.
-        // RGB flux includes the inverse triangle probability and sample count.
-        static constexpr uint32_t direct_samples = 4u;
-        struct DirectSample { luisa::float3 position{}, normal{}, flux{}; float area{}; };
-        std::array<DirectSample,direct_samples> direct{};
-        uint32_t direct_count=0u;
-
-        // Static receiver sampling for direct environment visibility only.
-        lcompute::Buffer<luisa::uint2> sky_receivers;
-        lcompute::Buffer<uint32_t> sky_indices;
-        lcompute::Buffer<luisa::float4> sky_points;
-        uint32_t sky_count=0u;
-
-        void build_sky_receivers(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
-        {
-            // Small triangles share nearby, similarly oriented surface samples.
-            // Large triangles get a subdivided barycentric lattice, so a floor
-            // is never assigned a single constant visibility value.
-            using Key=std::array<int64_t,8>;
-            struct Hash {
-                size_t operator()(const Key &k) const noexcept {
-                    size_t h=0;
-                    for(auto v:k)h^=std::hash<int64_t>{}(v)+size_t(0x9e3779b9u)+(h<<6u)+(h>>2u);
-                    return h;
-                }
-            };
-            using U=uint32_t;
-            std::vector<luisa::uint2> receivers;
-            std::vector<U> indices;
-            std::vector<luisa::float4> points;
-            float spacing=std::max(extent/160.f,.015f);
-            constexpr U target=262144u;
-            for(U attempt=0;attempt<5u;++attempt){
-                receivers.clear();indices.clear();points.clear();
-                receivers.reserve(geometry.triangles.size());
-                std::unordered_map<Key,U,Hash> samples;
-                samples.reserve(target);
-                auto sample=[&](V p,V n,U mesh){
-                    V q=sub(p,geometry.lo);
-                    // Position and plane quantization are distinct: parallel
-                    // opposing surfaces or nearby thin walls should not merge.
-                    float cell=spacing*.5f,plane=std::max(spacing*.04f,1e-5f);
-                    Key key={int64_t(std::floor(q[0]/cell)),int64_t(std::floor(q[1]/cell)),
-                        int64_t(std::floor(q[2]/cell)),int64_t(std::round(n[0]*8.f)),
-                        int64_t(std::round(n[1]*8.f)),int64_t(std::round(n[2]*8.f)),
-                        int64_t(std::round(dot(q,n)/plane)),int64_t(mesh)};
-                    auto it=samples.find(key);
-                    if(it!=samples.end())return it->second;
-                    U id=U(points.size()/2u);
-                    samples.emplace(key,id);
-                    points.push_back(luisa::make_float4(p[0],p[1],p[2],0.f));
-                    points.push_back(luisa::make_float4(n[0],n[1],n[2],0.f));
-                    return id;
-                };
-                bool retry=false;
-                for(const auto &t:geometry.triangles){
-                    auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),e3=sub(t.c,t.b);
-                    auto g=cross(e1,e2);
-                    float len=std::sqrt(dot(g,g));
-                    V n=len>1e-20f?scale(g,1.f/len):V{0.f,1.f,0.f};
-                    float edge=std::sqrt(std::max({dot(e1,e1),dot(e2,e2),dot(e3,e3)}));
-                    U grid=edge<=spacing?0u:U(std::clamp(std::ceil(edge/spacing),2.f,48.f));
-                    if(grid==0u){
-                        receivers.push_back(luisa::make_uint2(sample(t.center(),n,t.mesh_id),0u));
-                    }else{
-                        receivers.push_back(luisa::make_uint2(U(indices.size()),grid));
-                        for(U y=0;y<=grid;++y)for(U x=0;x<=grid;++x){
-                            float u=float(x)/float(grid),v=float(y)/float(grid)*(1.f-u);
-                            auto p=add(t.a,add(scale(e1,u),scale(e2,v)));
-                            // Keep edge samples on the originating triangle.
-                            p=add(scale(p,.999f),scale(t.center(),.001f));
-                            indices.push_back(sample(p,n,t.mesh_id));
-                        }
-                    }
-                    if(attempt<4u&&points.size()/2u>target){retry=true;break;}
-                }
-                if(!retry)break;
-                spacing*=1.6f;
-            }
-            sky_count=U(points.size()/2u);
-            if(receivers.empty())receivers.push_back(luisa::make_uint2(0u));
-            if(indices.empty())indices.push_back(0u);
-            if(points.empty())points.resize(2u);
-            sky_receivers=gpu.create_buffer<luisa::uint2>(receivers.size());
-            sky_indices=gpu.create_buffer<U>(indices.size());
-            sky_points=gpu.create_buffer<luisa::float4>(points.size());
-            stream<<sky_receivers.copy_from(receivers.data())<<sky_indices.copy_from(indices.data())
-                <<sky_points.copy_from(points.data())<<lcompute::synchronize();
-            bytes+=receivers.size()*sizeof(receivers[0])+indices.size()*sizeof(indices[0])+points.size()*sizeof(points[0]);
-            std::fprintf(stderr,"[sky] %u surface samples | spacing %.3f | %zu lattice references\n",
-                sky_count,spacing,indices.size());
-        }
-
-        // Collapse the SAH tree into quantized BVH4 or BVH8 groups.
-        // Triangle IDs are unchanged: raster, reference and probes share them.
-        void build_wide(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
-        {
-            using U=uint32_t;
-            if(const char *v=std::getenv("LUILLUMINATION_BVH_WIDTH"))
-                wide_width=(*v=='4')?4u:8u;
-            U stride=2u+3u*(wide_width/4u);
-            std::vector<luisa::uint4> words;
-            auto bits=[](float v){return std::bit_cast<U>(v);};
-            auto area=[](const Node &n){
-                auto d=sub(n.hi,n.lo);return double(d[0])*d[1]+double(d[1])*d[2]+double(d[2])*d[0];
-            };
-            auto emit=[&](auto &&self,U root)->U{
-                U group=U(words.size()/stride);
-                words.resize(words.size()+stride,luisa::make_uint4(0u));
-                std::array<U,8> frontier{};
-                U count=1u;frontier[0]=root;
-                while(count<wide_width){
-                    U choice=wide_invalid;double best=-1.;
-                    for(U k=0;k<count;++k){
-                        const auto &n=geometry.nodes[frontier[k]];
-                        if(!n.count&&area(n)>best){choice=k;best=area(n);}
-                    }
-                    if(choice==wide_invalid)break;
-                    U left=frontier[choice]+1u,right=geometry.nodes[left].escape;
-                    for(U k=count;k>choice+1u;--k)frontier[k]=frontier[k-1u];
-                    frontier[choice]=left;frontier[choice+1u]=right;++count;
-                }
-                const auto &parent=geometry.nodes[root];
-                V base{},step{};
-                for(U a=0;a<3;++a){
-                    double pad=std::max(1e-7,(std::abs(double(parent.lo[a]))+std::abs(double(parent.hi[a])))*2e-6);
-                    base[a]=std::nextafter(float(double(parent.lo[a])-pad),-INFINITY);
-                    step[a]=std::nextafter(float((double(parent.hi[a])+pad-double(base[a]))/255.),INFINITY);
-                }
-                size_t address=size_t(group)*stride;
-                words[address]=luisa::make_uint4(bits(base[0]),bits(base[1]),bits(base[2]),0u);
-                words[address+1u]=luisa::make_uint4(bits(step[0]),bits(step[1]),bits(step[2]),0u);
-                for(U k=0;k<wide_width;++k){
-                    U ref=wide_invalid,ql=0u,qh=0u;
-                    if(k<count){
-                        const auto &n=geometry.nodes[frontier[k]];
-                        for(U a=0;a<3;++a){
-                            double x=(double(n.lo[a])-base[a])/step[a],y=(double(n.hi[a])-base[a])/step[a];
-                            ql|=U(std::clamp(std::floor(x)-1.,0.,255.))<<(8u*a);
-                            qh|=U(std::clamp(std::ceil(y)+1.,0.,255.))<<(8u*a);
-                        }
-                        ref=n.count?(wide_leaf|(n.count<<24u)|n.first):self(self,frontier[k]);
-                    }
-                    U block=2u+(k/4u)*3u,lane=k%4u;
-                    words[address+block][lane]=ref;
-                    words[address+block+1u][lane]=ql;
-                    words[address+block+2u][lane]=qh;
-                }
-                return group;
-            };
-            emit(emit,0u);
-            wide_count=U(words.size()/stride);
-            wide_nodes=gpu.create_buffer<luisa::uint4>(words.size());
-            stream<<wide_nodes.copy_from(words.data())<<lcompute::synchronize();
-            bytes+=words.size()*sizeof(words[0]);
-            std::fprintf(stderr,"[reflection BVH%u] %u groups | %.2f MiB quantized bounds\n",
-                wide_width,wide_count,double(words.size()*sizeof(words[0]))/1048576.);
-        }
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
@@ -392,25 +230,6 @@ namespace research
                 cdf.push_back(float(sum));
             }
             if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
-            if(sum>0.0 && !light_ids.empty()){
-                direct_count=direct_samples;
-                for(uint32_t k=0;k<direct_count;++k){
-                    float u=(float(k)+.5f)/float(direct_count);
-                    size_t j=std::min(size_t(std::upper_bound(cdf.begin(),cdf.end(),u)-cdf.begin()),light_ids.size()-1u);
-                    const auto &t=geometry.triangles[light_ids[j]];
-                    auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),gn=cross(e1,e2);
-                    float twice_area=std::sqrt(dot(gn,gn));
-                    float probability=cdf[j]-(j?cdf[j-1u]:0.f);
-                    if(twice_area<=1e-12f||probability<=0.f)continue;
-                    float a=std::sqrt((float(k)+.5f)/float(direct_count));
-                    float b=float((k*3u+1u)%direct_count+.5f)/float(direct_count);
-                    auto p=add(t.a,add(scale(e1,a*(1.f-b)),scale(e2,a*b)));
-                    auto n=scale(gn,1.f/twice_area);
-                    auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_count)));
-                    direct[k]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
-                        luisa::make_float3(flux[0],flux[1],flux[2]),.5f*twice_area/(probability*float(direct_count))};
-                }
-            }
             if(cdf.empty())cdf.push_back(1.f);
             if (light_ids.empty()) light_ids.push_back(0);
 
@@ -442,14 +261,8 @@ namespace research
                 << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
                 << lcompute::synchronize();
-            // Release temporary geometry upload storage before building receiver data.
             std::fprintf(stderr,"[geometry] %u triangles | %zu shared vertices | %.2f MiB triangle data\n",triangle_count,vertices.size(),
                 double(vertices.size()*16u+indices.size()*8u+blocks.size()*4u+t.size()*16u)/1048576.);
-            std::vector<luisa::float4>().swap(vertices);std::vector<luisa::uint2>().swap(indices);std::vector<uint32_t>().swap(blocks);
-            std::vector<luisa::float4>().swap(t);std::vector<luisa::float4>().swap(b);
-            std::vector<luisa::uint4>().swap(n);std::vector<uint32_t>().swap(normals);
-            build_wide(gpu,stream,geometry);
-            build_sky_receivers(gpu,stream,geometry);
         }
     };
 

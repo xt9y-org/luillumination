@@ -508,6 +508,8 @@ namespace renderer
 
 namespace init
 {
+    static void experiments(const research::Geometry &geometry);
+
     static void renderer()
     {
         ::renderer::SCENE = new model::Scene(model::load_scene(MODEL_PATH));
@@ -546,6 +548,7 @@ namespace init
                 camera.pitch = .09f;
                 ::renderer::INITIAL_PROBE.y=start.y;::renderer::INITIAL_PROBE.z=start.z;
             }
+            experiments(cpu_geometry);
         }
         ::renderer::REFERENCE.image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
     }
@@ -572,9 +575,9 @@ namespace init
         );
     }
 
-    static void experiments()
+    static void experiments(const research::Geometry &geometry)
     {
-        auto algorithms = research::make_experiments(GPU,*::renderer::GEOMETRY,RESOLUTION,
+        auto algorithms = research::make_experiments(GPU,STREAM,*::renderer::GEOMETRY,geometry,RESOLUTION,
             ::renderer::REFLECTIONS,::renderer::INITIAL_PROBE);
         algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
 
@@ -764,7 +767,6 @@ int main(int argc, char **argv)
         model::register_usd_plugins(argv[0]);
         init::renderer();
         init::shaders();
-        init::experiments();
 
         while (!init::WINDOW->should_close())
         {
