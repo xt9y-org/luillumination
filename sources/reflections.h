@@ -389,6 +389,7 @@ namespace research::reflections
             std::optional<Settings> _previous;
             bool _initialized=false,_sun_ready=false;
             bool _need_sun=true,_need_sky=true;
+            bool _pattern_ready=false;
             float _azimuth=-1000.f,_elevation=-1000.f;
             F3 _sun_f{},_sun_r{},_sun_u{};
 
@@ -475,9 +476,11 @@ namespace research::reflections
                         UInt x=min(cast<U>(cell.x),desc.y),y=min(cast<U>(cell.y),desc.y);
                         for(U k=0;k<4u;++k){
                             UInt ix=min(x+(k&1u),desc.y),iy=min(y+(k>>1u),desc.y);
-                            UInt sample=_acceleration.sky_indices->read(desc.x+iy*(desc.y+1u)+ix);
                             Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-                            value+=sky_sample_value(sample,front)*w;
+                            if_(w>0.f,[&]{
+                                UInt sample=_acceleration.sky_indices->read(desc.x+iy*(desc.y+1u)+ix);
+                                value+=sky_sample_value(sample,front)*w;
+                            });
                         }
                     });
                 return clamp(value,0.f,1.f);
@@ -545,7 +548,7 @@ namespace research::reflections
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
                 _sky_pattern=gpu.create_buffer<F4>(SKY_SPP);
-                _sky_receiver_frames=gpu.create_buffer<F4>(SKY_BATCH*3u);
+                _sky_receiver_frames=gpu.create_buffer<F4>(SKY_BATCH*4u);
                 _prepare_sky_pattern=gpu.compile<1>([&]{
                     UInt k=dispatch_id().x;
                     Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
@@ -587,23 +590,27 @@ namespace research::reflections
                     Float3 axis=make_float3(0.f,1.f,0.f);
                     if_(abs(gn.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
                     auto tangent=normalize(cross(axis,gn));
-                    _sky_receiver_frames->write(i*3u,make_float4(p,eps));
-                    _sky_receiver_frames->write(i*3u+1u,make_float4(gn,0.f));
-                    _sky_receiver_frames->write(i*3u+2u,make_float4(tangent,0.f));
+                    auto bitangent=cross(gn,tangent);
+                    auto front_origin=p+gn*eps,back_origin=p-gn*eps;
+                    _sky_receiver_frames->write(i*4u,make_float4(front_origin,back_origin.x));
+                    _sky_receiver_frames->write(i*4u+1u,make_float4(gn,back_origin.y));
+                    _sky_receiver_frames->write(i*4u+2u,make_float4(tangent,back_origin.z));
+                    _sky_receiver_frames->write(i*4u+3u,make_float4(bitangent,0.f));
                 });
                 _bake_sky=gpu.compile<1>([&]{
                     UInt index=dispatch_id().x;
                     UInt i=index/(2u*SKY_SPP);
                     UInt side=(index/SKY_SPP)%2u,k=index%SKY_SPP;
-                    auto position=_sky_receiver_frames->read(i*3u);
-                    auto gn=_sky_receiver_frames->read(i*3u+1u).xyz();
-                    auto tangent=_sky_receiver_frames->read(i*3u+2u).xyz();
-                    auto p=position.xyz();Float eps=position.w;
-                    auto n=ite(side==0u,gn,-gn);
-                    auto t=ite(side==0u,tangent,-tangent),b=cross(n,t);
+                    auto position=_sky_receiver_frames->read(i*4u);
+                    auto normal=_sky_receiver_frames->read(i*4u+1u);
+                    auto tangent=_sky_receiver_frames->read(i*4u+2u);
+                    auto b=_sky_receiver_frames->read(i*4u+3u).xyz();
+                    auto origin=ite(side==0u,position.xyz(),make_float3(position.w,normal.w,tangent.w));
+                    auto n=ite(side==0u,normal.xyz(),-normal.xyz());
+                    auto t=ite(side==0u,tangent.xyz(),-tangent.xyz());
                     auto sample=_sky_pattern->read(k);
                     auto d=normalize(t*sample.x+b*sample.y+n*sample.z);
-                    auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
+                    auto hit=reference_trace(_scene,origin,d,1e30f,true);
                     _sky_ray_results->write(index,ite(hit.second==0xffffffffu,sample.w,0.f));
                 });
                 // Keep the original sample weights and summation order.
@@ -618,14 +625,32 @@ namespace research::reflections
                 });
             }
 
+            static bool active_color(const std::array<float,3> &color)
+            {
+                return color[0]!=0.f||color[1]!=0.f||color[2]!=0.f;
+            }
+            static bool needs_sun(const Settings &s)
+            {
+                return s.sun_enabled&&s.sun_strength>0.f&&active_color(s.sun_color);
+            }
+            static bool needs_sky(const Settings &s)
+            {
+                return s.sky_enabled&&s.environment>0.f&&active_color(s.sky_color);
+            }
+            bool pending(const Settings &s) const
+            {
+                return (needs_sun(s)&&(!_sun_ready||s.sun_azimuth!=_azimuth||s.sun_elevation!=_elevation))||
+                    _next<6u*_acceleration.direct_count||
+                    (needs_sky(s)&&_sky_next<_acceleration.sky_count);
+            }
+
             template<typename Draw>
             bool update(lcompute::Stream &stream,const Settings &settings,Draw draw,bool bake,bool moving)
             {
                 bool changed=false;
-                _need_sun=settings.sun_enabled&&settings.sun_strength>0.f;
-                _need_sky=settings.sky_enabled&&settings.environment>0.f;
+                _need_sun=needs_sun(settings);
+                _need_sky=needs_sky(settings);
                 if(!_initialized){
-                    stream<<_prepare_sky_pattern().dispatch(SKY_SPP);
                     if(_acceleration.direct_count)stream<<_params.copy_from(_data.data());
                     _initialized=true;
                     changed=true;
@@ -663,6 +688,10 @@ namespace research::reflections
                     return changed;
                 }
                 if(_need_sky&&_sky_next<_acceleration.sky_count){
+                    if(!_pattern_ready){
+                        stream<<_prepare_sky_pattern().dispatch(SKY_SPP);
+                        _pattern_ready=true;
+                    }
                     U count=std::min(moving?SKY_MOVING_BATCH:SKY_BATCH,_acceleration.sky_count-_sky_next);
                     stream<<_prepare_sky_receivers(_sky_next).dispatch(count)
                         <<_bake_sky().dispatch(count*2u*SKY_SPP)
@@ -792,12 +821,16 @@ namespace research::reflections
                 stream<<_capture(face).dispatch(SIDE*SIDE);
             }
 
-            lcompute::UInt hint(lcompute::Float3 d)
+            lcompute::UInt hint(lcompute::Float3 d,lcompute::UInt ready_faces)
             {
                 using namespace lcompute;using namespace probes;
                 auto [face,uv]=coordinates(d);
-                auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
-                return _ids->read(face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
+                UInt id=INVALID;
+                if_(face<ready_faces,[&]{
+                    auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
+                    id=_ids->read(face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x));
+                });
+                return id;
             }
 
             // Closest-hit query on the existing scene BVH. A captured triangle
@@ -1057,7 +1090,7 @@ namespace research::reflections
         {
             using namespace lcompute;using namespace detail::probes;
             UInt candidate=INVALID;
-            if_(ready!=0u,[&]{candidate=_reflection_geometry.hint(box_direction(probe,p,l));});
+            if_(ready!=0u,[&]{candidate=_reflection_geometry.hint(box_direction(probe,p,l),ready);});
             return _reflection_geometry.trace_exact(triangle,candidate,origin,l);
         }
 
@@ -1341,7 +1374,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             ImGui::ProgressBar(float(_face)/6.f,ImVec2(-1.f,0.f),label);
             auto total=_lighting.total_shadow_faces(),done=_lighting.submitted_shadow_faces();
             if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued",done,total);
-            if(settings.sky_enabled&&settings.environment>0.f&&
+            if(detail::DirectLighting::needs_sky(settings)&&
                 _lighting.submitted_sky_receivers()<_lighting.total_sky_receivers())
                 ImGui::Text("Sky bake: %.1f%% queued",100.f*float(_lighting.submitted_sky_receivers())/
                     float(_lighting.total_sky_receivers()));
@@ -1360,7 +1393,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const auto ray_right=view.right*(view.tan_half_fov*float(size.x)/float(size.y));
             const auto ray_up=view.up*view.tan_half_fov;
             const bool capture_pending=_face<6u&&settings.reflectivity>0.f;
-            const bool capture_now=capture_pending&&_capture_turn;
+            const bool capture_now=capture_pending&&(_capture_turn||!_lighting.pending(settings));
             if(capture_pending)_capture_turn=!_capture_turn;
             bool changed=_lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
@@ -1383,7 +1416,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // do not depend on lighting, material colors or reflection weight.
             if(settings.reflectivity>0.f&&!_reflection_valid){
                 stream<<_trace_raster(view.position,view.forward,ray_right,ray_up,_probe_origin,
-                    U(_face==6u)).dispatch(size);
+                    _face).dispatch(size);
                 _reflection_valid=true;
                 changed=true;
             }
