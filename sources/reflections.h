@@ -1120,6 +1120,12 @@ namespace research::reflections
         float _moving_ms=0.f;
         U _adaptive_step=4u,_slow_frames=0u,_fast_frames=0u;
         U _submitted_triangles=0u,_submitted_spans=0u;
+        mutable bool _profile_requested=false;
+        struct MotionProfile {
+            float raster=0.f,trace=0.f,resolve=0.f;
+            U step=1u;
+            bool valid=false,fused=false;
+        } _profile_sample;
 
         // Only consecutive moving frames influence the controller. The much
         // cheaper cached stationary frames must never inflate its FPS estimate.
@@ -1918,6 +1924,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const Geometry &geometry,luisa::uint2 resolution)
             : Renderer(gpu,stream,scene,geometry,resolution,(scene.scene_min+scene.scene_max)*.5f){}
 
+        bool preview_active() const noexcept{return _preview_active;}
+
         // CPU submission counters: never stall the graphics stream for UI readback.
         void bake_progress(const Settings &settings) const
         {
@@ -1936,6 +1944,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     ImGui::ProgressBar(float(_refine_row)/float(h),ImVec2(-1.f,0.f),"Restoring exact reflections");
                 }
             }else ImGui::TextUnformatted("Reflections: exact full resolution");
+            if(ImGui::Button("Profile next moving frame"))_profile_requested=true;
+            if(_profile_requested)ImGui::TextUnformatted("Move camera to measure one frame.");
+            if(_profile_sample.valid){
+                ImGui::Text("One-frame profile (%ux%u, synchronized)",_profile_sample.step,_profile_sample.step);
+                ImGui::Text("Raster: %.2f ms | %s: %.2f ms",_profile_sample.raster,
+                    _profile_sample.fused?"Fused trace+shade":"Trace",_profile_sample.trace);
+                if(!_profile_sample.fused)ImGui::Text("Resolve/shade: %.2f ms",_profile_sample.resolve);
+                if(ImGui::IsItemHovered())ImGui::SetTooltip("Diagnostic wall times include submission and synchronization; not normal asynchronous frame timings.");
+            }
             auto total=_lighting.total_shadow_faces(),done=_lighting.submitted_shadow_faces();
             if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued%s",done,total,
                 _bake_deferred?" (paused while moving)":"");
@@ -1965,11 +1982,35 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(moving){_last_motion=now;_refine_row=0u;}
             _still_frames=moving?0u:std::min(_still_frames+1u,3u);
             const bool settled=_still_frames>=3u&&now-_last_motion>=MOTION_QUIET;
-            update_motion_rate(moving,settings.motion_reflection_step==0u,now);
+            update_motion_rate(moving&&!_profile_requested,settings.motion_reflection_step==0u,now);
             const U step=settings.motion_reflection_step==0u?_adaptive_step:
                 settings.motion_reflection_step>=8u?8u:settings.motion_reflection_step>=4u?4u:
                 settings.motion_reflection_step>=2u?2u:1u;
             const bool preview=settings.reflectivity>0.f&&step>1u&&!settled;
+            const bool profile=moving&&_profile_requested;
+            auto profile_start=now;
+            if(profile){
+                // Only an explicitly requested diagnostic drains the stream.
+                // Exclude previously queued work from this single-frame sample.
+                stream.synchronize();
+                profile_start=std::chrono::steady_clock::now();
+                _profile_sample={};
+                _profile_sample.step=preview?step:1u;
+            }
+            auto mark=[&](float &ms){
+                if(profile){
+                    stream.synchronize();
+                    const auto end=std::chrono::steady_clock::now();
+                    ms=std::chrono::duration<float,std::milli>(end-profile_start).count();
+                    profile_start=end;
+                }
+            };
+            auto finish_profile=[&]{
+                if(profile){
+                    _profile_requested=false;
+                    _profile_sample.valid=true;
+                }
+            };
             // Never stack up idle work behind the GPU. Query completion
             // without a CPU wait; camera rendering can still submit immediately.
             if(_background_inflight&&_background_done.is_completed())_background_inflight=false;
@@ -1999,6 +2040,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _visibility_view=view;
                 _reflection_valid=false;
                 changed=true;
+                mark(_profile_sample.raster);
             }
             // Static geometry, fixed camera: the exact hit IDs and distances
             // do not depend on lighting, material colors or reflection weight.
@@ -2019,11 +2061,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream<<_preview_trace(_preview_color,hint_image,_preview_hits[next],
                     view.position,view.forward,ray_right,ray_up,_probe_origin,step,_face,history,
                     hint_view.position,hint_view.forward,old_right,old_up,U(settings.model_materials),
-                    lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(grid)
-                    <<_preview_resolve(output,_preview_color,_preview_hits[next],
-                        view.position,view.forward,ray_right,ray_up,_probe_origin,step,_face,
-                        settings.reflectivity,U(settings.model_materials),
-                        lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+                    lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(grid);
+                mark(_profile_sample.trace);
+                stream<<_preview_resolve(output,_preview_color,_preview_hits[next],
+                    view.position,view.forward,ray_right,ray_up,_probe_origin,step,_face,
+                    settings.reflectivity,U(settings.model_materials),
+                    lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+                mark(_profile_sample.resolve);
+                finish_profile();
                 _preview_index=next;_preview_step=step;_preview_view=view;_preview_active=true;
                 _reflection_valid=false;
                 _shaded_settings=settings;_shaded_output=&output;
@@ -2077,11 +2122,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     stream<<_trace_raster(hint_image,_reflection_hits[next],
                         view.position,view.forward,ray_right,ray_up,_probe_origin,
                         _face,history,hint_view.position,hint_view.forward,old_right,old_up,0u).dispatch(size);
+                mark(_profile_sample.trace);
                 _hit_index=next;
                 _hit_view=view;
                 _reflection_valid=true;
                 _reflection_history=true;
                 if(_fuse_moving){
+                    if(profile)_profile_sample.fused=true;
+                    finish_profile();
                     _shaded_settings=settings;
                     _shaded_output=&output;
                     return true;
@@ -2093,6 +2141,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             stream<<_raster(output,_reflection_hits[_hit_index],view.position,view.forward,ray_right,ray_up,
                 settings.reflectivity,U(settings.model_materials),
                 lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+            mark(_profile_sample.resolve);
+            finish_profile();
             _shaded_settings=settings;
             _shaded_output=&output;
             return true;
