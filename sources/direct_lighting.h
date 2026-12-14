@@ -94,9 +94,9 @@ namespace research
         {
             using namespace lcompute;
             auto desc=_scene.sky_receivers->read(id);
-            auto a=_scene.triangles->read(id*5u).xyz();
-            auto e1=_scene.triangles->read(id*5u+1u).xyz();
-            auto e2=_scene.triangles->read(id*5u+2u).xyz();
+            auto a=_scene.field(id,0u).xyz();
+            auto e1=_scene.field(id,1u).xyz();
+            auto e2=_scene.field(id,2u).xyz();
             auto g=cross(e1,e2);
             Bool front=dot(g,gn)>=0.f;
             Float value=0.f;
