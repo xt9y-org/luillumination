@@ -22,7 +22,11 @@ namespace research
     namespace lcompute = luisa::compute;
 
     struct GpuScene {
-        lcompute::Buffer<luisa::float4> triangles, bounds, materials;
+        lcompute::Buffer<luisa::float4> positions,triangle_attributes,bounds,materials;
+        lcompute::Buffer<luisa::uint2> triangle_indices;
+        lcompute::Buffer<uint32_t> vertex_blocks;
+        static constexpr uint32_t vertex_block_size=64u;
+        uint32_t triangle_count=0u;
         lcompute::Buffer<luisa::uint4> nodes, texture_info;
         lcompute::Buffer<luisa::float4> triangle_uv;
         lcompute::Buffer<uint32_t> texture_pixels, corner_normals;
@@ -36,6 +40,30 @@ namespace research
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
+
+        struct TriangleVertices {lcompute::Float3 a,b,c;};
+        TriangleVertices vertices(lcompute::UInt id) const
+        {
+            using namespace lcompute;
+            UInt base=vertex_blocks->read(id/vertex_block_size);
+            UInt q=triangle_indices->read(id).x;
+            return {positions->read(base+(q&255u)).xyz(),positions->read(base+((q>>8u)&255u)).xyz(),
+                positions->read(base+((q>>16u)&255u)).xyz()};
+        }
+
+        lcompute::Float4 field(lcompute::UInt id,uint32_t k) const
+        {
+            using namespace lcompute;
+            if(k>=3u)return triangle_attributes->read(id*2u+k-3u);
+            UInt base=vertex_blocks->read(id/vertex_block_size);
+            auto info=triangle_indices->read(id);
+            auto a=positions->read(base+(info.x&255u)).xyz();
+            if(k==0u)return make_float4(a,cast<float>(info.y));
+            auto p=positions->read(base+((info.x>>(8u*k))&255u)).xyz();
+            return make_float4(p-a,0.f);
+        }
+
+        lcompute::UInt mesh(lcompute::UInt id) const {return triangle_indices->read(id).y;}
 
         // Fixed power-stratified quadrature of the original emissive triangles.
         // RGB flux includes the inverse triangle probability and sample count.
@@ -284,16 +312,38 @@ namespace research
             mesh_count = geometry.mesh_count;
             texture_count = uint32_t(texture_desc.size());
             if (texture_count) uv.reserve(geometry.triangles.size() * 2u);
-            t.reserve(geometry.triangles.size() * 5);
+            triangle_count=uint32_t(geometry.triangles.size());
+            t.reserve(geometry.triangles.size()*2u);
+            std::vector<luisa::float4> vertices;
+            std::vector<luisa::uint2> indices;
+            std::vector<uint32_t> blocks;
+            indices.reserve(triangle_count);
+            vertices.reserve(triangle_count);
+            struct VertexHash {size_t operator()(const std::array<uint32_t,3>& v) const noexcept{
+                size_t h=v[0];for(int a=1;a<3;++a)h^=size_t(v[a])+0x9e3779b9u+(h<<6u)+(h>>2u);return h;
+            }};
+            std::unordered_map<std::array<uint32_t,3>,uint32_t,VertexHash> local;
+            local.reserve(vertex_block_size*3u);
             normals.reserve(geometry.triangles.size()*3u);
 
             for (const auto &triangle : geometry.triangles)
             {
-                // Stable mesh identity survives the BVH triangle reorder.
-                t.push_back(pack(triangle.a, float(triangle.mesh_id)));
+                // Share exact FP32 vertex positions within 64-triangle
+                // blocks. Three local 8-bit indices fit in a single word.
+                if(indices.size()%vertex_block_size==0u){
+                    local.clear();blocks.push_back(uint32_t(vertices.size()));
+                }
+                uint32_t packed_indices=0u;
+                const V corners[3]={triangle.a,triangle.b,triangle.c};
+                for(uint32_t k=0;k<3u;++k){
+                    auto p=corners[k];
+                    std::array<uint32_t,3> key{std::bit_cast<uint32_t>(p[0]),std::bit_cast<uint32_t>(p[1]),std::bit_cast<uint32_t>(p[2])};
+                    auto [it,inserted]=local.emplace(key,uint32_t(local.size()));
+                    if(inserted)vertices.push_back(pack(p));
+                    packed_indices|=it->second<<(8u*k);
+                }
+                indices.push_back(luisa::make_uint2(packed_indices,triangle.mesh_id));
                 normals.insert(normals.end(),triangle.normals.begin(),triangle.normals.end());
-                t.push_back(pack(sub(triangle.b, triangle.a)));
-                t.push_back(pack(sub(triangle.c, triangle.a)));
                 t.push_back(pack(triangle.color, triangle.metallic));
                 t.push_back(pack(triangle.emission, triangle.roughness));
                 if (texture_count)
@@ -372,23 +422,30 @@ namespace research
             texture_pixels = gpu.create_buffer<uint32_t>(pixels.size());
             std::fprintf(stderr, "[materials] %u diffuse textures, %.1f MiB texels\n",
                 texture_count, double(pixels.size() * sizeof(uint32_t)) / 1048576.0);
-            triangles = gpu.create_buffer<luisa::float4>(t.size());
+            positions=gpu.create_buffer<luisa::float4>(vertices.size());
+            triangle_indices=gpu.create_buffer<luisa::uint2>(indices.size());
+            vertex_blocks=gpu.create_buffer<uint32_t>(blocks.size());
+            triangle_attributes=gpu.create_buffer<luisa::float4>(t.size());
             corner_normals = gpu.create_buffer<uint32_t>(normals.size());
             bounds = gpu.create_buffer<luisa::float4>(b.size());
             nodes = gpu.create_buffer<luisa::uint4>(n.size());
             lights = gpu.create_buffer<uint32_t>(light_ids.size());
             light_cdf=gpu.create_buffer<float>(cdf.size());
 
-            bytes = t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
+            bytes = vertices.size()*sizeof(vertices[0])+indices.size()*sizeof(indices[0])+blocks.size()*sizeof(blocks[0])+t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
                 n.size() * sizeof(n[0]) + cdf.size()*sizeof(float) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
                 normals.size()*sizeof(uint32_t) + uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
 
-            stream << light_cdf.copy_from(cdf.data()) << corner_normals.copy_from(normals.data()) << triangles.copy_from(t.data()) << bounds.copy_from(b.data())
+            stream << light_cdf.copy_from(cdf.data()) << corner_normals.copy_from(normals.data()) << positions.copy_from(vertices.data()) << triangle_indices.copy_from(indices.data())
+                <<vertex_blocks.copy_from(blocks.data())<<triangle_attributes.copy_from(t.data())<< bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
                 << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
                 << lcompute::synchronize();
             // Release temporary geometry upload storage before building receiver data.
+            std::fprintf(stderr,"[geometry] %u triangles | %zu shared vertices | %.2f MiB triangle data\n",triangle_count,vertices.size(),
+                double(vertices.size()*16u+indices.size()*8u+blocks.size()*4u+t.size()*16u)/1048576.);
+            std::vector<luisa::float4>().swap(vertices);std::vector<luisa::uint2>().swap(indices);std::vector<uint32_t>().swap(blocks);
             std::vector<luisa::float4>().swap(t);std::vector<luisa::float4>().swap(b);
             std::vector<luisa::uint4>().swap(n);std::vector<uint32_t>().swap(normals);
             build_wide(gpu,stream,geometry);
@@ -418,15 +475,15 @@ namespace research
     static auto base_color(const GpuScene &scene, lcompute::UInt id, lcompute::Float3 p)
     {
         using namespace lcompute;
-        Float3 color = scene.triangles->read(id * 5u + 3u).xyz();
+        Float3 color = scene.field(id,3u).xyz();
         if (scene.texture_count)
         {
             auto uv0 = scene.triangle_uv->read(id * 2u);
             auto uv1 = scene.triangle_uv->read(id * 2u + 1u);
             if_((uv1.z >= 0.f) & (uv1.z < float(scene.texture_count)), [&] {
-                auto a = scene.triangles->read(id * 5u).xyz();
-                auto e1 = scene.triangles->read(id * 5u + 1u).xyz();
-                auto e2 = scene.triangles->read(id * 5u + 2u).xyz();
+                auto a = scene.field(id,0u).xyz();
+                auto e1 = scene.field(id,1u).xyz();
+                auto e2 = scene.field(id,2u).xyz();
                 auto delta = p - a;
                 auto n = cross(e1, e2);
                 Float denom = dot(n, n);
@@ -469,7 +526,7 @@ namespace research
     static auto reference_trace(const GpuScene &scene,lcompute::Float3 origin,lcompute::Float3 direction,lcompute::Float far_t,bool any_hit=false)
     {
         using namespace lcompute;
-        const auto &tris=scene.triangles,&boxes=scene.bounds;
+        const auto &boxes=scene.bounds;
         const auto &nodes=scene.nodes;
         const uint32_t nn=scene.node_count;
                 Float best = far_t;
@@ -507,9 +564,8 @@ namespace research
                         }).else_([&] {
                             for (auto i : dynamic_range(meta.y, meta.y + meta.z))
                             {
-                                auto a = tris->read(i * 5u).xyz();
-                                auto e1 = tris->read(i * 5u + 1u).xyz();
-                                auto e2 = tris->read(i * 5u + 2u).xyz();
+                                auto vertices=scene.vertices(i);
+                                auto a=vertices.a,e1=vertices.b-a,e2=vertices.c-a;
                                 auto p = cross(direction, e2);
                                 Float det = dot(e1, p);
 
@@ -546,7 +602,6 @@ namespace research
         lcompute::UInt state)
     {
         using namespace lcompute;
-        const auto &tris=scene.triangles;
         const auto &lights=scene.lights;
         const uint32_t nl=scene.light_count;
         auto probability=[&](UInt index){
@@ -603,10 +658,10 @@ namespace research
                     break_();
                 });
 
-                auto e1 = tris->read(id * 5u + 1u).xyz();
-                auto e2 = tris->read(id * 5u + 2u).xyz();
+                auto e1 = scene.field(id,1u).xyz();
+                auto e2 = scene.field(id,2u).xyz();
                 Float3 color = base_color(scene, id, origin + dir * t);
-                auto emission = tris->read(id * 5u + 4u).xyz();
+                auto emission = scene.field(id,4u).xyz();
 
                 Float3 point = origin + dir * t;
                 Float3 n = normalize(cross(e1, e2));
@@ -637,10 +692,10 @@ namespace research
                 {
                     UInt index=choose_light(rng());
                      UInt light_id=lights->read(index);
-                    auto la = tris->read(light_id * 5u).xyz();
-                    auto le1 = tris->read(light_id * 5u + 1u).xyz();
-                    auto le2 = tris->read(light_id * 5u + 2u).xyz();
-                    auto le = tris->read(light_id * 5u + 4u).xyz();
+                    auto la = scene.field(light_id,0u).xyz();
+                    auto le1 = scene.field(light_id,1u).xyz();
+                    auto le2 = scene.field(light_id,2u).xyz();
+                    auto le = scene.field(light_id,4u).xyz();
 
                     Float a = sqrt(rng()), b = rng();
                     auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
