@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -190,6 +191,7 @@ namespace renderer
     static uint32_t FRAME = 0, CHECK_SPP = 0;
     static constexpr uint32_t REFERENCE_SETTLE_FRAMES=3u;
     static uint32_t CAMERA_STILL_FRAMES=REFERENCE_SETTLE_FRAMES;
+    static auto CAMERA_LAST_MOTION=std::chrono::steady_clock::now();
     static uint64_t REVISION = 1;
     static constexpr uint32_t REFERENCE_SEED = 0x9d872b31u;
     static constexpr uint32_t CANDIDATE_SEED = 0x43f629adu;
@@ -232,6 +234,7 @@ namespace renderer
             pos.z != CAMERA->pos.z || yaw != CAMERA->yaw || pitch != CAMERA->pitch)
         {
             CAMERA_STILL_FRAMES=0u;
+            CAMERA_LAST_MOTION=std::chrono::steady_clock::now();
             reset();
         }
     }
@@ -307,12 +310,22 @@ namespace renderer
         };
     }
 
+    static bool reference_deferred()
+    {
+        if(CAMERA_STILL_FRAMES<REFERENCE_SETTLE_FRAMES||
+            std::chrono::steady_clock::now()-CAMERA_LAST_MOTION<std::chrono::milliseconds(160))
+            return true;
+        for(const auto &experiment:EXPERIMENTS)
+            if(experiment->algorithm&&experiment->algorithm->motion_preview_active())return true;
+        return false;
+    }
+
     static void path_trace(
         lcompute::Image<float> &image, uint32_t &spp, uint32_t seed)
     {
         // Progressive validation samples would be discarded at the next moving
         // frame. Do not compete with the realtime viewport until input settles.
-        if (!SHOW_REFERENCE || REFERENCE.paused || CAMERA_STILL_FRAMES<REFERENCE_SETTLE_FRAMES ||
+        if (!SHOW_REFERENCE || REFERENCE.paused || reference_deferred() ||
             spp >= static_cast<uint32_t>(REFERENCE.target))
             return;
 
@@ -401,8 +414,8 @@ namespace renderer
                 init::STREAM << shader.dispatch(REFERENCE.image, EXPOSURE);
                 image(shader);
             }
-            else if(CAMERA_STILL_FRAMES<REFERENCE_SETTLE_FRAMES)
-                ImGui::TextUnformatted("Reference deferred during camera motion.");
+            else if(reference_deferred())
+                ImGui::TextUnformatted("Reference deferred during movement or exact reflection restoration.");
             else ImGui::TextUnformatted("No samples for current revision.");
         }
         ImGui::End();
@@ -461,8 +474,8 @@ namespace renderer
                     }
                     image(shader);
                 }
-                else if(i==0&&CAMERA_STILL_FRAMES<REFERENCE_SETTLE_FRAMES)
-                    ImGui::TextUnformatted("Reference self-check deferred during camera motion.");
+                else if(i==0&&reference_deferred())
+                    ImGui::TextUnformatted("Reference self-check deferred during movement or exact reflection restoration.");
                 else ImGui::TextUnformatted("No current output.");
             }
             ImGui::End();
