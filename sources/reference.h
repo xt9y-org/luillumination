@@ -308,11 +308,17 @@ namespace research
                     Float2 cell = floor(texel), frac = texel - cell;
                     Int x = cast<int>(cell.x), y = cast<int>(cell.y);
                     Float3 rgb = make_float3(0.f);
+                    // Wrapped UVs guarantee that the four taps are at most
+                    // one texel outside the image. No integer modulo is needed.
+                    Int width=cast<int>(desc.y),height=cast<int>(desc.z);
+                    UInt x0=cast<uint32_t>(ite(x<0,width-1,x));
+                    UInt y0=cast<uint32_t>(ite(y<0,height-1,y));
+                    UInt x1=cast<uint32_t>(ite(x+1>=width,0,x+1));
+                    UInt y1=cast<uint32_t>(ite(y+1>=height,0,y+1));
                     for (uint32_t k = 0; k < 4u; ++k)
                     {
-                        Int width = cast<int>(desc.y), height = cast<int>(desc.z);
-                        UInt ix = cast<uint32_t>(((x + int(k & 1u)) % width + width) % width);
-                        UInt iy = cast<uint32_t>(((y + int(k >> 1u)) % height + height) % height);
+                        auto ix=(k&1u)?x1:x0;
+                        auto iy=(k&2u)?y1:y0;
                         UInt packed = scene.texture_pixels->read(desc.x + iy * desc.y + ix);
                         Float3 tex = make_float3(cast<float>(packed & 255u),
                             cast<float>((packed >> 8u) & 255u), cast<float>((packed >> 16u) & 255u)) / 255.f;

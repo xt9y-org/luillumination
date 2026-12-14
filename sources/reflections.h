@@ -62,15 +62,17 @@ namespace research::reflections
             static constexpr uint32_t INVALID = 0xffffffffu;
             static constexpr float PI = 3.14159265359f;
 
-            static auto direction(UInt face,Float u,Float v)
+            // Project the face's direction basis onto the receiver normal
+            // once, rather than rebuilding the face basis for every PCF tap.
+            static Float3 plane_basis(UInt face,Float3 n)
             {
-                Float3 d=make_float3(1.f,-v,-u);
-                if_(face==1u,[&]{d=make_float3(-1.f,-v,u);});
-                if_(face==2u,[&]{d=make_float3(u,1.f,v);});
-                if_(face==3u,[&]{d=make_float3(u,-1.f,-v);});
-                if_(face==4u,[&]{d=make_float3(u,-v,1.f);});
-                if_(face==5u,[&]{d=make_float3(-u,-v,-1.f);});
-                return normalize(d);
+                Float3 result=make_float3(n.x,-n.z,-n.y);
+                if_(face==1u,[&]{result=make_float3(-n.x,n.z,-n.y);});
+                if_(face==2u,[&]{result=make_float3(n.y,n.x,n.z);});
+                if_(face==3u,[&]{result=make_float3(-n.y,n.x,-n.z);});
+                if_(face==4u,[&]{result=make_float3(n.z,n.x,-n.y);});
+                if_(face==5u,[&]{result=make_float3(-n.z,-n.x,-n.y);});
+                return result;
             }
 
             static auto coordinates(Float3 d)
@@ -474,16 +476,21 @@ namespace research::reflections
                     auto [face,uv]=coordinates(v/len);
                     auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
                     auto cell=floor(pixel),frac=pixel-cell;
+                    auto basis=plane_basis(face,gn);
+                    Float plane=dot(v,gn);
+                    Float tolerance=max(bias()*4.f,len*.0005f);
+                    UInt base=(index*6u+face)*SIDE*SIDE;
                     for(U k=0;k<4u;++k){
                         Int x=cast<int>(cell.x)+int(k&1u),y=cast<int>(cell.y)+int(k>>1u);
                         UInt ix=cast<U>(clamp(x,0,int(SIDE-1u))),iy=cast<U>(clamp(y,0,int(SIDE-1u)));
-                        auto ray=direction(face,(cast<float>(ix)+.5f)*2.f/float(SIDE)-1.f,
-                            (cast<float>(iy)+.5f)*2.f/float(SIDE)-1.f);
-                        Float den=dot(ray,gn),expected=len;
-                        if_(abs(den)>.02f,[&]{expected=max(0.f,dot(v,gn)/den);});
-                        Float stored=_depth->read((index*6u+face)*SIDE*SIDE+iy*SIDE+ix);
+                        Float u=(cast<float>(ix)+.5f)*2.f/float(SIDE)-1.f;
+                        Float wv=(cast<float>(iy)+.5f)*2.f/float(SIDE)-1.f;
+                        Float den=(basis.x+basis.y*u+basis.z*wv)/sqrt(1.f+u*u+wv*wv);
+                        Float expected=len;
+                        if_(abs(den)>.02f,[&]{expected=max(0.f,plane/den);});
+                        Float stored=_depth->read(base+iy*SIDE+ix);
                         Float w=(k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
-                        result+=ite(expected<=stored+max(bias()*4.f,len*.0005f),1.f,0.f)*w;
+                        result+=ite(expected<=stored+tolerance,1.f,0.f)*w;
                     }
                 });
                 return result;
