@@ -15,6 +15,7 @@
 #include <memory>
 #include <stdexcept>
 #include <optional>
+#include <chrono>
 
 namespace research::reflections
 {
@@ -1086,7 +1087,7 @@ namespace research::reflections
         using Image=lcompute::Image<float>;
         using HitImage=lcompute::Image<U>;
         using MainShader=lcompute::Shader2D<Image,HitImage,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
-        using TraceShader=lcompute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3>;
+        using TraceShader=lcompute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3,U>;
         using MovingShader=lcompute::Shader2D<Image,HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
         using PreviewTrace=lcompute::Shader2D<Image,HitImage,HitImage,F3,F3,F3,F3,F3,U,U,U,F3,F3,F3,F3,U,F3,F3,F3,F3,F3,U>;
         using PreviewResolve=lcompute::Shader2D<Image,Image,HitImage,F3,F3,F3,F3,F3,U,U,float,U,F3,F3,F3,F3,F3,U>;
@@ -1106,6 +1107,9 @@ namespace research::reflections
         U _preview_index=0u,_preview_step=4u;
         std::optional<View> _preview_view;
         bool _preview_active=false;
+        U _refine_row=0u;
+        static constexpr auto MOTION_QUIET=std::chrono::milliseconds(160);
+        std::chrono::steady_clock::time_point _last_motion=std::chrono::steady_clock::now();
         bool _fuse_moving=true;
         U _trace_group_y=8u;
         std::array<HitImage,2> _reflection_hits;
@@ -1324,11 +1328,13 @@ namespace research::reflections
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace detail::probes;
-            return _gpu.compile<2>([&](ImageUInt previous_hits,ImageUInt current_hits,
+            const auto full=_primary_visibility.size();
+            return _gpu.compile<2>([&,full](ImageUInt previous_hits,ImageUInt current_hits,
                 Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
-                UInt ready,UInt history,Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up){
+                UInt ready,UInt history,Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up,UInt row_offset){
                 set_block_size(8u,_trace_group_y);
-                auto xy=dispatch_id().xy(),size=dispatch_size().xy();
+                auto xy=dispatch_id().xy()+make_uint2(0u,row_offset);
+                auto size=make_uint2(full.x,full.y);
                 auto q=_primary_visibility->read(xy).xy();
                 UInt hit=INVALID;Float dist=1e30f;
                 if_(valid_primary(q),[&]{
@@ -1853,7 +1859,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _reflection_geometry.init(gpu,_cube_visibility);
             _raster=make_main();
             if(_fuse_moving)_moving_raster=make_moving();
-            else _trace_raster=make_trace();
+            // The strip trace is also used to refine a settled interactive
+            // preview. Its output is published only after every row is valid.
+            _trace_raster=make_trace();
             _preview_trace=make_preview_trace();
             _preview_resolve=make_preview_resolve();
             std::fprintf(stderr,"[reflection motion] %s | %u threads per workgroup\n",
@@ -1871,8 +1879,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             std::snprintf(label,sizeof(label),"Cubemap: %u/6 faces%s",_face,
                 _face<6u?(settings.reflectivity>0.f&&!_bake_deferred?" queued":" (paused)"):" queued");
             ImGui::ProgressBar(float(_face)/6.f,ImVec2(-1.f,0.f),label);
-            if(_preview_active)ImGui::Text("Moving reflections: %ux%u ray spacing",_preview_step,_preview_step);
-            else ImGui::TextUnformatted("Reflections: exact full resolution");
+            if(_preview_active){
+                ImGui::Text("Moving reflections: %ux%u ray spacing",_preview_step,_preview_step);
+                if(_refine_row){
+                    const auto h=_primary_visibility.size().y;
+                    ImGui::ProgressBar(float(_refine_row)/float(h),ImVec2(-1.f,0.f),"Restoring exact reflections");
+                }
+            }else ImGui::TextUnformatted("Reflections: exact full resolution");
             auto total=_lighting.total_shadow_faces(),done=_lighting.submitted_shadow_faces();
             if(done<total)ImGui::Text("Light cubemaps: %u/%u faces queued%s",done,total,
                 _bake_deferred?" (paused while moving)":"");
@@ -1898,11 +1911,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Do not submit a full shadow/cubemap draw or a sky ray batch
             // alongside interactive camera motion. Resume after a short
             // quiet period so intermittent input does not cause bake spikes.
+            const auto now=std::chrono::steady_clock::now();
+            if(moving){_last_motion=now;_refine_row=0u;}
             _still_frames=moving?0u:std::min(_still_frames+1u,3u);
+            const bool settled=_still_frames>=3u&&now-_last_motion>=MOTION_QUIET;
             const U step=settings.motion_reflection_step>=4u?4u:settings.motion_reflection_step>=2u?2u:1u;
-            const bool preview=settings.reflectivity>0.f&&step>1u&&_still_frames<3u;
-            // Do not combine the one-time exact settling frame with heavy baking.
-            const bool allow_bake=_still_frames>=3u&&!(settings.reflectivity>0.f&&!_reflection_valid);
+            const bool preview=settings.reflectivity>0.f&&step>1u&&!settled;
+            // Never queue a heavy bake in the same frame as an exact strip.
+            const bool allow_bake=settled&&!(settings.reflectivity>0.f&&!_reflection_valid);
             _bake_deferred=!allow_bake&&(capture_pending||_lighting.pending(settings));
             const bool capture_now=allow_bake&&capture_pending&&(_capture_turn||!_lighting.pending(settings));
             if(allow_bake&&capture_pending)_capture_turn=!_capture_turn;
@@ -1931,9 +1947,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const U history=_preview_active&&_preview_view?_preview_step:(_reflection_history?1u:0u);
             const float old_aspect=float(size.x)/float(size.y);
             const auto old_right=hint_view.right/(hint_view.tan_half_fov*old_aspect),old_up=hint_view.up/hint_view.tan_half_fov;
-            if(preview){
-                if(retain_output&&!moving&&!changed&&_preview_active&&_preview_step==step&&
-                    _shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)return false;
+            const bool preview_needs_refresh=_preview_active&&
+                (_preview_step!=step||_shaded_output!=&output||!_shaded_settings||*_shaded_settings!=settings||changed);
+            // Refresh a preview on a setting change even after input settles.
+            // Exact hits already calculated for this view remain valid.
+            if(preview||(settled&&step>1u&&settings.reflectivity>0.f&&_preview_active&&preview_needs_refresh)){
+                if(retain_output&&!moving&&!preview_needs_refresh&&_preview_active)return false;
                 const U next=_preview_index^1u;
                 const auto grid=luisa::make_uint2((size.x+step-1u)/step,(size.y+step-1u)/step);
                 stream<<_preview_trace(_preview_color,hint_image,_preview_hits[next],
@@ -1949,7 +1968,34 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _shaded_settings=settings;_shaded_output=&output;
                 return true;
             }
+            if(settled&&step>1u&&settings.reflectivity>0.f&&_preview_active&&!_reflection_valid){
+                // Keep displaying the last responsive preview while exact
+                // reflection hits are regenerated in small, cancelable strips.
+                // The old preview is an immutable hint source throughout this
+                // refinement, and the final full-resolution image is published
+                // only after every row is complete.
+                const U next=_hit_index^1u;
+                const U rows_per_frame=std::max(1u,size.y/32u);
+                const U rows=std::min(rows_per_frame,size.y-_refine_row);
+                stream<<_trace_raster(hint_image,_reflection_hits[next],
+                    view.position,view.forward,ray_right,ray_up,_probe_origin,
+                    _face,history,hint_view.position,hint_view.forward,old_right,old_up,_refine_row)
+                    .dispatch(luisa::make_uint2(size.x,rows));
+                _refine_row+=rows;
+                if(_refine_row<size.y){
+                    if(retain_output)return false;
+                    stream<<_preview_resolve(output,_preview_color,_preview_hits[_preview_index],
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,_preview_step,_face,
+                        settings.reflectivity,U(settings.model_materials),
+                        lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+                    return true;
+                }
+                _hit_index=next;_hit_view=view;
+                _reflection_valid=true;_reflection_history=true;
+                _refine_row=0u;_preview_active=false;changed=true;
+            }
             _preview_active=false;
+            _refine_row=0u;
             if(settings.reflectivity>0.f&&!_reflection_valid){
                 const U next=_hit_index^1u;
                 if(_fuse_moving)
@@ -1961,7 +2007,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 else
                     stream<<_trace_raster(hint_image,_reflection_hits[next],
                         view.position,view.forward,ray_right,ray_up,_probe_origin,
-                        _face,history,hint_view.position,hint_view.forward,old_right,old_up).dispatch(size);
+                        _face,history,hint_view.position,hint_view.forward,old_right,old_up,0u).dispatch(size);
                 _hit_index=next;
                 _hit_view=view;
                 _reflection_valid=true;
