@@ -1,4 +1,6 @@
 #pragma once
+#include <bit>
+#include <cstdlib>
 
 #include "sources/research_scene.h"
 #include <luisa/luisa-compute.h>
@@ -28,6 +30,9 @@ namespace research
         lcompute::Buffer<uint32_t> lights;
         lcompute::Buffer<float> light_cdf;
         uint32_t node_count{}, light_count{}, material_count{};
+        lcompute::Buffer<luisa::uint4> wide_nodes;
+        uint32_t wide_count=0u,wide_width=8u;
+        static constexpr uint32_t wide_invalid=0xffffffffu,wide_leaf=0x80000000u;
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
@@ -123,6 +128,72 @@ namespace research
             bytes+=receivers.size()*sizeof(receivers[0])+indices.size()*sizeof(indices[0])+points.size()*sizeof(points[0]);
             std::fprintf(stderr,"[sky] %u surface samples | spacing %.3f | %zu lattice references\n",
                 sky_count,spacing,indices.size());
+        }
+
+        // Collapse the SAH tree into quantized BVH4 or BVH8 groups.
+        // Triangle IDs are unchanged: raster, reference and probes share them.
+        void build_wide(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
+        {
+            using U=uint32_t;
+            if(const char *v=std::getenv("LUILLUMINATION_BVH_WIDTH"))
+                wide_width=(*v=='4')?4u:8u;
+            U stride=2u+3u*(wide_width/4u);
+            std::vector<luisa::uint4> words;
+            auto bits=[](float v){return std::bit_cast<U>(v);};
+            auto area=[](const Node &n){
+                auto d=sub(n.hi,n.lo);return double(d[0])*d[1]+double(d[1])*d[2]+double(d[2])*d[0];
+            };
+            auto emit=[&](auto &&self,U root)->U{
+                U group=U(words.size()/stride);
+                words.resize(words.size()+stride,luisa::make_uint4(0u));
+                std::array<U,8> frontier{};
+                U count=1u;frontier[0]=root;
+                while(count<wide_width){
+                    U choice=wide_invalid;double best=-1.;
+                    for(U k=0;k<count;++k){
+                        const auto &n=geometry.nodes[frontier[k]];
+                        if(!n.count&&area(n)>best){choice=k;best=area(n);}
+                    }
+                    if(choice==wide_invalid)break;
+                    U left=frontier[choice]+1u,right=geometry.nodes[left].escape;
+                    for(U k=count;k>choice+1u;--k)frontier[k]=frontier[k-1u];
+                    frontier[choice]=left;frontier[choice+1u]=right;++count;
+                }
+                const auto &parent=geometry.nodes[root];
+                V base{},step{};
+                for(U a=0;a<3;++a){
+                    double pad=std::max(1e-7,(std::abs(double(parent.lo[a]))+std::abs(double(parent.hi[a])))*2e-6);
+                    base[a]=std::nextafter(float(double(parent.lo[a])-pad),-INFINITY);
+                    step[a]=std::nextafter(float((double(parent.hi[a])+pad-double(base[a]))/255.),INFINITY);
+                }
+                size_t address=size_t(group)*stride;
+                words[address]=luisa::make_uint4(bits(base[0]),bits(base[1]),bits(base[2]),0u);
+                words[address+1u]=luisa::make_uint4(bits(step[0]),bits(step[1]),bits(step[2]),0u);
+                for(U k=0;k<wide_width;++k){
+                    U ref=wide_invalid,ql=0u,qh=0u;
+                    if(k<count){
+                        const auto &n=geometry.nodes[frontier[k]];
+                        for(U a=0;a<3;++a){
+                            double x=(double(n.lo[a])-base[a])/step[a],y=(double(n.hi[a])-base[a])/step[a];
+                            ql|=U(std::clamp(std::floor(x)-1.,0.,255.))<<(8u*a);
+                            qh|=U(std::clamp(std::ceil(y)+1.,0.,255.))<<(8u*a);
+                        }
+                        ref=n.count?(wide_leaf|(n.count<<24u)|n.first):self(self,frontier[k]);
+                    }
+                    U block=2u+(k/4u)*3u,lane=k%4u;
+                    words[address+block][lane]=ref;
+                    words[address+block+1u][lane]=ql;
+                    words[address+block+2u][lane]=qh;
+                }
+                return group;
+            };
+            emit(emit,0u);
+            wide_count=U(words.size()/stride);
+            wide_nodes=gpu.create_buffer<luisa::uint4>(words.size());
+            stream<<wide_nodes.copy_from(words.data())<<lcompute::synchronize();
+            bytes+=words.size()*sizeof(words[0]);
+            std::fprintf(stderr,"[reflection BVH%u] %u groups | %.2f MiB quantized bounds\n",
+                wide_width,wide_count,double(words.size()*sizeof(words[0]))/1048576.);
         }
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
@@ -320,6 +391,7 @@ namespace research
             // Release temporary geometry upload storage before building receiver data.
             std::vector<luisa::float4>().swap(t);std::vector<luisa::float4>().swap(b);
             std::vector<luisa::uint4>().swap(n);std::vector<uint32_t>().swap(normals);
+            build_wide(gpu,stream,geometry);
             build_sky_receivers(gpu,stream,geometry);
         }
     };
