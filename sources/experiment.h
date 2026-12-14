@@ -12,8 +12,7 @@ namespace research
         float tan_half_fov, environment;
         uint64_t revision;
         uint32_t frame, seed, max_depth;
-        bool raster = true;
-        bool raster_capture=true,material_colors=true,parallax=true,lit_capture=true;
+        bool material_colors=true;
         bool roughness_override=true,reflectivity_override=true,assign_all=false;
         float reflection_roughness=.35f,reflectivity=.35f;
         uint32_t reflection_mode=0u,reflection_slot=0u,mesh_id=0u;
@@ -23,7 +22,6 @@ namespace research
         luisa::float3 sun_color=luisa::make_float3(1.f),sky_color=luisa::make_float3(1.f),emitter_color=luisa::make_float3(1.f);
         float sun_strength=2.f,emitter_strength=1.f,sun_azimuth=35.f,sun_elevation=65.f;
         uint64_t lighting_revision=0u;
-        bool depth_reflections=true,legacy_reflection_fallback=false,exact_reflection_visibility=true;
     };
 
     class Experiment
@@ -37,7 +35,6 @@ namespace research
         virtual uint32_t total_shadow_maps() const{return 0u;}
         virtual uint32_t ready_sky_samples() const{return 0u;}
         virtual uint32_t total_sky_samples() const{return 0u;}
-        virtual bool raster_probes() const{return false;}
         virtual bool baking() const{return false;}
         virtual luisa::float3 probe_position(uint32_t) const{return {};}
         virtual bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) = 0;

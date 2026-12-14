@@ -195,10 +195,8 @@ namespace renderer
 
     static bool SELF_CHECK = false;
     static bool SHOW_REFERENCE = false, SHOW_NANITE = false;
-    static bool RASTER = true, RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
+    static bool RASTER_FRAME = false, CAMERA_HOVERED = false, PROFILE = false;
     static int VIEW_MODE=0, MATERIAL_MODE=1, REFLECTION_SLOT=0, REFLECTION_MESH=0;
-    static bool PARALLAX=true, RASTER_CAPTURE=true, LIT_CAPTURE=true;
-    static bool DEPTH_REFLECTIONS=true,LEGACY_REFLECTION_FALLBACK=false,EXACT_REFLECTION_VISIBILITY=true;
     static bool ROUGHNESS_OVERRIDE=true, REFLECTIVITY_OVERRIDE=true, ASSIGN_ALL=false;
     static float ROUGHNESS=0.f, REFLECTIVITY=.673f;
     static uint32_t CAPTURE_SERIAL=0u,REMOVE_SERIAL=0u,ASSIGNMENT_SERIAL=0u,REBAKE_SERIAL=0u;
@@ -274,29 +272,12 @@ namespace renderer
                 lighting_changed|=ImGui::SliderFloat("Emissive strength",&EMITTER_STRENGTH,0.f,20.f);
             }
             if(lighting_changed){++LIGHTING_REVISION;reset();}
-            ImGui::Checkbox("Rasterized primary visibility",&RASTER);
-            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Filtered cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0Sun only\0Reflection hit coverage\0Captured radial depth\0Captured geometric normals\0Captured triangle IDs\0");
+            ImGui::Combo("View",&VIEW_MODE,"Direct + reflections\0Reflections only\0Unlit materials\0Captured cubemap faces\0Direct lighting only\0World normals\0Direct sky only\0Emissive lighting only\0Sun only\0Reflection hit coverage\0Captured radial depth\0Captured geometric normals\0Captured triangle IDs\0");
             ImGui::Combo("Materials",&MATERIAL_MODE,"Model materials\0Random per-mesh materials\0");
             ImGui::Checkbox("Override roughness",&ROUGHNESS_OVERRIDE);
             ImGui::SliderFloat("Roughness",&ROUGHNESS,0.f,1.f);
             ImGui::Checkbox("Override reflectivity",&REFLECTIVITY_OVERRIDE);
             ImGui::SliderFloat("Reflectivity",&REFLECTIVITY,0.f,1.f);
-            ImGui::Checkbox("Parallax correction",&PARALLAX);
-            ImGui::Checkbox("Depth-aware reflections",&DEPTH_REFLECTIONS);
-            ImGui::Checkbox("Exact reflection visibility",&EXACT_REFLECTION_VISIBILITY);
-            if(EXACT_REFLECTION_VISIBILITY&&DEPTH_REFLECTIONS&&PARALLAX)
-                ImGui::TextWrapped("Closest-hit visibility + validated GGX cubemaps. Hidden surfaces use direct shading.");
-            ImGui::Checkbox("Legacy box fallback for missing hits",&LEGACY_REFLECTION_FALLBACK);
-            if(VIEW_MODE==9){
-                ImGui::TextColored({.05f,.85f,.1f,1.f},"Green: validated cubemap radiance");
-                ImGui::TextColored({1.f,.65f,.04f,1.f},"Amber: legacy projection");
-                ImGui::TextColored({.95f,.03f,.03f,1.f},"Red: unresolved geometry");
-                ImGui::TextColored({.05f,.55f,.95f,1.f},"Blue: environment / sky");
-                ImGui::TextColored({.65f,.2f,.95f,1.f},"Purple: exact hit / direct radiance");
-                ImGui::TextUnformatted("Gray: no ready probe");
-            }
-            ImGui::Checkbox("Capture direct-lit geometry",&LIT_CAPTURE);
-            ImGui::Checkbox("Rasterized cubemap capture",&RASTER_CAPTURE);
             if(ImGui::CollapsingHeader("Reflection probes",ImGuiTreeNodeFlags_DefaultOpen)){
                 ImGui::SliderInt("Cubemap slot",&REFLECTION_SLOT,0,3);
                 ImGui::SliderInt("Source mesh ID",&REFLECTION_MESH,0,int(std::max(GEOMETRY->mesh_count,1u)-1u));
@@ -326,10 +307,9 @@ namespace renderer
                 else if(e.ready_sky_samples()<e.total_sky_samples())ImGui::TextUnformatted("Baking direct sky visibility");
                 else if(e.baking())ImGui::TextUnformatted("Filtering reflection cubemap");
                 else ImGui::TextUnformatted("Static lighting and reflections ready");
-                if(!e.raster_probes())ImGui::TextWrapped("Native raster unavailable; using exact BVH capture.");
             }
             if (!NANITE_ERROR.empty())
-                ImGui::TextWrapped("Raster fallback: %s", NANITE_ERROR.c_str());
+                ImGui::TextWrapped("Nanite preview: %s", NANITE_ERROR.c_str());
             ImGui::SliderFloat("Exposure (EV)", &EXPOSURE, -8.f, 8.f);
             if (ImGui::CollapsingHeader("Reference tools"))
             {
@@ -373,7 +353,7 @@ namespace renderer
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, ENVIRONMENT,
             REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth),
-            RASTER, RASTER_CAPTURE, MATERIAL_MODE==0, PARALLAX, LIT_CAPTURE,
+            MATERIAL_MODE==0,
             ROUGHNESS_OVERRIDE, REFLECTIVITY_OVERRIDE, ASSIGN_ALL,
             ROUGHNESS, REFLECTIVITY, uint32_t(VIEW_MODE), uint32_t(REFLECTION_SLOT), uint32_t(REFLECTION_MESH),
             CAPTURE_SERIAL, REMOVE_SERIAL, ASSIGNMENT_SERIAL, REBAKE_SERIAL,
@@ -385,8 +365,7 @@ namespace renderer
             luisa::make_float3(SUN_COLOR[0],SUN_COLOR[1],SUN_COLOR[2]),
             luisa::make_float3(SKY_COLOR[0],SKY_COLOR[1],SKY_COLOR[2]),
             luisa::make_float3(EMITTER_COLOR[0],EMITTER_COLOR[1],EMITTER_COLOR[2]),
-            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION,
-            DEPTH_REFLECTIONS,LEGACY_REFLECTION_FALLBACK,EXACT_REFLECTION_VISIBILITY
+            SUN_STRENGTH,EMITTER_STRENGTH,SUN_AZIMUTH,SUN_ELEVATION,LIGHTING_REVISION
         };
     }
 
@@ -471,7 +450,6 @@ namespace renderer
 
             timed(experiment.milliseconds, [&] {
                 auto input = frame(CANDIDATE_SEED + uint32_t(i) * 0x9e3779b9u);
-                input.raster = RASTER;
                 experiment.valid = experiment.algorithm->render(
                     init::STREAM, input,
                     experiment.image

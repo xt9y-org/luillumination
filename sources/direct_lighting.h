@@ -16,13 +16,11 @@ namespace research
         lcompute::Buffer<U> _valid;
         lcompute::Shader1D<U> _copy;
         lcompute::Shader1D<> _copy_sun;
-        lcompute::Shader1D<U,F3,F3,F3,F3> _trace;
-        lcompute::Shader1D<U,F3,F3,F3,F3> _trace_sun;
         lcompute::Shader1D<U,U> _mark;
         lcompute::Shader1D<F4,F4,F4,F4,F4,F4> _set;
         lcompute::Shader1D<U> _bake_sky;
         std::vector<F4> _data;
-        U _next=0u,_sky_next=0u,_sun_offset=0u;
+        U _next=0u,_sky_next=0u;
         uint64_t _revision=~uint64_t(0);
         bool _initialized=false,_sun_ready=false;
         bool _need_sun=true,_need_sky=true,_need_emitters=true;
@@ -164,7 +162,7 @@ namespace research
             return luisa::make_float3(basis[face][axis][0],basis[face][axis][1],basis[face][axis][2]);
         }
 
-        void init(lcompute::Device &gpu,const lcompute::Image<U> *raster,const lcompute::Image<U> *sun_raster)
+        void init(lcompute::Device &gpu,const lcompute::Image<U> &raster,const lcompute::Image<U> &sun_raster)
         {
             using namespace lcompute;
             _depth=gpu.create_buffer<float>(std::max(size_t(1),size_t(_scene.direct_count)*6u*SIDE*SIDE));
@@ -184,8 +182,8 @@ namespace research
                 _settings->write(0u,sun);_settings->write(1u,sky);_settings->write(2u,emit);
                 _settings->write(3u,f);_settings->write(4u,r);_settings->write(5u,u);
             });
-            if(raster&&sun_raster){
-                _copy=gpu.compile<1>([&,raster](UInt map){
+            {
+                _copy=gpu.compile<1>([&,raster=&raster](UInt map){
                     UInt i=dispatch_id().x;
                     auto q=(*raster)->read(make_uint2(i%SIDE,i/SIDE));
                     Float z=1e30f;
@@ -196,25 +194,10 @@ namespace research
                     });
                     _depth->write(map*SIDE*SIDE+i,z);
                 });
-                _copy_sun=gpu.compile<1>([&,sun_raster]{
+                _copy_sun=gpu.compile<1>([&,sun_raster=&sun_raster]{
                     UInt i=dispatch_id().x;
                     auto q=(*sun_raster)->read(make_uint2(i%SUN_SIDE,i/SUN_SIDE));
                     _sun_depth->write(i,ite(q.x!=0xffffffffu,as<float>(q.y),1e30f));
-                });
-            }else{
-                _trace=gpu.compile<1>([&](UInt map,Float3 eye,Float3 f,Float3 r,Float3 u){
-                    UInt i=dispatch_id().x;
-                    Float x=(cast<float>(i%SIDE)+.5f)*2.f/float(SIDE)-1.f;
-                    Float y=(cast<float>(i/SIDE)+.5f)*2.f/float(SIDE)-1.f;
-                    auto hit=reference_trace(_scene,eye,normalize(f+x*r-y*u),1e30f);
-                    _depth->write(map*SIDE*SIDE+i,hit.first);
-                });
-                _trace_sun=gpu.compile<1>([&](UInt start,Float3 eye,Float3 f,Float3 r,Float3 u){
-                    UInt i=start+dispatch_id().x;
-                    Float x=(cast<float>(i%SUN_SIDE)+.5f)*2.f/float(SUN_SIDE)-1.f;
-                    Float y=(cast<float>(i/SUN_SIDE)+.5f)*2.f/float(SUN_SIDE)-1.f;
-                    auto hit=reference_trace(_scene,eye+radius()*(x*r-y*u),f,1e30f);
-                    _sun_depth->write(i,hit.first);
                 });
             }
             // Cosine-weighted hemisphere visibility. The same escape test as
@@ -250,7 +233,7 @@ namespace research
         }
 
         template<typename Draw>
-        void update(lcompute::Stream &stream,const Frame &frame,bool raster,Draw draw)
+        void update(lcompute::Stream &stream,const Frame &frame,Draw draw)
         {
             _need_sun=frame.sun_enabled&&frame.sun_strength>0.f;
             _need_sky=frame.sky_enabled&&frame.environment>0.f;
@@ -264,7 +247,7 @@ namespace research
             if(frame.sun_azimuth!=_azimuth||frame.sun_elevation!=_elevation){
                 _azimuth=frame.sun_azimuth;_elevation=frame.sun_elevation;
                 sun_basis(_azimuth,_elevation);
-                _sun_ready=false;_sun_offset=0u;
+                _sun_ready=false;
                 stream<<_mark(0u,0u).dispatch(1u);
                 _revision=~uint64_t(0);
             }
@@ -277,15 +260,9 @@ namespace research
             }
             if(_need_sun&&!_sun_ready){
                 auto eye=center()-_sun_f*(2.f*radius());
-                if(raster){
-                    draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
-                    stream<<_copy_sun().dispatch(SUN_SIDE*SUN_SIDE);
-                    _sun_ready=true;
-                }else{
-                    U count=std::min(65536u,SUN_SIDE*SUN_SIDE-_sun_offset);
-                    stream<<_trace_sun(_sun_offset,eye,_sun_f,_sun_r,_sun_u).dispatch(count);
-                    _sun_offset+=count;_sun_ready=_sun_offset==SUN_SIDE*SUN_SIDE;
-                }
+                draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
+                stream<<_copy_sun().dispatch(SUN_SIDE*SUN_SIDE);
+                _sun_ready=true;
                 if(_sun_ready)stream<<_mark(0u,1u).dispatch(1u);
                 return;
             }
@@ -293,8 +270,7 @@ namespace research
                 U map=_next++,face=map%6u;
                 auto f=face_axis(face,0u),r=face_axis(face,1u),u=face_axis(face,2u);
                 auto eye=_scene.direct[map/6u].position;
-                if(raster){draw(eye,f,r,u,1.f,0.f,false);stream<<_copy(map).dispatch(SIDE*SIDE);}
-                else stream<<_trace(map,eye,f,r,u).dispatch(SIDE*SIDE);
+                draw(eye,f,r,u,1.f,0.f,false);stream<<_copy(map).dispatch(SIDE*SIDE);
                 if(_next==6u*_scene.direct_count)stream<<_mark(2u,1u).dispatch(1u);
                 return;
             }
