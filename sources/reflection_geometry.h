@@ -80,8 +80,8 @@ namespace research
             const Axes &a,lcompute::Float2 lo,lcompute::Float2 hi)
         {
             using namespace lcompute;
-            auto p=_scene.triangles->read(id*5u).xyz()-center;
-            auto e1=_scene.triangles->read(id*5u+1u).xyz(),e2=_scene.triangles->read(id*5u+2u).xyz();
+            auto p=_scene.field(id,0u).xyz()-center;
+            auto e1=_scene.field(id,1u).xyz(),e2=_scene.field(id,2u).xyz();
             Float3 n=normalize(cross(e1,e2));
             Float c=dot(n,p);
             if_(c<0.f,[&]{n=-n;c=-c;});
@@ -124,14 +124,14 @@ namespace research
         {
             using namespace lcompute;
             Float result=1e30f;
-            if_((id!=INVALID)&(id!=receiver)&(id<U(_scene.triangles.size()/5u)),[&]{
+            if_((id!=INVALID)&(id!=receiver)&(id<U(_scene.triangle_count)),[&]{
                 UInt address=slot*BASE+texel;
                 auto n=unpack(_normals->read(address));
                 // Captures are one-sided observations. Reject a reflection
                 // hitting the uncaptured side of that same surface.
                 if_(dot(n,r)<-.0001f,[&]{
-                    auto a=_scene.triangles->read(id*5u).xyz();
-                    auto e1=_scene.triangles->read(id*5u+1u).xyz(),e2=_scene.triangles->read(id*5u+2u).xyz();
+                    auto a=_scene.field(id,0u).xyz();
+                    auto e1=_scene.field(id,1u).xyz(),e2=_scene.field(id,2u).xyz();
                     auto q=cross(r,e2),delta=p-a;
                     Float det=dot(e1,q);
                     if_(abs(det)>1e-20f,[&]{
@@ -230,8 +230,8 @@ namespace research
             using namespace lcompute;
             UInt n=0u;
             if_(id!=INVALID,[&]{
-                Float3 gn=normalize(cross(_scene.triangles->read(id*5u+1u).xyz(),
-                    _scene.triangles->read(id*5u+2u).xyz()));
+                Float3 gn=normalize(cross(_scene.field(id,1u).xyz(),
+                    _scene.field(id,2u).xyz()));
                 if_(dot(gn,d)>0.f,[&]{gn=-gn;});
                 n=pack(gn);
             });
@@ -337,10 +337,9 @@ namespace research
                 Float cd=c*d;return fma(a,b,-cd)+fma(-c,d,cd);
             };
             auto test=[&](UInt id){
-                if_((id!=receiver)&(id<U(_scene.triangles.size()/5u)),[&]{
-                    auto p=_scene.triangles->read(id*5u).xyz();
-                    auto e1=_scene.triangles->read(id*5u+1u).xyz(),e2=_scene.triangles->read(id*5u+2u).xyz();
-                    auto a=project(p-origin),b=project(p+e1-origin),c=project(p+e2-origin);
+                if_((id!=receiver)&(id<U(_scene.triangle_count)),[&]{
+                    auto vertices=_scene.vertices(id);
+                    auto a=project(vertices.a-origin),b=project(vertices.b-origin),c=project(vertices.c-origin);
                     Float u=edge(c.x,b.y,c.y,b.x),v=edge(a.x,c.y,a.y,c.x),w=edge(b.x,a.y,b.y,a.x);
                     Bool mixed=((u<0.f)|(v<0.f)|(w<0.f))&((u>0.f)|(v>0.f)|(w>0.f));
                     Float det=u+v+w;
@@ -468,15 +467,15 @@ namespace research
                 auto cell=clamp(floor((uv*.5f+.5f)*float(SIDE)),make_float2(0.f),make_float2(float(SIDE-1u)));
                 UInt texel=face*SIDE*SIDE+cast<U>(cell.y)*SIDE+cast<U>(cell.x);
                 UInt address=slot*BASE+texel,id=_ids->read(address);
-                if_((id!=INVALID)&(id<U(_scene.triangles.size()/5u)),[&]{
-                    auto a=_scene.triangles->read(hit*5u);
+                if_((id!=INVALID)&(id<U(_scene.triangle_count)),[&]{
+                    auto a=_scene.field(hit,0u);
                     auto d=texel_direction(texel);
                     Float den=dot(gn,d);
                     if_(abs(den)>1e-5f,[&]{
                         Float projected=dot(gn,a.xyz()-center)/den;
                         Float stored=_radial->read(address);
                         auto n=unpack(_normals->read(address));
-                        Bool same=(id==hit)|((_scene.triangles->read(id*5u).w==a.w)&
+                        Bool same=(id==hit)|((_scene.field(id,0u).w==a.w)&
                             (dot(n,gn)>.995f));
                         if_(same&(dot(n,gn)>.99f)&(projected>0.f)&
                             (abs(projected-stored)<=max(1e-4f,stored*.002f)),[&]{
@@ -512,9 +511,9 @@ namespace research
             auto [face,uv]=coordinates(normalize(p-center));
             auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
             auto cell=floor(pixel+.5f);
-            auto a=_scene.triangles->read(hit*5u);
-            auto gn=normalize(cross(_scene.triangles->read(hit*5u+1u).xyz(),
-                _scene.triangles->read(hit*5u+2u).xyz()));
+            auto a=_scene.field(hit,0u);
+            auto gn=normalize(cross(_scene.field(hit,1u).xyz(),
+                _scene.field(hit,2u).xyz()));
             Float3 sum=make_float3(0.f);Float total=0.f;
             for(auto k:dynamic_range(9u)){
                 Int x=cast<int>(cell.x)+cast<int>(k%3u)-1,y=cast<int>(cell.y)+cast<int>(k/3u)-1;
@@ -525,7 +524,7 @@ namespace research
                     Bool compatible=id==hit;
                     if_((id!=hit)&(abs(den)>1e-6f),[&]{
                         auto expected=dot(gn,a.xyz()-center)/den;
-                        compatible=(_scene.triangles->read(id*5u).w==a.w)&
+                        compatible=(_scene.field(id,0u).w==a.w)&
                             (abs(dot(gn,unpack(_normals->read(address))))>.99f)&
                             (abs(expected-depth)<max(depth*.001f,1e-4f));
                     });
