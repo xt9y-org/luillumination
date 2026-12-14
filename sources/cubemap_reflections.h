@@ -454,7 +454,13 @@ namespace research
             lcompute::Bool depth_aware,lcompute::Bool legacy_fallback)
         {
             using namespace lcompute;
-            auto r = normalize(d - 2.f * dot(d, n) * n);
+            Float3 gn=normalize(cross(_scene.triangles->read(triangle*5u+1u).xyz(),
+                _scene.triangles->read(triangle*5u+2u).xyz()));
+            if_(dot(gn,d)>0.f,[&]{gn=-gn;});
+            Float3 r=normalize(d-2.f*dot(d,n)*n);
+            // A smooth shading normal must not launch the reflection into
+            // the actual receiver triangle at a grazing angle.
+            if_(dot(r,gn)<=0.f,[&]{r=normalize(d-2.f*dot(d,gn)*gn);});
             auto reflection=environment_reflection(triangle,p,r,rough,environment,corrected,depth_aware,legacy_fallback);
             auto reflected=reflection.radiance;
             Float3 f0 = make_float3(1.f);
