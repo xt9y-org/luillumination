@@ -1037,6 +1037,8 @@ namespace research::reflections
         std::array<HitImage,2> _reflection_hits;
         U _hit_index=0u;
         std::optional<View> _hit_view;
+        lcompute::Buffer<luisa::float4> _primary_surface_cache;
+        bool _cache_primary_surface=false;
         lcompute::Buffer<float> _srgb_lut;
         lcompute::Shader1D<> _prepare_srgb;
         lcompute::Image<U> _primary_visibility,_cube_visibility,_shadow_visibility,_sun_visibility;
@@ -1187,6 +1189,30 @@ namespace research::reflections
             return (q.x<U(_scene.triangle_count))&finite_scalar(z)&(z>0.f);
         }
 
+        // Full-precision transient raster surface data. Both the exact trace and
+        // lighting require the same primary normal, geometric normal, barycentrics
+        // and material identity. Keep them once instead of refetching static mesh
+        // vertices and decoding corner normals in two consecutive compute passes.
+        void store_primary_surface(lcompute::UInt pixel,const detail::probes::Surface &surface)
+        {
+            using namespace lcompute;
+            UInt base=pixel*3u;
+            _primary_surface_cache->write(base,make_float4(surface.normal,surface.u));
+            _primary_surface_cache->write(base+1u,make_float4(surface.geometric,surface.v));
+            _primary_surface_cache->write(base+2u,make_float4(surface.area2,
+                as<float>(surface.mesh),ite(surface.front,1.f,0.f),0.f));
+        }
+
+        detail::probes::Surface load_primary_surface(lcompute::UInt pixel)
+        {
+            using namespace lcompute;
+            UInt base=pixel*3u;
+            auto n=_primary_surface_cache->read(base);
+            auto gn=_primary_surface_cache->read(base+1u);
+            auto meta=_primary_surface_cache->read(base+2u);
+            return {n.xyz(),gn.xyz(),n.w,gn.w,meta.x,meta.z!=0.f,as<U>(meta.y)};
+        }
+
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace detail::probes;
@@ -1203,6 +1229,7 @@ namespace research::reflections
                     if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
                         auto p=eye+d*t;
                         auto surface=detail::probes::surface(_scene,id,d,p,Bool(true));
+                        if(_cache_primary_surface)store_primary_surface(xy.y*size.x+xy.x,surface);
                         auto gn=surface.geometric;
                         auto n=reflection_normal(surface.normal,gn,d);
                         auto l=normalize(2.f*dot(-d,n)*n+d);
@@ -1493,7 +1520,18 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         if_((mirror>0.f)|(light_valid!=0u),[&]{
                             auto p=eye+d*t;
                             auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
-                            auto surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
+                            detail::probes::Surface surface{
+                                make_float3(0.f),make_float3(0.f),Float(0.f),Float(0.f),
+                                Float(0.f),Bool(false),UInt(0u)};
+                            if(_cache_primary_surface){
+                                if_(mirror>0.f,[&]{
+                                    surface=load_primary_surface(xy.y*size.x+xy.x);
+                                }).else_([&]{
+                                    surface=detail::probes::surface(_scene,id,d,p,lights.sun_valid|lights.emit_valid);
+                                });
+                            }else{
+                                surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
+                            }
                             auto n=surface.normal,gn=surface.geometric;
                             Float3 direct=make_float3(0.f);
                             // At unit reflectivity the existing Fresnel term is exactly
@@ -1531,6 +1569,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
               _lighting(scene,_acceleration),_reflection_geometry(scene,_acceleration),_probe_origin(probe_origin)
         {
             for(auto &hits:_reflection_hits)hits=gpu.create_image<U>(lcompute::PixelStorage::INT2,resolution);
+            // Bound transient memory on unified-memory devices. Higher resolutions
+            // keep their original full-resolution reconstruction, with no quality change.
+            const size_t surface_records=size_t(resolution.x)*resolution.y*3u;
+            constexpr size_t surface_budget=64u*1024u*1024u;
+            _cache_primary_surface=surface_records<=surface_budget/sizeof(luisa::float4);
+            if(_cache_primary_surface)
+                _primary_surface_cache=gpu.create_buffer<luisa::float4>(surface_records);
             if(_scene.texture_count){
                 using namespace lcompute;
                 _srgb_lut=gpu.create_buffer<float>(256u);
