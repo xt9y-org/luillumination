@@ -866,8 +866,9 @@ namespace research::reflections
                 // Four child slabs evaluated in parallel; BVH8 contains two
                 // such blocks. Near-first ordering tightens the closest interval
                 // before visiting distant siblings.
-                ArrayVar<uint32_t,32> stack;
-                ArrayVar<float,32> stack_near;
+                // Store each pending child and its distance together. A pop
+                // now performs one indexed local-memory access, not two.
+                ArrayVar<luisa::uint2,32> stack;
                 ArrayVar<uint32_t,8> refs;
                 ArrayVar<float,8> distances;
                 UInt sp=0u,group=0u;
@@ -881,7 +882,8 @@ namespace research::reflections
                         for(auto i:dynamic_range(first,first+count))if_(i!=tested_hit,[&]{test(i);});
                     }).else_([&]{
                         UInt address=group*stride;
-                        UInt child_count=0u;
+                        UInt child_count=0u,first_live=INVALID;
+                        Float first_live_t=1e30f,last_live_t=1e30f;
                         auto b=_acceleration.wide_nodes->read(address);
                         auto d=_acceleration.wide_nodes->read(address+1u);
                         auto base=make_float3(as<float>(b.x),as<float>(b.y),as<float>(b.z));
@@ -915,27 +917,24 @@ namespace research::reflections
                                 refs[k*4u+j]=ref[j];
                                 distances[k*4u+j]=ite(live,near_t[j],1e30f);
                                 child_count+=ite(live,1u,0u);
-                                if_(live,[&]{next=ref[j];});
+                                if_(live,[&]{
+                                    if_(child_count==1u,[&]{first_live=ref[j];first_live_t=near_t[j];});
+                                    next=ref[j];last_live_t=near_t[j];
+                                });
                             }
                         }
                         // One live child needs neither sorting nor a stack
                         // round trip. Multiple children use a fixed compare-
                         // exchange network, rather than repeated linear scans.
                         if_(child_count==2u,[&]{
-                            UInt first=INVALID,second=INVALID;
-                            Float first_t=1e30f,second_t=1e30f;
-                            for(U j=0u;j<width;++j){
-                                Float t=distances[j];
-                                if_(t<first_t,[&]{
-                                    second=first;second_t=first_t;
-                                    first=refs[j];first_t=t;
-                                }).else_([&]{
-                                    if_(t<second_t,[&]{second=refs[j];second_t=t;});
-                                });
-                            }
-                            next=first;
+                            // Both live children are already known from the
+                            // slab scan. No second scan or sorting network.
+                            Bool second_nearer=last_live_t<first_live_t;
+                            UInt farther=ite(second_nearer,first_live,next);
+                            Float farther_t=max(first_live_t,last_live_t);
+                            next=ite(second_nearer,next,first_live);
                             if_(sp<32u,[&]{
-                                stack[sp]=second;stack_near[sp]=second_t;sp+=1u;
+                                stack[sp]=make_uint2(farther,as<U>(farther_t));sp+=1u;
                             }).else_([&]{overflow=true;});
                         }).else_([&]{if_(child_count>2u,[&]{
                             auto compare_exchange=[&](U i,U j){
@@ -964,7 +963,7 @@ namespace research::reflections
                                 Float t=distances[j];
                                 if_((t<1e29f)&!overflow,[&]{
                                     if_(sp<32u,[&]{
-                                        stack[sp]=refs[j];stack_near[sp]=t;sp+=1u;
+                                        stack[sp]=make_uint2(refs[j],as<U>(t));sp+=1u;
                                     }).else_([&]{overflow=true;});
                                 });
                             }
@@ -975,7 +974,8 @@ namespace research::reflections
                         loop([&]{
                             if_(sp==0u,[&]{break_();});
                             sp-=1u;
-                            if_(stack_near[sp]<=best,[&]{group=stack[sp];break_();});
+                            auto entry=stack[sp];
+                            if_(as<float>(entry.y)<=best,[&]{group=entry.x;break_();});
                         });
                     });
                 });
@@ -1200,7 +1200,8 @@ namespace research::reflections
             _primary_surface_cache->write(base,make_float4(surface.normal,surface.u));
             _primary_surface_cache->write(base+1u,make_float4(surface.geometric,surface.v));
             _primary_surface_cache->write(base+2u,make_float4(surface.area2,
-                as<float>(surface.mesh),ite(surface.front,1.f,0.f),0.f));
+                cast<float>(surface.mesh&65535u),ite(surface.front,1.f,0.f),
+                cast<float>(surface.mesh>>16u)));
         }
 
         detail::probes::Surface load_primary_surface(lcompute::UInt pixel)
@@ -1210,7 +1211,8 @@ namespace research::reflections
             auto n=_primary_surface_cache->read(base);
             auto gn=_primary_surface_cache->read(base+1u);
             auto meta=_primary_surface_cache->read(base+2u);
-            return {n.xyz(),gn.xyz(),n.w,gn.w,meta.x,meta.z!=0.f,as<U>(meta.y)};
+            return {n.xyz(),gn.xyz(),n.w,gn.w,meta.x,meta.z!=0.f,
+                cast<U>(meta.y)|(cast<U>(meta.w)<<16u)};
         }
 
         TraceShader make_trace()
