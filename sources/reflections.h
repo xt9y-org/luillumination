@@ -192,19 +192,17 @@ namespace research::reflections
                     receivers.reserve(geometry.triangles.size());
                     std::unordered_map<Key,U,Hash> samples;
                     samples.reserve(target);
-                    auto sample=[&](V p,V n,U mesh){
+                    const float cell=spacing*.5f,plane=std::max(spacing*.04f,1e-5f);
+                    auto sample=[&](V p,V n,U mesh,const std::array<int64_t,3> &normal_key){
                         V q=sub(p,geometry.lo);
                         // Position and plane quantization are distinct: parallel
                         // opposing surfaces or nearby thin walls should not merge.
-                        float cell=spacing*.5f,plane=std::max(spacing*.04f,1e-5f);
                         Key key={int64_t(std::floor(q[0]/cell)),int64_t(std::floor(q[1]/cell)),
-                            int64_t(std::floor(q[2]/cell)),int64_t(std::round(n[0]*8.f)),
-                            int64_t(std::round(n[1]*8.f)),int64_t(std::round(n[2]*8.f)),
+                            int64_t(std::floor(q[2]/cell)),normal_key[0],normal_key[1],normal_key[2],
                             int64_t(std::round(dot(q,n)/plane)),int64_t(mesh)};
-                        auto it=samples.find(key);
-                        if(it!=samples.end())return it->second;
                         U id=U(points.size()/2u);
-                        samples.emplace(key,id);
+                        auto [it,inserted]=samples.try_emplace(key,id);
+                        if(!inserted)return it->second;
                         points.push_back(luisa::make_float4(p[0],p[1],p[2],0.f));
                         points.push_back(luisa::make_float4(n[0],n[1],n[2],0.f));
                         return id;
@@ -215,18 +213,22 @@ namespace research::reflections
                         auto g=cross(e1,e2);
                         float len=std::sqrt(dot(g,g));
                         V n=len>1e-20f?scale(g,1.f/len):V{0.f,1.f,0.f};
+                        const auto center=t.center();
+                        const std::array<int64_t,3> normal_key{
+                            int64_t(std::round(n[0]*8.f)),int64_t(std::round(n[1]*8.f)),
+                            int64_t(std::round(n[2]*8.f))};
                         float edge=std::sqrt(std::max({dot(e1,e1),dot(e2,e2),dot(e3,e3)}));
                         U grid=edge<=spacing?0u:U(std::clamp(std::ceil(edge/spacing),2.f,48.f));
                         if(grid==0u){
-                            receivers.push_back(luisa::make_uint2(sample(t.center(),n,t.mesh_id),0u));
+                            receivers.push_back(luisa::make_uint2(sample(center,n,t.mesh_id,normal_key),0u));
                         }else{
                             receivers.push_back(luisa::make_uint2(U(indices.size()),grid));
                             for(U y=0;y<=grid;++y)for(U x=0;x<=grid;++x){
                                 float u=float(x)/float(grid),v=float(y)/float(grid)*(1.f-u);
                                 auto p=add(t.a,add(scale(e1,u),scale(e2,v)));
                                 // Keep edge samples on the originating triangle.
-                                p=add(scale(p,.999f),scale(t.center(),.001f));
-                                indices.push_back(sample(p,n,t.mesh_id));
+                                p=add(scale(p,.999f),scale(center,.001f));
+                                indices.push_back(sample(p,n,t.mesh_id,normal_key));
                             }
                         }
                         if(attempt<4u&&points.size()/2u>target){retry=true;break;}
@@ -328,22 +330,22 @@ namespace research::reflections
                 }
                 if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
                 if(sum>0.0 && !light_ids.empty()){
-                    direct_count=direct_samples;
-                    for(uint32_t k=0;k<direct_count;++k){
-                        float u=(float(k)+.5f)/float(direct_count);
+                    direct_count=0u;
+                    for(uint32_t k=0;k<direct_samples;++k){
+                        float u=(float(k)+.5f)/float(direct_samples);
                         size_t j=std::min(size_t(std::upper_bound(cdf.begin(),cdf.end(),u)-cdf.begin()),light_ids.size()-1u);
                         const auto &t=geometry.triangles[light_ids[j]];
                         auto e1=sub(t.b,t.a),e2=sub(t.c,t.a),gn=cross(e1,e2);
                         float twice_area=std::sqrt(dot(gn,gn));
                         float probability=cdf[j]-(j?cdf[j-1u]:0.f);
                         if(twice_area<=1e-12f||probability<=0.f)continue;
-                        float a=std::sqrt((float(k)+.5f)/float(direct_count));
-                        float b=float((k*3u+1u)%direct_count+.5f)/float(direct_count);
+                        float a=std::sqrt((float(k)+.5f)/float(direct_samples));
+                        float b=float((k*3u+1u)%direct_samples+.5f)/float(direct_samples);
                         auto p=add(t.a,add(scale(e1,a*(1.f-b)),scale(e2,a*b)));
                         auto n=scale(gn,1.f/twice_area);
-                        auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_count)));
-                        direct[k]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
-                            luisa::make_float3(flux[0],flux[1],flux[2]),.5f*twice_area/(probability*float(direct_count))};
+                        auto flux=scale(t.emission,.5f*twice_area/(probability*float(direct_samples)));
+                        direct[direct_count++]={luisa::make_float3(p[0],p[1],p[2]),luisa::make_float3(n[0],n[1],n[2]),
+                            luisa::make_float3(flux[0],flux[1],flux[2]),.5f*twice_area/(probability*float(direct_samples))};
                     }
                 }
             }
@@ -372,6 +374,8 @@ namespace research::reflections
             lcompute::Shader1D<U> _copy;
             lcompute::Shader1D<U,U> _mark;
             lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
+            lcompute::Shader1D<> _prepare_sky_pattern;
+            lcompute::Buffer<F4> _sky_pattern;
             lcompute::Shader1D<U> _bake_sky;
             lcompute::Shader1D<U> _reduce_sky;
             lcompute::Buffer<float> _sky_ray_results;
@@ -520,6 +524,13 @@ namespace research::reflections
                 _valid=gpu.create_buffer<U>(3u);
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
+                _sky_pattern=gpu.create_buffer<F4>(SKY_SPP);
+                _prepare_sky_pattern=gpu.compile<1>([&]{
+                    UInt k=dispatch_id().x;
+                    Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
+                    Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
+                    _sky_pattern->write(k,make_float4(s*cos(phi),s*sin(phi),sqrt(1.f-u),2.f*s));
+                });
                 _data.resize(std::max(_acceleration.direct_count*3u,1u));
                 for(U k=0;k<_acceleration.direct_count;++k){
                     const auto &v=_acceleration.direct[k];U i=k*3u;
@@ -562,11 +573,10 @@ namespace research::reflections
                     Float3 axis=make_float3(0.f,1.f,0.f);
                     if_(abs(n.y)>.9f,[&]{axis=make_float3(1.f,0.f,0.f);});
                     auto t=normalize(cross(axis,n)),b=cross(n,t);
-                    Float s=(cast<float>(k)+.5f)/float(SKY_SPP);
-                    Float u=s*s,phi=2.f*probes::PI*probes::radical_inverse(k);
-                    auto d=normalize(t*(s*cos(phi))+b*(s*sin(phi))+n*sqrt(1.f-u));
+                    auto sample=_sky_pattern->read(k);
+                    auto d=normalize(t*sample.x+b*sample.y+n*sample.z);
                     auto hit=reference_trace(_scene,p+n*eps,d,1e30f,true);
-                    _sky_ray_results->write(index,ite(hit.second==0xffffffffu,2.f*s,0.f));
+                    _sky_ray_results->write(index,ite(hit.second==0xffffffffu,sample.w,0.f));
                 });
                 // Keep the original sample weights and summation order.
                 _reduce_sky=gpu.compile<1>([&](UInt start){
@@ -587,7 +597,8 @@ namespace research::reflections
                 _need_sun=settings.sun_enabled&&settings.sun_strength>0.f;
                 _need_sky=settings.sky_enabled&&settings.environment>0.f;
                 if(!_initialized){
-                    stream<<_params.copy_from(_data.data())<<_mark(0u,0u).dispatch(1u)
+                    stream<<_prepare_sky_pattern().dispatch(SKY_SPP)
+                        <<_params.copy_from(_data.data())<<_mark(0u,0u).dispatch(1u)
                         <<_mark(1u,U(_acceleration.sky_count==0u)).dispatch(1u)
                         <<_mark(2u,U(_acceleration.direct_count==0u)).dispatch(1u);
                     _initialized=true;
