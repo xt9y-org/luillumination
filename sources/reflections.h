@@ -295,8 +295,10 @@ namespace research::reflections
                         step[a]=std::nextafter(float((double(parent.hi[a])+pad-double(base[a]))/255.),INFINITY);
                     }
                     size_t address=size_t(group)*stride;
-                    words[address]=luisa::make_uint4(bits(base[0]),bits(base[1]),bits(base[2]),0u);
-                    words[address+1u]=luisa::make_uint4(bits(step[0]),bits(step[1]),bits(step[2]),0u);
+                    // The previously unused fourth words identify the corresponding
+                    // original binary subtree. No additional storage or hierarchy.
+                    words[address]=luisa::make_uint4(bits(base[0]),bits(base[1]),bits(base[2]),root);
+                    words[address+1u]=luisa::make_uint4(bits(step[0]),bits(step[1]),bits(step[2]),parent.escape);
                     for(U k=0;k<wide_width;++k){
                         U ref=wide_invalid,ql=0u,qh=0u;
                         if(k<count){
@@ -863,19 +865,52 @@ namespace research::reflections
                 // This triangle was already tested against this exact ray.
                 // Its distance has already tightened best; revisiting it cannot improve it.
                 UInt tested_hit=hit;
+                // A short per-ray stack reduces local-memory pressure. If a
+                // particular group would exceed it, finish just that original
+                // binary subtree and resume the already-pending siblings.
+                auto finish_subtree=[&](UInt root,UInt stop){
+                    UInt node=root;
+                    loop([&]{
+                        if_(node>=stop,[&]{break_();});
+                        auto lo=_scene.bounds->read(node*2u).xyz(),hi=_scene.bounds->read(node*2u+1u).xyz();
+                        auto meta=_scene.nodes->read(node);
+                        Float near_t=0.f,far_t=best;Bool valid=true;
+                        for(U a=0u;a<3u;++a){
+                            Float pad=max(1e-6f,(abs(lo[a])+abs(hi[a])+abs(origin[a]))*4e-7f);
+                            Float l=lo[a]-pad,h=hi[a]+pad;
+                            if_(parallel[a],[&]{
+                                // Exact zero outside the slab is a miss. For tiny
+                                // nonzero directions leave the interval conservative.
+                                if_(direction[a]==0.f,[&]{valid=valid&(origin[a]>=l)&(origin[a]<=h);});
+                            }).else_([&]{
+                                Float x=(l-origin[a])*inverse[a],y=(h-origin[a])*inverse[a];
+                                Float guard=max(abs(x),abs(y))*4e-7f;
+                                near_t=max(near_t,min(x,y)-guard);far_t=min(far_t,max(x,y)+guard);
+                            });
+                        }
+                        if_(valid&(near_t<=far_t),[&]{
+                            if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
+                                for(auto id:dynamic_range(meta.y,meta.y+meta.z))if_(id!=tested_hit,[&]{test(id);});
+                                node=meta.x;
+                            });
+                        }).else_([&]{node=meta.x;});
+                    });
+                };
                 // Four child slabs evaluated in parallel; BVH8 contains two
                 // such blocks. Near-first ordering tightens the closest interval
                 // before visiting distant siblings.
                 // Store each pending child and its distance together. A pop
                 // now performs one indexed local-memory access, not two.
-                ArrayVar<luisa::uint2,32> stack;
-                ArrayVar<uint32_t,8> refs;
-                ArrayVar<float,8> distances;
+                constexpr U STACK_CAPACITY=12u;
+                ArrayVar<luisa::uint2,STACK_CAPACITY> stack;
+                // These slots have compile-time indices. Keep them as scalar
+                // DSL locals, rather than dynamically addressable arrays.
+                std::array<UInt,8> refs;
+                std::array<Float,8> distances;
                 UInt sp=0u,group=0u;
-                Bool overflow=false;
                 const U width=_acceleration.wide_width,stride=2u+3u*(width/4u);
                 loop([&]{
-                    if_((group==INVALID)|overflow,[&]{break_();});
+                    if_(group==INVALID,[&]{break_();});
                     UInt next=INVALID;
                     if_((group&SceneData::wide_leaf)!=0u,[&]{
                         UInt first=group&0x00ffffffu,count=(group>>24u)&127u;
@@ -926,16 +961,17 @@ namespace research::reflections
                         // One live child needs neither sorting nor a stack
                         // round trip. Multiple children use a fixed compare-
                         // exchange network, rather than repeated linear scans.
-                        if_(child_count==2u,[&]{
+                        if_((child_count>1u)&(sp+child_count-1u>STACK_CAPACITY),[&]{
+                            finish_subtree(b.w,d.w);
+                            next=INVALID;
+                        }).else_([&]{if_(child_count==2u,[&]{
                             // Both live children are already known from the
                             // slab scan. No second scan or sorting network.
                             Bool second_nearer=last_live_t<first_live_t;
                             UInt farther=ite(second_nearer,first_live,next);
                             Float farther_t=max(first_live_t,last_live_t);
                             next=ite(second_nearer,next,first_live);
-                            if_(sp<32u,[&]{
-                                stack[sp]=make_uint2(farther,as<U>(farther_t));sp+=1u;
-                            }).else_([&]{overflow=true;});
+                            stack[sp]=make_uint2(farther,as<U>(farther_t));sp+=1u;
                         }).else_([&]{if_(child_count>2u,[&]{
                             auto compare_exchange=[&](U i,U j){
                                 Float a=distances[i],b=distances[j];
@@ -961,13 +997,11 @@ namespace research::reflections
                             next=refs[0u];
                             for(U j=width-1u;j>0u;--j){
                                 Float t=distances[j];
-                                if_((t<1e29f)&!overflow,[&]{
-                                    if_(sp<32u,[&]{
-                                        stack[sp]=make_uint2(refs[j],as<U>(t));sp+=1u;
-                                    }).else_([&]{overflow=true;});
+                                if_(t<1e29f,[&]{
+                                    stack[sp]=make_uint2(refs[j],as<U>(t));sp+=1u;
                                 });
                             }
-                        });});
+                        });});});
                     });
                     group=next;
                     if_(group==INVALID,[&]{
@@ -977,37 +1011,6 @@ namespace research::reflections
                             auto entry=stack[sp];
                             if_(as<float>(entry.y)<=best,[&]{group=entry.x;break_();});
                         });
-                    });
-                });
-                // Pathological overlap may overflow the short local stack.
-                // Restart the complete binary traversal with the existing hit
-                // distance, never drop unvisited geometry.
-                if_(overflow,[&]{
-                    UInt node=0u;
-                    loop([&]{
-                        if_(node>=_scene.node_count,[&]{break_();});
-                        auto lo=_scene.bounds->read(node*2u).xyz(),hi=_scene.bounds->read(node*2u+1u).xyz();
-                        auto meta=_scene.nodes->read(node);
-                        Float near_t=0.f,far_t=best;Bool valid=true;
-                        for(U a=0u;a<3u;++a){
-                            Float pad=max(1e-6f,(abs(lo[a])+abs(hi[a])+abs(origin[a]))*4e-7f);
-                            Float l=lo[a]-pad,h=hi[a]+pad;
-                            if_(parallel[a],[&]{
-                                // Exact zero outside the slab is a miss. For tiny
-                                // nonzero directions leave the interval conservative.
-                                if_(direction[a]==0.f,[&]{valid=valid&(origin[a]>=l)&(origin[a]<=h);});
-                            }).else_([&]{
-                                Float x=(l-origin[a])*inverse[a],y=(h-origin[a])*inverse[a];
-                                Float guard=max(abs(x),abs(y))*4e-7f;
-                                near_t=max(near_t,min(x,y)-guard);far_t=min(far_t,max(x,y)+guard);
-                            });
-                        }
-                        if_(valid&(near_t<=far_t),[&]{
-                            if_(meta.z==0u,[&]{node+=1u;}).else_([&]{
-                                for(auto id:dynamic_range(meta.y,meta.y+meta.z))if_(id!=tested_hit,[&]{test(id);});
-                                node=meta.x;
-                            });
-                        }).else_([&]{node=meta.x;});
                     });
                 });
                 return std::pair{best,hit};
