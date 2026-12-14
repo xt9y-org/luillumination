@@ -4,6 +4,8 @@
 #include <luisa/backends/ext/native_shader_ext.h>
 #include <imgui.h>
 #include <array>
+#include <algorithm>
+#include <vector>
 #include <bit>
 #include <cstdlib>
 #include <cstdio>
@@ -981,8 +983,13 @@ namespace research::reflections
         lcompute::Image<U> _primary_visibility,_cube_visibility,_shadow_visibility,_sun_visibility;
         lcompute::DepthBuffer _primary_depth,_cube_depth,_shadow_depth,_sun_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
+        // Native raster commands retain the MeshFormat pointer until execution.
+        lcompute::MeshFormat _mesh_format;
         U _face=0u;
         F3 _probe_origin;
+        // A flat view of existing CPU BVH subtrees, not a second hierarchy.
+        struct RasterRange {F3 lo,hi;U first,end;};
+        std::vector<RasterRange> _raster_ranges;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
         bool _capture_turn=false;
@@ -1150,9 +1157,24 @@ namespace research::reflections
             float eye[4], forward[4], right[4], up[4];
         };
 
-        void init_raster(luisa::uint2 resolution)
+        void init_raster(luisa::uint2 resolution,const Geometry &geometry)
         {
             using namespace lcompute;
+            // Each existing subtree covers a contiguous range in the exact
+            // source triangle ordering. Retain a coarse cut, avoiding a full
+            // CPU copy of the binary hierarchy or per-triangle culling.
+            constexpr U target_triangles=8192u;
+            const auto &nodes=geometry.nodes;
+            const U total=U(geometry.triangles.size());
+            for(U i=0u;i<nodes.size();){
+                const auto &node=nodes[i];
+                const U end=node.escape<nodes.size()?nodes[node.escape].first:total;
+                if(node.count||end-node.first<=target_triangles){
+                    _raster_ranges.push_back({luisa::make_float3(node.lo[0],node.lo[1],node.lo[2]),
+                        luisa::make_float3(node.hi[0],node.hi[1],node.hi[2]),node.first,end});
+                    i=node.escape;
+                }else ++i;
+            }
             auto ext = _gpu.extension<NativeShaderExt>();
             if (!ext) throw std::runtime_error("Native raster extension is required");
             constexpr char vertex[] = R"(
@@ -1236,6 +1258,53 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _sun_depth=_gpu.create_depth_buffer(DepthFormat::D32,luisa::make_uint2(detail::DirectLighting::SUN_SIDE));
         }
 
+        // Conservative primary-frustum test. The four side planes match
+        // the native perspective shader. A double-precision support-point
+        // test and a rounding guard retain geometry touching a clip plane.
+        void visible_geometry(luisa::vector<lcompute::RasterMesh> &draws,
+            F3 eye,F3 f,F3 r,F3 u,float inv_x,float inv_y,float near_plane) const
+        {
+            using namespace lcompute;
+            const auto p0=f+r*inv_x,p1=f-r*inv_x,p2=f+u*inv_y,p3=f-u*inv_y;
+            const std::array<F3,5> normals{p0,p1,p2,p3,f};
+            const std::array<double,5> constants{0.,0.,0.,0.,-double(near_plane)};
+            auto outside=[&](const RasterRange &range){
+                for(U k=0;k<5u;++k){
+                    auto n=normals[k];
+                    double x=double(n.x)*(double(n.x>=0.f?range.hi.x:range.lo.x)-eye.x);
+                    double y=double(n.y)*(double(n.y>=0.f?range.hi.y:range.lo.y)-eye.y);
+                    double z=double(n.z)*(double(n.z>=0.f?range.hi.z:range.lo.z)-eye.z);
+                    // Account for cancellation in shader projection (not just
+                    // in the already combined plane coefficient).
+                    auto absolute_extent=[](float lo,float hi,float eye){
+                        return std::max(std::abs(double(lo)),std::abs(double(hi)))+std::abs(double(eye));
+                    };
+                    double extent=absolute_extent(range.lo.x,range.hi.x,eye.x)+
+                        absolute_extent(range.lo.y,range.hi.y,eye.y)+absolute_extent(range.lo.z,range.hi.z,eye.z);
+                    double scale=1.+std::abs(double(inv_x))+std::abs(double(inv_y));
+                    double guard=1e-5*(1.+extent*scale);
+                    if(x+y+z+constants[k]<-guard)return true;
+                }
+                return false;
+            };
+            // Keep the fullscreen background primitive and original triangle
+            // IDs. Coalesce nearby visible ranges to bound CPU draw overhead.
+            U first=0u,end=0u;
+            auto emit=[&](U a,U b){
+                if(b>a)draws.emplace_back(luisa::span<VertexBufferView const>{},
+                    (b-a)*3u,1u,0u,int(a*3u+3u));
+            };
+            bool have=false;
+            draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
+            for(const auto &range:_raster_ranges){
+                if(outside(range))continue;
+                if(!have){first=range.first;end=range.end;have=true;}
+                else if(range.first<=end+512u)end=range.end;
+                else{emit(first,end);first=range.first;end=range.end;}
+            }
+            if(have)emit(first,end);
+        }
+
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
             lcompute::DepthBuffer &depth, F3 eye, F3 forward, F3 right, F3 up,
             float tan_fov, float near_plane, U width, U height, float ortho_range = 0.f)
@@ -1263,14 +1332,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             launcher.add_uniform(camera);
             luisa::vector<RasterMesh> geometry;
-            geometry.emplace_back(luisa::span<VertexBufferView const>{},
-                U(_scene.triangle_count * 3u + 3u), 1u, 0u);
-            MeshFormat format;
+            if(&visibility==&_primary_visibility&&ortho_range==0.f)
+                visible_geometry(geometry,eye,forward,right,up,camera.right[3],camera.up[3],near_plane);
+            else
+                geometry.emplace_back(luisa::span<VertexBufferView const>{},
+                    U(_scene.triangle_count * 3u + 3u),1u,0u);
             RasterState state{
                 .cull_mode = CullMode::None,
                 .depth_state = DepthState{true, ortho_range > 0.f ? Comparison::Less : Comparison::Greater, true}
             };
-            stream << std::move(launcher).draw(std::move(geometry), format,
+            stream << std::move(launcher).draw(std::move(geometry), _mesh_format,
                 Viewport{0u, 0u, width, height}, state, &depth, visibility.view());
         }
 
@@ -1361,7 +1432,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 });
                 stream<<_prepare_srgb().dispatch(256u);
             }
-            init_raster(resolution);
+            init_raster(resolution,geometry);
             _lighting.init(gpu,stream,_shadow_visibility,_sun_visibility);
             _reflection_geometry.init(gpu,_cube_visibility);
             _raster=make_main();_trace_raster=make_trace();
