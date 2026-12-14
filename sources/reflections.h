@@ -79,8 +79,9 @@ namespace research::reflections
             {
                 Float3 a = abs(d);
                 UInt f = 0u;
-                Float2 uv = make_float2(-d.z, -d.y) / max(a.x, 1e-20f);
+                Float2 uv=make_float2(0.f);
                 if_((a.x >= a.y) & (a.x >= a.z), [&] {
+                    uv=make_float2(-d.z,-d.y)/max(a.x,1e-20f);
                     if_(d.x < 0.f, [&] { f = 1u; uv.x = -uv.x; });
                 }).else_([&] {
                     if_(a.y >= a.z, [&] {
@@ -473,7 +474,7 @@ namespace research::reflections
                 auto v=p+gn*bias()-source;
                 Float len=length(v),result=0.f;
                 if_(len>bias(),[&]{
-                    auto [face,uv]=coordinates(v/len);
+                    auto [face,uv]=coordinates(v);
                     auto pixel=(uv*.5f+.5f)*float(SIDE)-.5f;
                     auto cell=floor(pixel),frac=pixel-cell;
                     auto basis=plane_basis(face,gn);
@@ -663,9 +664,12 @@ namespace research::reflections
                         auto flux=_params->read(i+2u);
                         auto d=source-p;
                         Float d2=dot(d,d);
-                        auto l=d/sqrt(max(d2,1e-12f));
-                        Float c=max(dot(n,l),0.f),e=abs(dot(sn,-l));
-                        if_((d2>bias()*bias())&(c>0.f)&(dot(gn,l)>0.f)&(e>0.f),[&]{
+                        Float nd=dot(n,d),gd=dot(gn,d),sd=abs(dot(sn,d));
+                        // Reject back-facing or coincident emitters before the
+                        // reciprocal square root and shadow-map sampling.
+                        if_((d2>bias()*bias())&(nd>0.f)&(gd>0.f)&(sd>0.f),[&]{
+                            Float inv=1.f/sqrt(max(d2,1e-12f));
+                            Float c=nd*inv,e=sd*inv;
                             incoming+=flux.xyz()*(c*e*source_visibility(source,p,gn,k)/
                                 (probes::PI*max(d2+flux.w/probes::PI,bias()*bias())));
                         });
@@ -922,7 +926,7 @@ namespace research::reflections
                 Float t = ite(enter > 1e-6f, enter, exit);
                 auto v = p + r * max(t, 0.f) - origin;
                 if_(hit & (exit >= max(enter, 0.f)) & (t < 1e29f) &
-                    (dot(v, v) > 1e-12f), [&] { d = normalize(v); });
+                    (dot(v, v) > 1e-12f), [&] { d = v; });
             }
             return d;
         }
@@ -1054,18 +1058,18 @@ void main() {
     float z = dot(d, camera.forward.xyz);
     camera_z = z;
     triangle_id = id;
+    // Projection reciprocals are constant for the entire draw.
+    vec2 xy = vec2(dot(d, camera.right.xyz) * camera.right.w,
+        -dot(d, camera.up.xyz) * camera.up.w);
     if (camera.forward.w > 0.0)
-        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
-            -dot(d, camera.up.xyz) / camera.up.w, z / camera.forward.w, 1.0);
+        gl_Position = vec4(xy, z * camera.forward.w, 1.0);
     else
-        gl_Position = vec4(dot(d, camera.right.xyz) / camera.right.w,
-            -dot(d, camera.up.xyz) / camera.up.w, 0.0001, z);
-    // Reverse-Z perspective: near maps to one, infinity to zero.
-    if (camera.forward.w <= 0.0) gl_Position.z = camera.eye.w;
+        gl_Position = vec4(xy, camera.eye.w, z);
 }
 )";
             constexpr char pixel[] = R"(
 #version 450
+layout(early_fragment_tests) in;
 layout(push_constant) uniform Camera {
     vec4 eye;
     vec4 forward;
@@ -1109,9 +1113,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace lcompute;
             RasterCamera camera{
                 {eye.x, eye.y, eye.z, near_plane},
-                {forward.x, forward.y, forward.z, ortho_range},
-                {right.x, right.y, right.z, tan_fov * float(width) / float(height)},
-                {up.x, up.y, up.z, tan_fov}
+                {forward.x, forward.y, forward.z, ortho_range>0.f?1.f/ortho_range:0.f},
+                {right.x, right.y, right.z, 1.f/(tan_fov*float(width)/float(height))},
+                {up.x, up.y, up.z, 1.f/tan_fov}
             };
             stream << depth.clear(ortho_range > 0.f ? 1.f : 0.f);
             auto launcher = _static_raster->launcher();
