@@ -290,15 +290,17 @@ namespace research
     };
 
     template<typename Coordinates>
-    static auto sample_base_color(const GpuScene &scene,lcompute::UInt id,Coordinates coordinates)
+    static auto sample_base_color(const GpuScene &scene,lcompute::UInt id,Coordinates coordinates,
+        const lcompute::Buffer<float> *srgb_lut=nullptr)
     {
         using namespace lcompute;
         Float3 color=scene.field(id,3u).xyz();
         if(scene.texture_count){
-            auto uv0=scene.triangle_uv->read(id*2u),uv1=scene.triangle_uv->read(id*2u+1u);
+            auto uv1=scene.triangle_uv->read(id*2u+1u);
             if_((uv1.z>=0.f)&(uv1.z<float(scene.texture_count)),[&]{
                 auto coord=coordinates();
                 if_(coord.denom>1e-20f,[&]{
+                    auto uv0=scene.triangle_uv->read(id*2u);
                     auto b=coord.b,c=coord.c;
                     auto uv = uv0.xy() * (1.f - b - c) + uv0.zw() * b + uv1.xy() * c;
                     auto desc = scene.texture_info->read(cast<uint32_t>(uv1.z));
@@ -320,14 +322,20 @@ namespace research
                         auto ix=(k&1u)?x1:x0;
                         auto iy=(k&2u)?y1:y0;
                         UInt packed = scene.texture_pixels->read(desc.x + iy * desc.y + ix);
-                        Float3 tex = make_float3(cast<float>(packed & 255u),
-                            cast<float>((packed >> 8u) & 255u), cast<float>((packed >> 16u) & 255u)) / 255.f;
-                        if_(desc.w != 0u, [&] {
-                            for (uint32_t channel = 0; channel < 3u; ++channel)
-                            {
-                                Float v = tex[channel];
-                                tex[channel] = ite(v <= .04045f, v / 12.92f, pow((v + .055f) / 1.055f, 2.4f));
+                        auto red=packed&255u,green=(packed>>8u)&255u,blue=(packed>>16u)&255u;
+                        Float3 tex=make_float3(0.f);
+                        if_(desc.w!=0u,[&]{
+                            if(srgb_lut){
+                                tex=make_float3((*srgb_lut)->read(red),(*srgb_lut)->read(green),(*srgb_lut)->read(blue));
+                            }else{
+                                tex=make_float3(cast<float>(red),cast<float>(green),cast<float>(blue))/255.f;
+                                for(uint32_t channel=0;channel<3u;++channel){
+                                    Float v=tex[channel];
+                                    tex[channel]=ite(v<=.04045f,v/12.92f,pow((v+.055f)/1.055f,2.4f));
+                                }
                             }
+                        }).else_([&]{
+                            tex=make_float3(cast<float>(red),cast<float>(green),cast<float>(blue))/255.f;
                         });
                         Float w = (k & 1u ? frac.x : 1.f - frac.x) * (k & 2u ? frac.y : 1.f - frac.y);
                         rgb += tex * w;
@@ -340,9 +348,10 @@ namespace research
     }
 
     static auto base_color_uv(const GpuScene &scene,lcompute::UInt id,
-        lcompute::Float b,lcompute::Float c,lcompute::Float denom)
+        lcompute::Float b,lcompute::Float c,lcompute::Float denom,
+        const lcompute::Buffer<float> *srgb_lut=nullptr)
     {
-        return sample_base_color(scene,id,[&]{return TextureCoordinates{b,c,denom};});
+        return sample_base_color(scene,id,[&]{return TextureCoordinates{b,c,denom};},srgb_lut);
     }
 
     static auto base_color(const GpuScene &scene,lcompute::UInt id,lcompute::Float3 p)

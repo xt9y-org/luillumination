@@ -997,6 +997,8 @@ namespace research::reflections
         MainShader _raster;
         TraceShader _trace_raster;
         lcompute::Buffer<luisa::uint2> _reflection_hits;
+        lcompute::Buffer<float> _srgb_lut;
+        lcompute::Shader1D<> _prepare_srgb;
         lcompute::Image<U> _primary_visibility,_cube_visibility,_shadow_visibility,_sun_visibility;
         lcompute::DepthBuffer _primary_depth,_cube_depth,_shadow_depth,_sun_depth;
         std::unique_ptr<lcompute::NativeRasterShader> _static_raster;
@@ -1055,7 +1057,8 @@ namespace research::reflections
             using namespace lcompute;
             Float3 rgb=make_float3(0.f);
             if_(materials!=0u,[&]{
-                rgb=base_color_uv(_scene,id,surface.u,surface.v,surface.area2);
+                rgb=base_color_uv(_scene,id,surface.u,surface.v,surface.area2,
+                    _scene.texture_count?&_srgb_lut:nullptr);
             }).else_([&]{
                 UInt hash=surface.mesh*0x9e3779b9u+1u;
                 hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;
@@ -1355,6 +1358,16 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
               _lighting(scene,_acceleration),_reflection_geometry(scene,_acceleration),_probe_origin(probe_origin)
         {
             _reflection_hits=gpu.create_buffer<luisa::uint2>(size_t(resolution.x)*resolution.y);
+            if(_scene.texture_count){
+                using namespace lcompute;
+                _srgb_lut=gpu.create_buffer<float>(256u);
+                _prepare_srgb=gpu.compile<1>([&]{
+                    UInt i=dispatch_id().x;
+                    Float v=cast<float>(i)/255.f;
+                    _srgb_lut->write(i,ite(v<=.04045f,v/12.92f,pow((v+.055f)/1.055f,2.4f)));
+                });
+                stream<<_prepare_srgb().dispatch(256u);
+            }
             init_raster(resolution);
             _lighting.init(gpu,_shadow_visibility,_sun_visibility);
             _reflection_geometry.init(gpu,_cube_visibility);
