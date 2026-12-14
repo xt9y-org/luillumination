@@ -45,7 +45,7 @@ namespace research
         bool render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output) override
         {
             _renderer.render(stream,{frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov},
-                _settings,output);
+                _settings,output,true);
             return true;
         }
     };

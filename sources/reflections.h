@@ -585,8 +585,9 @@ namespace research::reflections
             }
 
             template<typename Draw>
-            void update(lcompute::Stream &stream,const Settings &settings,Draw draw)
+            bool update(lcompute::Stream &stream,const Settings &settings,Draw draw,bool bake=true)
             {
+                bool changed=false;
                 _need_sun=settings.sun_enabled&&settings.sun_strength>0.f;
                 _need_sky=settings.sky_enabled&&settings.environment>0.f;
                 if(!_initialized){
@@ -594,12 +595,14 @@ namespace research::reflections
                         <<_mark(1u,U(_acceleration.sky_count==0u)).dispatch(1u)
                         <<_mark(2u,U(_acceleration.direct_count==0u)).dispatch(1u);
                     _initialized=true;
+                    changed=true;
                 }
                 if(settings.sun_azimuth!=_azimuth||settings.sun_elevation!=_elevation){
                     _azimuth=settings.sun_azimuth;_elevation=settings.sun_elevation;
                     sun_basis(_azimuth,_elevation);
                     _sun_ready=false;
                     stream<<_mark(0u,0u).dispatch(1u);
+                    changed=true;
                 }
                 if(!_previous||_previous->sun_enabled!=settings.sun_enabled||
                 _previous->sky_enabled!=settings.sky_enabled||_previous->sun_color!=settings.sun_color||
@@ -607,34 +610,43 @@ namespace research::reflections
                 _previous->sun_azimuth!=settings.sun_azimuth||_previous->sun_elevation!=settings.sun_elevation||
                 _previous->environment!=settings.environment){
                     _previous=settings;
+                    changed=true;
                     auto color=[](const std::array<float,3> &v){return luisa::make_float3(v[0],v[1],v[2]);};
                     stream<<_set(pack(color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f)),
                         pack(color(settings.sky_color)*(settings.sky_enabled?settings.environment:0.f)),
                         pack(_sun_f),pack(_sun_r),pack(_sun_u)).dispatch(1u);
                 }
+                if(!bake)return changed;
                 if(_need_sun&&!_sun_ready){
                     auto eye=center()-_sun_f*(2.f*radius());
                     draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
                     stream<<_copy_sun().dispatch(SUN_SIDE*SUN_SIDE);
                     _sun_ready=true;
-                    if(_sun_ready)stream<<_mark(0u,1u).dispatch(1u);
-                    return;
+                    stream<<_mark(0u,1u).dispatch(1u);
+                    return true;
                 }
                 if(_next<6u*_acceleration.direct_count){
                     U map=_next++,face=map%6u;
                     auto f=face_axis(face,0u),r=face_axis(face,1u),u=face_axis(face,2u);
                     auto eye=_acceleration.direct[map/6u].position;
                     draw(eye,f,r,u,1.f,0.f,false);stream<<_copy(map).dispatch(SIDE*SIDE);
-                    if(_next==6u*_acceleration.direct_count)stream<<_mark(2u,1u).dispatch(1u);
-                    return;
+                    if(_next==6u*_acceleration.direct_count){
+                        stream<<_mark(2u,1u).dispatch(1u);
+                        return true;
+                    }
+                    return changed;
                 }
                 if(_need_sky&&_sky_next<_acceleration.sky_count){
                     U count=std::min(SKY_BATCH,_acceleration.sky_count-_sky_next);
                     stream<<_bake_sky(_sky_next).dispatch(count*2u*SKY_SPP)
                         <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
-                    if(_sky_next==_acceleration.sky_count)stream<<_mark(1u,1u).dispatch(1u);
+                    if(_sky_next==_acceleration.sky_count){
+                        stream<<_mark(1u,1u).dispatch(1u);
+                        return true;
+                    }
                 }
+                return changed;
             }
 
             lcompute::Float3 environment(){return _settings->read(1u).xyz();}
@@ -890,6 +902,9 @@ namespace research::reflections
         F3 _probe_origin;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
+        bool _capture_turn=false;
+        std::optional<Settings> _shaded_settings;
+        const Image *_shaded_output=nullptr;
 
         static bool same_view(const View &a,const View &b)
         {
@@ -1222,24 +1237,33 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const Geometry &geometry,luisa::uint2 resolution)
             : Renderer(gpu,stream,scene,geometry,resolution,(scene.scene_min+scene.scene_max)*.5f){}
 
-        void render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output)
+        // retain_output is only for a persistent image not written by any other pass.
+        // The default API always writes the requested output.
+        void render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output,
+            bool retain_output=false)
         {
-            _lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
+            const auto size=output.size(),allocated=_primary_visibility.size();
+            if(size.x!=allocated.x||size.y!=allocated.y)
+                throw std::runtime_error("Reflection output must match renderer resolution");
+            const bool capture_pending=_face<6u&&settings.reflectivity>0.f;
+            const bool capture_now=capture_pending&&_capture_turn;
+            if(capture_pending)_capture_turn=!_capture_turn;
+            bool changed=_lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
                 auto &visibility=sun?_sun_visibility:_shadow_visibility;
                 auto &depth=sun?_sun_depth:_shadow_depth;
                 U side=sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
-            });
-            if(_face<6u&&settings.reflectivity>0.f){
+            },!capture_now);
+            if(capture_now){
                 raster_capture(stream,_probe_origin,_face);
                 ++_face;
             }
-            auto size=output.size();
             if(!_visibility_view||!same_view(*_visibility_view,view)){
                 draw(stream,_primary_visibility,_primary_depth,view.position,view.forward,view.right,view.up,
                     view.tan_half_fov,.0001f,size.x,size.y);
                 _visibility_view=view;
                 _reflection_valid=false;
+                changed=true;
             }
             // Static geometry, fixed camera: the exact hit IDs and distances
             // do not depend on lighting, material colors or reflection weight.
@@ -1247,9 +1271,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 stream<<_trace_raster(view.position,view.forward,view.right,view.up,_probe_origin,
                     view.tan_half_fov,U(_face==6u)).dispatch(size);
                 _reflection_valid=true;
+                changed=true;
             }
+            if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
+                return;
             stream<<_raster(output,view.position,view.forward,view.right,view.up,
                 view.tan_half_fov,settings.reflectivity,U(settings.model_materials)).dispatch(size);
+            _shaded_settings=settings;
+            _shaded_output=&output;
         }
     };
 
