@@ -1029,6 +1029,7 @@ namespace research::reflections
         using HitImage=lcompute::Image<U>;
         using MainShader=lcompute::Shader2D<Image,HitImage,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
         using TraceShader=lcompute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3>;
+        using MovingShader=lcompute::Shader2D<Image,HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
 
         lcompute::Device &_gpu;
         const GpuScene &_scene;
@@ -1037,6 +1038,9 @@ namespace research::reflections
         detail::ReflectionGeometry _reflection_geometry;
         MainShader _raster;
         TraceShader _trace_raster;
+        MovingShader _moving_raster;
+        bool _fuse_moving=true;
+        U _trace_group_y=8u;
         std::array<HitImage,2> _reflection_hits;
         U _hit_index=0u;
         std::optional<View> _hit_view;
@@ -1218,12 +1222,40 @@ namespace research::reflections
                 cast<U>(meta.y)|(cast<U>(meta.w)<<16u)};
         }
 
+        lcompute::UInt reproject_hint(lcompute::ImageUInt &previous_hits,lcompute::UInt2 xy,lcompute::UInt2 size,
+            lcompute::Float3 p,lcompute::UInt history,lcompute::Float3 old_eye,lcompute::Float3 old_forward,
+            lcompute::Float3 old_right,lcompute::Float3 old_up)
+        {
+            using namespace lcompute;using namespace detail::probes;
+            UInt previous=INVALID;
+            // Reproject the current world-space receiver into the last
+            // traced camera, not the last screen coordinate. The candidate
+            // is intersection-tested and the full exact search still runs.
+            if_(history!=0u,[&]{
+                auto delta=p-old_eye;
+                Float z=dot(delta,old_forward);
+                if_(z>1e-6f,[&]{
+                    auto uv=make_float2(dot(delta,old_right)/z,
+                        -dot(delta,old_up)/z)*.5f+.5f;
+                    if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
+                        auto old_xy=make_uint2(cast<U>(uv.x*cast<float>(size.x)),
+                            cast<U>(uv.y*cast<float>(size.y)));
+                        old_xy=min(old_xy,size-1u);
+                        previous=previous_hits.read(old_xy).x;
+                    });
+                });
+                if_(previous==INVALID,[&]{previous=previous_hits.read(xy).x;});
+            });
+            return previous;
+        }
+
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace detail::probes;
             return _gpu.compile<2>([&](ImageUInt previous_hits,ImageUInt current_hits,
                 Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
                 UInt ready,UInt history,Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up){
+                set_block_size(8u,_trace_group_y);
                 auto xy=dispatch_id().xy(),size=dispatch_size().xy();
                 auto q=_primary_visibility->read(xy).xy();
                 UInt hit=INVALID;Float dist=1e30f;
@@ -1240,26 +1272,8 @@ namespace research::reflections
                         auto l=normalize(2.f*dot(-d,n)*n+d);
                         if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
                             Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                            UInt previous=INVALID;
-                            // Reproject the current world-space receiver into the last
-                            // traced camera, not the last screen coordinate. The candidate
-                            // is intersection-tested and the full exact search still runs.
-                            if_(history!=0u,[&]{
-                                auto delta=p-old_eye;
-                                Float z=dot(delta,old_forward);
-                                if_(z>1e-6f,[&]{
-                                    auto uv=make_float2(dot(delta,old_right)/z,
-                                        -dot(delta,old_up)/z)*.5f+.5f;
-                                    if_((uv.x>=0.f)&(uv.y>=0.f)&(uv.x<1.f)&(uv.y<1.f),[&]{
-                                        auto old_xy=make_uint2(cast<U>(uv.x*cast<float>(size.x)),
-                                            cast<U>(uv.y*cast<float>(size.y)));
-                                        old_xy=min(old_xy,size-1u);
-                                        previous=previous_hits.read(old_xy).x;
-                                    });
-                                });
-                                if_(previous==INVALID,[&]{previous=previous_hits.read(xy).x;});
-                            });
-                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,previous);
+                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,
+                                reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up));
                             dist=result.first;hit=result.second;
                         });
                     });
@@ -1506,64 +1520,99 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _reflection_geometry.capture(stream,face);
         }
 
-        MainShader make_main()
+        // Both paths share the same shading and closest-hit equations. Only
+        // the moving kernel evaluates the ray instead of loading cached hits.
+        template<bool Trace,typename Hit>
+        void shade_pixel(lcompute::ImageFloat &output,lcompute::Float3 eye,lcompute::Float3 forward,
+            lcompute::Float3 right,lcompute::Float3 up,lcompute::Float mirror,lcompute::UInt materials,
+            lcompute::Float3 sun,lcompute::Float3 sky,lcompute::Float3 light_f,lcompute::Float3 light_r,
+            lcompute::Float3 light_u,lcompute::UInt light_valid,Hit hit_for_ray)
         {
             using namespace lcompute;using namespace detail::probes;
-            return _gpu.compile<2>([&](ImageFloat output,ImageUInt reflection_hits,Float3 eye,Float3 forward,Float3 right,Float3 up,
-                Float mirror,UInt materials,Float3 sun,Float3 sky,
-                Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
-                auto xy=dispatch_id().xy(),size=dispatch_size().xy();
-                Float3 rgb=sky;
-                auto q=_primary_visibility->read(xy).xy();
-                if_(valid_primary(q),[&]{
-                    auto d=camera_ray(xy,size,forward,right,up);
-                    auto t=primary_distance(q,d,forward);
-                    UInt id=q.x;
-                    if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
-                        auto emission=_scene.field(id,4u).xyz();
-                        rgb=emission;
-                        if_((mirror>0.f)|(light_valid!=0u),[&]{
-                            auto p=eye+d*t;
-                            auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
-                            detail::probes::Surface surface{
-                                make_float3(0.f),make_float3(0.f),Float(0.f),Float(0.f),
-                                Float(0.f),Bool(false),UInt(0u)};
-                            if(_cache_primary_surface){
-                                if_(mirror>0.f,[&]{
-                                    surface=load_primary_surface(xy.y*size.x+xy.x);
-                                }).else_([&]{
-                                    surface=detail::probes::surface(_scene,id,d,p,lights.sun_valid|lights.emit_valid);
-                                });
-                            }else{
-                                surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
-                            }
-                            auto n=surface.normal,gn=surface.geometric;
-                            Float3 direct=make_float3(0.f);
-                            // At unit reflectivity the existing Fresnel term is exactly
-                            // one: primary diffuse illumination cannot contribute.
-                            if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
-                                direct=diffuse_radiance(id,p,surface,materials,lights);
-                            });
-                            rgb=direct+emission;
+            auto xy=dispatch_id().xy(),size=dispatch_size().xy();
+            Float3 rgb=sky;
+            auto q=_primary_visibility->read(xy).xy();
+            if_(valid_primary(q),[&]{
+                auto d=camera_ray(xy,size,forward,right,up);
+                auto t=primary_distance(q,d,forward);
+                UInt id=q.x;
+                if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
+                    auto emission=_scene.field(id,4u).xyz();
+                    rgb=emission;
+                    if_((mirror>0.f)|(light_valid!=0u),[&]{
+                        auto p=eye+d*t;
+                        auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
+                        detail::probes::Surface surface{
+                            make_float3(0.f),make_float3(0.f),Float(0.f),Float(0.f),
+                            Float(0.f),Bool(false),UInt(0u)};
+                        if(!Trace&&_cache_primary_surface){
                             if_(mirror>0.f,[&]{
-                                n=reflection_normal(n,gn,d);
-                                auto l=normalize(2.f*dot(-d,n)*n+d);
-                                auto f=fresnel(make_float3(mirror),dot(n,-d));
-                                Float3 reflected=make_float3(0.f);
-                                if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                                    auto q=reflection_hits.read(xy);
-                                    reflected=sky;
-                                    if_(q.x!=INVALID,[&]{
-                                        Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                                        reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials,lights);
-                                    });
+                                surface=load_primary_surface(xy.y*size.x+xy.x);
+                            }).else_([&]{
+                                surface=detail::probes::surface(_scene,id,d,p,lights.sun_valid|lights.emit_valid);
+                            });
+                        }else{
+                            surface=detail::probes::surface(_scene,id,d,p,(mirror>0.f)|lights.sun_valid|lights.emit_valid);
+                        }
+                        auto n=surface.normal,gn=surface.geometric;
+                        Float3 reflected=make_float3(0.f);
+                        Float f=0.f;
+                        if_(mirror>0.f,[&]{
+                            n=reflection_normal(n,gn,d);
+                            auto l=normalize(2.f*dot(-d,n)*n+d);
+                            Float x=1.f-clamp(dot(n,-d),0.f,1.f),x2=x*x;
+                            f=mirror+(1.f-mirror)*(x2*x2*x);
+                            if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                                Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                                auto q=hit_for_ray(xy,size,id,p,gn,l,eps);
+                                reflected=sky;
+                                if_(q.x!=INVALID,[&]{
+                                    reflected=hit_radiance(q.x,p+gn*eps+l*as<float>(q.y),l,materials,lights);
                                 });
-                                rgb=emission+direct*(1.f-f)+reflected*f;
                             });
                         });
+                        Float3 direct=make_float3(0.f);
+                        // At unit reflectivity the existing Fresnel term is exactly
+                        // one: primary diffuse illumination cannot contribute.
+                        if_((mirror!=1.f)&detail::DirectLighting::has_light(lights),[&]{
+                            direct=diffuse_radiance(id,p,surface,materials,lights);
+                        });
+                        rgb=direct+emission;
+                        if_(mirror>0.f,[&]{rgb=emission+direct*(1.f-f)+reflected*f;});
                     });
                 });
-                output.write(xy,make_float4(safe_radiance(rgb,sky),1.f));
+            });
+            output.write(xy,make_float4(safe_radiance(rgb,sky),1.f));
+        }
+
+        MainShader make_main()
+        {
+            using namespace lcompute;
+            return _gpu.compile<2>([&](ImageFloat output,ImageUInt reflection_hits,Float3 eye,Float3 forward,Float3 right,Float3 up,
+                Float mirror,UInt materials,Float3 sun,Float3 sky,Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
+                set_block_size(8u,8u);
+                shade_pixel<false>(output,eye,forward,right,up,mirror,materials,sun,sky,light_f,light_r,light_u,light_valid,
+                    [&](UInt2 xy,UInt2,UInt,Float3,Float3,Float3,Float){return reflection_hits.read(xy);});
+            });
+        }
+
+        MovingShader make_moving()
+        {
+            using namespace lcompute;using namespace detail::probes;
+            return _gpu.compile<2>([&](ImageFloat output,ImageUInt previous_hits,ImageUInt current_hits,
+                Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,UInt ready,UInt history,
+                Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up,
+                Float mirror,UInt materials,Float3 sun,Float3 sky,Float3 light_f,Float3 light_r,Float3 light_u,UInt light_valid){
+                set_block_size(8u,_trace_group_y);
+                UInt hit=INVALID;Float dist=1e30f;
+                shade_pixel<true>(output,eye,forward,right,up,mirror,materials,sun,sky,light_f,light_r,light_u,light_valid,
+                    [&](UInt2 xy,UInt2 size,UInt id,Float3 p,Float3 gn,Float3 l,Float eps){
+                        auto previous=reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up);
+                        auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,previous);
+                        hit=result.second;dist=result.first;
+                        return make_uint4(hit,as<U>(dist),0u,0u);
+                    });
+                current_hits.write(dispatch_id().xy(),make_uint4(hit,as<U>(dist),0u,0u));
             });
         }
 
@@ -1573,12 +1622,17 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             : _gpu(gpu),_scene(scene),_acceleration(gpu,stream,scene,geometry),
               _lighting(scene,_acceleration),_reflection_geometry(scene,_acceleration),_probe_origin(probe_origin)
         {
+            if(const char *v=std::getenv("LUILLUMINATION_SPLIT_REFLECTIONS"))_fuse_moving=*v!='1';
+            if(const char *v=std::getenv("LUILLUMINATION_TRACE_GROUP")){
+                const auto n=std::strtoul(v,nullptr,10);
+                if(n==32u||n==64u||n==128u||n==256u)_trace_group_y=U(n/8u);
+            }
             for(auto &hits:_reflection_hits)hits=gpu.create_image<U>(lcompute::PixelStorage::INT2,resolution);
             // Bound transient memory on unified-memory devices. Higher resolutions
             // keep their original full-resolution reconstruction, with no quality change.
             const size_t surface_records=size_t(resolution.x)*resolution.y*3u;
             constexpr size_t surface_budget=64u*1024u*1024u;
-            _cache_primary_surface=surface_records<=surface_budget/sizeof(luisa::float4);
+            _cache_primary_surface=!_fuse_moving&&surface_records<=surface_budget/sizeof(luisa::float4);
             if(_cache_primary_surface)
                 _primary_surface_cache=gpu.create_buffer<luisa::float4>(surface_records);
             if(_scene.texture_count){
@@ -1594,7 +1648,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             init_raster(resolution,geometry);
             _lighting.init(gpu,stream,_shadow_visibility,_sun_visibility);
             _reflection_geometry.init(gpu,_cube_visibility);
-            _raster=make_main();_trace_raster=make_trace();
+            _raster=make_main();
+            if(_fuse_moving)_moving_raster=make_moving();
+            else _trace_raster=make_trace();
+            std::fprintf(stderr,"[reflection motion] %s | %u threads per workgroup\n",
+                _fuse_moving?"fused exact trace + shade":"split trace + shade",8u*_trace_group_y);
         }
 
         Renderer(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,
@@ -1657,23 +1715,35 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             // Static geometry, fixed camera: the exact hit IDs and distances
             // do not depend on lighting, material colors or reflection weight.
+            const auto lights=_lighting.uniforms(settings);
             if(settings.reflectivity>0.f&&!_reflection_valid){
                 const auto &old=_hit_view?*_hit_view:view;
                 const float old_aspect=float(size.x)/float(size.y);
                 const U next=_hit_index^1u;
-                stream<<_trace_raster(_reflection_hits[_hit_index],_reflection_hits[next],
-                    view.position,view.forward,ray_right,ray_up,_probe_origin,
-                    _face,U(_reflection_history),old.position,old.forward,
-                    old.right/(old.tan_half_fov*old_aspect),old.up/old.tan_half_fov).dispatch(size);
+                const auto old_right=old.right/(old.tan_half_fov*old_aspect),old_up=old.up/old.tan_half_fov;
+                if(_fuse_moving)
+                    stream<<_moving_raster(output,_reflection_hits[_hit_index],_reflection_hits[next],
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,
+                        _face,U(_reflection_history),old.position,old.forward,old_right,old_up,
+                        settings.reflectivity,U(settings.model_materials),
+                        lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+                else
+                    stream<<_trace_raster(_reflection_hits[_hit_index],_reflection_hits[next],
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,
+                        _face,U(_reflection_history),old.position,old.forward,old_right,old_up).dispatch(size);
                 _hit_index=next;
                 _hit_view=view;
                 _reflection_valid=true;
                 _reflection_history=true;
+                if(_fuse_moving){
+                    _shaded_settings=settings;
+                    _shaded_output=&output;
+                    return true;
+                }
                 changed=true;
             }
             if(retain_output&&!changed&&_shaded_output==&output&&_shaded_settings&&*_shaded_settings==settings)
                 return false;
-            const auto lights=_lighting.uniforms(settings);
             stream<<_raster(output,_reflection_hits[_hit_index],view.position,view.forward,ray_right,ray_up,
                 settings.reflectivity,U(settings.model_materials),
                 lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
