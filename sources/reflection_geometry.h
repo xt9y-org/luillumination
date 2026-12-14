@@ -384,16 +384,20 @@ namespace research
                             Float4 pad=max(make_float4(1e-6f),(abs(lo)+abs(hi)+abs(origin[a]))*4e-7f);
                             lo-=pad;hi+=pad;
                             if_(parallel[a],[&]{
-                                if_(direction[a]==0.f,[&]{valid=valid&(make_float4(origin[a])>=lo)&(make_float4(origin[a])<=hi);});
+                                if_(direction[a]==0.f,[&]{
+                                    auto lower=make_float4(origin[a])>=lo;
+                                    auto upper=make_float4(origin[a])<=hi;
+                                    for(U j=0;j<4u;++j)valid[j]=valid[j]&lower[j]&upper[j];
+                                });
                             }).else_([&]{
                                 Float4 x=(lo-origin[a])*inverse[a],y=(hi-origin[a])*inverse[a];
                                 Float4 guard=max(abs(x),abs(y))*4e-7f;
                                 near_t=max(near_t,min(x,y)-guard);far_t=min(far_t,max(x,y)+guard);
                             });
                         }
-                        auto live=valid&(near_t<=far_t);
+                        auto interval=near_t<=far_t;
                         for(U j=0;j<4u;++j){
-                            refs[k*4u+j]=ref[j];distances[k*4u+j]=ite(live[j],near_t[j],1e30f);
+                            refs[k*4u+j]=ref[j];distances[k*4u+j]=ite(valid[j]&interval[j],near_t[j],1e30f);
                         }
                     }
                     // Push farthest first so the nearest pending child is
