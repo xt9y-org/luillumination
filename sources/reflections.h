@@ -829,7 +829,7 @@ namespace research::reflections
                 UInt kz=0u;
                 if_(abs(direction.y)>abs(direction.x),[&]{kz=1u;});
                 if_(abs(direction.z)>abs(direction[kz]),[&]{kz=2u;});
-                UInt kx=(kz+1u)%3u,ky=(kx+1u)%3u;
+                UInt kx=ite(kz==2u,0u,kz+1u),ky=ite(kz==0u,2u,kz-1u);
                 if_(direction[kz]<0.f,[&]{UInt q=kx;kx=ky;ky=q;});
                 Float sx=direction[kx]/direction[kz],sy=direction[ky]/direction[kz],sz=1.f/direction[kz];
                 auto project=[&](Float3 p){
@@ -865,11 +865,13 @@ namespace research::reflections
                 const U width=_acceleration.wide_width,stride=2u+3u*(width/4u);
                 loop([&]{
                     if_((group==INVALID)|overflow,[&]{break_();});
+                    UInt next=INVALID;
                     if_((group&SceneData::wide_leaf)!=0u,[&]{
                         UInt first=group&0x00ffffffu,count=(group>>24u)&127u;
                         for(auto i:dynamic_range(first,first+count))test(i);
                     }).else_([&]{
                         UInt address=group*stride;
+                        UInt child_count=0u;
                         auto b=_acceleration.wide_nodes->read(address);
                         auto d=_acceleration.wide_nodes->read(address+1u);
                         auto base=make_float3(as<float>(b.x),as<float>(b.y),as<float>(b.z));
@@ -899,28 +901,56 @@ namespace research::reflections
                             }
                             auto interval=near_t<=far_t;
                             for(U j=0;j<4u;++j){
-                                refs[k*4u+j]=ref[j];distances[k*4u+j]=ite(valid[j]&interval[j],near_t[j],1e30f);
+                                auto live=valid[j]&interval[j]&(near_t[j]<1e29f);
+                                refs[k*4u+j]=ref[j];
+                                distances[k*4u+j]=ite(live,near_t[j],1e30f);
+                                child_count+=ite(live,1u,0u);
+                                if_(live,[&]{next=ref[j];});
                             }
                         }
-                        // Push farthest first so the nearest pending child is
-                        // popped first. No distances need to be recomputed.
-                        for(auto k:dynamic_range(width)){
-                            UInt farthest=0u;Float distance=-1.f;
-                            for(U j=0;j<width;++j){
+                        // One live child needs neither sorting nor a stack
+                        // round trip. Multiple children use a fixed compare-
+                        // exchange network, rather than repeated linear scans.
+                        if_(child_count>1u,[&]{
+                            auto compare_exchange=[&](U i,U j){
+                                Float a=distances[i],b=distances[j];
+                                UInt left=refs[i],right=refs[j];
+                                Bool swap=a>b;
+                                distances[i]=ite(swap,b,a);distances[j]=ite(swap,a,b);
+                                refs[i]=ite(swap,right,left);refs[j]=ite(swap,left,right);
+                            };
+                            if(width==4u){
+                                compare_exchange(0u,1u);compare_exchange(2u,3u);
+                                compare_exchange(0u,2u);compare_exchange(1u,3u);
+                                compare_exchange(1u,2u);
+                            }else{
+                                constexpr U network[19][2]={
+                                    {0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7},
+                                    {0,1},{2,3},{4,5},{6,7},{2,4},{3,5},{1,4},{3,6},
+                                    {1,2},{3,4},{5,6}
+                                };
+                                for(const auto &pair:network)compare_exchange(pair[0],pair[1]);
+                            }
+                            // The nearest child is visited directly. Push only
+                            // the other live children in reverse distance order.
+                            next=refs[0u];
+                            for(U j=width-1u;j>0u;--j){
                                 Float t=distances[j];
-                                if_((t<1e29f)&(t>distance),[&]{distance=t;farthest=j;});
+                                if_((t<1e29f)&!overflow,[&]{
+                                    if_(sp<32u,[&]{
+                                        stack[sp]=refs[j];stack_near[sp]=t;sp+=1u;
+                                    }).else_([&]{overflow=true;});
+                                });
                             }
-                            if_(distance<0.f,[&]{break_();});
-                            if_(sp>=32u,[&]{overflow=true;break_();});
-                            stack[sp]=refs[farthest];stack_near[sp]=distance;sp+=1u;
-                            distances[farthest]=1e30f;
-                        }
+                        });
                     });
-                    group=INVALID;
-                    loop([&]{
-                        if_(sp==0u,[&]{break_();});
-                        sp-=1u;
-                        if_(stack_near[sp]<=best,[&]{group=stack[sp];break_();});
+                    group=next;
+                    if_(group==INVALID,[&]{
+                        loop([&]{
+                            if_(sp==0u,[&]{break_();});
+                            sp-=1u;
+                            if_(stack_near[sp]<=best,[&]{group=stack[sp];break_();});
+                        });
                     });
                 });
                 // Pathological overlap may overflow the short local stack.
