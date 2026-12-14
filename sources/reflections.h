@@ -28,7 +28,7 @@ namespace research::reflections
         float sun_strength=2.f,sun_azimuth=35.f,sun_elevation=65.f;
         float environment=.3f;
         // Reflection ray spacing only; primary visibility and lighting stay full resolution.
-        uint32_t motion_reflection_step=4u;
+        uint32_t motion_reflection_step=0u; // auto; 1, 2, 4, 8 select fixed modes
 
         bool operator==(const Settings &) const=default;
     };
@@ -50,9 +50,11 @@ namespace research::reflections
         changed|=ImGui::ColorEdit3("Sky color",s.sky_color.data());
         changed|=ImGui::SliderFloat("Environment radiance",&s.environment,0.f,4.f);
         changed|=ImGui::SliderFloat("Reflectivity",&s.reflectivity,0.f,1.f);
-        int motion=s.motion_reflection_step==1u?0:s.motion_reflection_step==2u?1:2;
-        if(ImGui::Combo("Moving reflections",&motion,"Exact full resolution\0Balanced 2x2\0Fast 4x4\0")){
-            s.motion_reflection_step=motion==0?1u:motion==1?2u:4u;
+        int motion=s.motion_reflection_step==0u?0:s.motion_reflection_step==1u?1:
+            s.motion_reflection_step==2u?2:s.motion_reflection_step==4u?3:4;
+        if(ImGui::Combo("Moving reflections",&motion,"Auto (60 FPS target)\0Exact full resolution\0Balanced 2x2\0Fast 4x4\0Maximum speed 8x8\0")){
+            static constexpr uint32_t steps[]={0u,1u,2u,4u,8u};
+            s.motion_reflection_step=steps[motion];
             changed=true;
         }
         if(ImGui::IsItemHovered())ImGui::SetTooltip("Only while moving. Exact full-resolution reflections resume after settling.");
@@ -1110,6 +1112,34 @@ namespace research::reflections
         U _refine_row=0u;
         static constexpr auto MOTION_QUIET=std::chrono::milliseconds(160);
         std::chrono::steady_clock::time_point _last_motion=std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point _last_render{};
+        bool _last_frame_moving=false;
+        float _moving_ms=0.f;
+        U _adaptive_step=4u,_slow_frames=0u,_fast_frames=0u;
+        U _submitted_triangles=0u,_submitted_spans=0u;
+
+        // Only consecutive moving frames influence the controller. The much
+        // cheaper cached stationary frames must never inflate its FPS estimate.
+        void update_motion_rate(bool moving,bool automatic,std::chrono::steady_clock::time_point now)
+        {
+            if(moving&&_last_frame_moving&&_last_render.time_since_epoch().count()){
+                const float dt=std::clamp(std::chrono::duration<float,std::milli>(now-_last_render).count(),.01f,250.f);
+                _moving_ms=_moving_ms>0.f?_moving_ms*.85f+dt*.15f:dt;
+                if(automatic){
+                    if(_moving_ms>18.5f){++_slow_frames;_fast_frames=0u;}
+                    else if(_moving_ms<11.5f){++_fast_frames;_slow_frames=0u;}
+                    else {_slow_frames=0u;_fast_frames=0u;}
+                    if(_slow_frames>=6u&&_adaptive_step<8u){
+                        _adaptive_step*=2u;_slow_frames=0u;_fast_frames=0u;
+                    }else if(_fast_frames>=24u&&_adaptive_step>2u){
+                        _adaptive_step/=2u;_slow_frames=0u;_fast_frames=0u;
+                    }
+                }
+            }else if(moving){
+                _moving_ms=0.f;_slow_frames=0u;_fast_frames=0u;
+            }
+            _last_render=now;_last_frame_moving=moving;
+        }
         bool _fuse_moving=true;
         U _trace_group_y=8u;
         std::array<HitImage,2> _reflection_hits;
@@ -1533,11 +1563,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 }
                 spans.resize(write+1u);
             }
+            _submitted_triangles=0u;_submitted_spans=U(spans.size());
             draws.reserve(spans.size()+1u);
             draws.emplace_back(luisa::span<VertexBufferView const>{},3u,1u,0u);
-            for(const auto &span:spans)
+            for(const auto &span:spans){
+                _submitted_triangles+=span.end-span.first;
                 draws.emplace_back(luisa::span<VertexBufferView const>{},
                     (span.end-span.first)*3u,1u,0u,int(span.first*3u+3u));
+            }
         }
 
         void draw(lcompute::Stream &stream, lcompute::Image<uint32_t> &visibility,
@@ -1768,7 +1801,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         auto base=floor(pos),frac=pos-base;
                         Float depth=dot(p-eye,forward);
                         Float3 sum=make_float3(0.f);Float total=0.f;
-                        for(U k=0u;k<4u;++k){
+                        if_(step>=8u,[&]{
+                            auto nearest=min(xy/step,grid-1u);
+                            auto m=meta.read(nearest);
+                            if_(m.y==id,[&]{
+                                auto sample=color.read(nearest);
+                                if_(sample.w>0.f,[&]{sum=sample.xyz();total=1.f;});
+                            });
+                        });
+                        if_(total==0.f,[&]{for(U k=0u;k<4u;++k){
                             Int x=cast<int>(base.x)+int(k&1u),y=cast<int>(base.y)+int(k>>1u);
                             auto c=make_uint2(cast<U>(clamp(x,0,cast<int>(grid.x)-1)),
                                 cast<U>(clamp(y,0,cast<int>(grid.y)-1)));
@@ -1792,7 +1833,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                                     });
                                 });
                             });
-                        }
+                        }});
                         Float3 result=sky;
                         if_(total>1e-6f,[&]{result=sum/total;}).else_([&]{
                             // A disoccluded thin surface may have no matching
@@ -1879,8 +1920,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             std::snprintf(label,sizeof(label),"Cubemap: %u/6 faces%s",_face,
                 _face<6u?(settings.reflectivity>0.f&&!_bake_deferred?" queued":" (paused)"):" queued");
             ImGui::ProgressBar(float(_face)/6.f,ImVec2(-1.f,0.f),label);
+            if(_moving_ms>0.f)ImGui::Text("Moving frame interval: %.2f ms (%.1f FPS)",_moving_ms,1000.f/_moving_ms);
+            ImGui::Text("Primary raster: %u triangles / %u spans",_submitted_triangles,_submitted_spans);
             if(_preview_active){
-                ImGui::Text("Moving reflections: %ux%u ray spacing",_preview_step,_preview_step);
+                const auto size=_primary_visibility.size();
+                const U rays=((size.x+_preview_step-1u)/_preview_step)*((size.y+_preview_step-1u)/_preview_step);
+                ImGui::Text("Moving reflections: %ux%u | <= %u rays",_preview_step,_preview_step,rays);
                 if(_refine_row){
                     const auto h=_primary_visibility.size().y;
                     ImGui::ProgressBar(float(_refine_row)/float(h),ImVec2(-1.f,0.f),"Restoring exact reflections");
@@ -1915,7 +1960,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(moving){_last_motion=now;_refine_row=0u;}
             _still_frames=moving?0u:std::min(_still_frames+1u,3u);
             const bool settled=_still_frames>=3u&&now-_last_motion>=MOTION_QUIET;
-            const U step=settings.motion_reflection_step>=4u?4u:settings.motion_reflection_step>=2u?2u:1u;
+            update_motion_rate(moving,settings.motion_reflection_step==0u,now);
+            const U step=settings.motion_reflection_step==0u?_adaptive_step:
+                settings.motion_reflection_step>=8u?8u:settings.motion_reflection_step>=4u?4u:
+                settings.motion_reflection_step>=2u?2u:1u;
             const bool preview=settings.reflectivity>0.f&&step>1u&&!settled;
             // Never queue a heavy bake in the same frame as an exact strip.
             const bool allow_bake=settled&&!(settings.reflectivity>0.f&&!_reflection_valid);
