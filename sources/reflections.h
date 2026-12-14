@@ -364,12 +364,12 @@ namespace research::reflections
             using U=uint32_t;
             const GpuScene &_scene;
             const SceneData &_acceleration;
-            lcompute::Buffer<float> _depth,_sun_depth;
+            lcompute::Buffer<float> _depth;
+            const lcompute::Image<U> *_sun_raster=nullptr;
             lcompute::Buffer<F4> _params,_settings;
             lcompute::Buffer<luisa::float2> _sky;
             lcompute::Buffer<U> _valid;
             lcompute::Shader1D<U> _copy;
-            lcompute::Shader1D<> _copy_sun;
             lcompute::Shader1D<U,U> _mark;
             lcompute::Shader1D<F4,F4,F4,F4,F4> _set;
             lcompute::Shader1D<U> _bake_sky;
@@ -429,7 +429,8 @@ namespace research::reflections
                     // border texel when the receiver is outside the shadow view.
                     Float visible=1.f;
                     if_((x>=0)&(y>=0)&(x<int(SUN_SIDE))&(y<int(SUN_SIDE)),[&]{
-                        Float stored=_sun_depth->read(cast<U>(y)*SUN_SIDE+cast<U>(x));
+                        auto q=(*_sun_raster)->read(make_uint2(cast<U>(x),cast<U>(y)));
+                        Float stored=ite(q.x!=0xffffffffu,as<float>(q.y),1e30f);
                         visible=ite(depth+dot(delta,slopes)<=stored+bias()*3.f,1.f,0.f);
                     });
                     value+=visible*w;weights+=w;
@@ -499,7 +500,7 @@ namespace research::reflections
 
 
         public:
-            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u,SKY_BATCH=512u;
+            static constexpr U SIDE=512u,SUN_SIDE=2048u,SKY_SPP=64u,SKY_BATCH=512u,SKY_MOVING_BATCH=64u;
             DirectLighting(const GpuScene &scene,const SceneData &acceleration):_scene(scene),_acceleration(acceleration){}
             static F3 face_axis(U face,U axis)
             {
@@ -515,7 +516,7 @@ namespace research::reflections
             {
                 using namespace lcompute;
                 _depth=gpu.create_buffer<float>(std::max(size_t(1),size_t(_acceleration.direct_count)*6u*SIDE*SIDE));
-                _sun_depth=gpu.create_buffer<float>(SUN_SIDE*SUN_SIDE);
+                _sun_raster=&sun_raster;
                 _valid=gpu.create_buffer<U>(3u);
                 _sky=gpu.create_buffer<luisa::float2>(std::max(_acceleration.sky_count,1u));
                 _sky_ray_results=gpu.create_buffer<float>(SKY_BATCH*2u*SKY_SPP);
@@ -543,11 +544,6 @@ namespace research::reflections
                             z=as<float>(q.y)*sqrt(1.f+u*u+v*v);
                         });
                         _depth->write(map*SIDE*SIDE+i,z);
-                    });
-                    _copy_sun=gpu.compile<1>([&,sun_raster=&sun_raster]{
-                        UInt i=dispatch_id().x;
-                        auto q=(*sun_raster)->read(make_uint2(i%SUN_SIDE,i/SUN_SIDE));
-                        _sun_depth->write(i,ite(q.x!=0xffffffffu,as<float>(q.y),1e30f));
                     });
                 }
                 // Cosine-weighted hemisphere visibility. The same escape test as
@@ -585,7 +581,7 @@ namespace research::reflections
             }
 
             template<typename Draw>
-            bool update(lcompute::Stream &stream,const Settings &settings,Draw draw,bool bake=true)
+            bool update(lcompute::Stream &stream,const Settings &settings,Draw draw,bool bake,bool moving)
             {
                 bool changed=false;
                 _need_sun=settings.sun_enabled&&settings.sun_strength>0.f;
@@ -620,7 +616,6 @@ namespace research::reflections
                 if(_need_sun&&!_sun_ready){
                     auto eye=center()-_sun_f*(2.f*radius());
                     draw(eye,_sun_f,_sun_r,_sun_u,radius(),4.f*radius(),true);
-                    stream<<_copy_sun().dispatch(SUN_SIDE*SUN_SIDE);
                     _sun_ready=true;
                     stream<<_mark(0u,1u).dispatch(1u);
                     return true;
@@ -637,7 +632,7 @@ namespace research::reflections
                     return changed;
                 }
                 if(_need_sky&&_sky_next<_acceleration.sky_count){
-                    U count=std::min(SKY_BATCH,_acceleration.sky_count-_sky_next);
+                    U count=std::min(moving?SKY_MOVING_BATCH:SKY_BATCH,_acceleration.sky_count-_sky_next);
                     stream<<_bake_sky(_sky_next).dispatch(count*2u*SKY_SPP)
                         <<_reduce_sky(_sky_next).dispatch(count);
                     _sky_next+=count;
@@ -1269,6 +1264,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const auto size=output.size(),allocated=_primary_visibility.size();
             if(size.x!=allocated.x||size.y!=allocated.y)
                 throw std::runtime_error("Reflection output must match renderer resolution");
+            const bool moving=!_visibility_view||!same_view(*_visibility_view,view);
             const bool capture_pending=_face<6u&&settings.reflectivity>0.f;
             const bool capture_now=capture_pending&&_capture_turn;
             if(capture_pending)_capture_turn=!_capture_turn;
@@ -1277,12 +1273,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto &depth=sun?_sun_depth:_shadow_depth;
                 U side=sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream,visibility,depth,eye,f,r,u,extent,.0001f,side,side,ortho);
-            },!capture_now);
+            },!capture_now,moving);
             if(capture_now){
                 raster_capture(stream,_probe_origin,_face);
                 ++_face;
             }
-            if(!_visibility_view||!same_view(*_visibility_view,view)){
+            if(moving){
                 draw(stream,_primary_visibility,_primary_depth,view.position,view.forward,view.right,view.up,
                     view.tan_half_fov,.0001f,size.x,size.y);
                 _visibility_view=view;
