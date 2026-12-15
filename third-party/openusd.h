@@ -397,22 +397,18 @@ namespace openusd
                 UsdShadeAttributeType sourceType;
                 if (diffuse && diffuse.GetConnectedSource(&source, &output, &sourceType))
                 {
-                    for (int hop = 0; hop < 8; ++hop)
+                    UsdShadeShader texture;
+                    UsdShadeInput fileInput;
+                    for (int hop=0; hop<=8; ++hop)
                     {
-                        UsdShadeShader texture(source.GetPrim());
-                        if (texture && (texture.GetInput(TfToken("file")) ||
-                            texture.GetInput(TfToken("filename")))) break;
-                        auto port = source.GetOutput(output);
-                        UsdShadeConnectableAPI next;
-                        TfToken nextOutput;
-                        UsdShadeAttributeType nextType;
-                        if (!port || !port.GetConnectedSource(&next, &nextOutput, &nextType)) break;
-                        source = next; output = nextOutput; sourceType = nextType;
+                        texture=UsdShadeShader(source.GetPrim());
+                        fileInput=texture.GetInput(TfToken("file"));
+                        if (!fileInput) fileInput=texture.GetInput(TfToken("filename"));
+                        if (fileInput || hop==8) break;
+                        auto port=source.GetOutput(output);
+                        if (!port || !port.GetConnectedSource(&source,&output,&sourceType)) break;
                     }
-                    UsdShadeShader texture(source.GetPrim());
                     SdfAssetPath file;
-                    auto fileInput = texture.GetInput(TfToken("file"));
-                    if (!fileInput) fileInput = texture.GetInput(TfToken("filename"));
                     if (fileInput && fileInput.Get(&file))
                     {
                         imported.albedo_path = file.GetResolvedPath();
