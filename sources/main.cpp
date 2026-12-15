@@ -595,7 +595,6 @@ namespace init
         config = nanite_default_config();
         config.width = RESOLUTION.x;
         config.height = RESOLUTION.y;
-        config.page_pool_mib = 64;
         config.lod_pixels = ::renderer::LOD;
 
         auto scene = ::renderer::SCENE->get();
@@ -611,22 +610,29 @@ namespace init
 
         SHADERS[1] = shader("Nanite | Cluster visibility", [&](lcompute::ImageFloat image) {
             auto xy = lcompute::dispatch_id().xy();
-            lcompute::UInt id = ids->read(xy.y * buffers.width + xy.x);
+            lcompute::UInt pixel = xy.y * buffers.width + xy.x;
+            lcompute::UInt id = ids->read(pixel);
             lcompute::Float3 rgb = lcompute::make_float3(.025f);
 
             lcompute::if_(id != NANITE_INVALID_ID, [&] {
-                auto cluster = clusters->read(id / NANITE_CLUSTER_TRIANGLES);
-                lcompute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
+                lcompute::UInt index = id / NANITE_CLUSTER_TRIANGLES;
 
-                hash ^= hash >> 16u;
-                hash *= 0x7feb352du;
-                hash ^= hash >> 15u;
+                lcompute::if_(index < buffers.cluster_capacity, [&] {
+                    auto cluster = clusters->read(index);
+                    lcompute::UInt hash = cluster.x * 0x9e3779b9u + cluster.y + 1u;
 
-                rgb = lcompute::make_float3(
-                    lcompute::cast<float>(hash & 255u),
-                    lcompute::cast<float>((hash >> 8u) & 255u),
-                    lcompute::cast<float>((hash >> 16u) & 255u)
-                ) / 255.f * .8f + .2f;
+                    hash ^= hash >> 16u;
+                    hash *= 0x7feb352du;
+                    hash ^= hash >> 15u;
+                    hash *= 0x846ca68bu;
+                    hash ^= hash >> 16u;
+
+                    rgb = lcompute::make_float3(
+                        lcompute::cast<float>(hash & 255u),
+                        lcompute::cast<float>((hash >> 8u) & 255u),
+                        lcompute::cast<float>((hash >> 16u) & 255u)
+                    ) / 255.f * .8f + .2f;
+                });
             });
 
             image.write(xy, lcompute::make_float4(rgb, 1.f));
@@ -664,9 +670,6 @@ namespace renderer
                 model::check(nanite_render(init::NANITE->renderer, &view));
                 init::STREAM << shader.dispatch();
                 image(shader);
-
-                if (FRAME % 4u == 0u)
-                    model::check(nanite_service(init::NANITE->renderer));
             }
             else ImGui::TextWrapped("%s", NANITE_ERROR.c_str());
         }
