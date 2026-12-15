@@ -46,6 +46,12 @@ void build(C_Build *b)
         "luisa-core", "luisa-tile", "luisa-osl", "luisa-coro", "luisa-gui"
     };
 
+    const char *usd_libs[] = {
+        "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
+        "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
+        "usd_tf", "usd_trace", "usd_work", "usd_ts", "usd_arch"
+    };
+
 #ifdef _WIN32
     c_define(app, "LUISA_PLATFORM_WINDOWS=1");
     c_define(app, "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR");
@@ -61,11 +67,6 @@ void build(C_Build *b)
         snprintf(path, sizeof(path), "build/luisa-sdk/lib/%s.lib", libs[i]);
         c_link_flag(app, path);
     }
-    const char *usd_libs[] = {
-        "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
-        "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
-        "usd_tf", "usd_trace", "usd_work", "usd_ts", "usd_arch"
-    };
     for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
     {
         char path[160];
@@ -93,11 +94,6 @@ void build(C_Build *b)
     }
     c_link_flag(app, "-Lbuild/openusd-sdk/lib");
     c_link_flag(app, "-Lbuild/openusd-deps/lib");
-    const char *usd_libs[] = {
-        "usd_usdShade", "usd_usdGeom", "usd_usd", "usd_sdf", "usd_pcp",
-        "usd_kind", "usd_ar", "usd_plug", "usd_js", "usd_gf", "usd_vt",
-        "usd_tf", "usd_trace", "usd_work", "usd_ts", "usd_arch"
-    };
     for (size_t i = 0; i < sizeof(usd_libs) / sizeof(*usd_libs); ++i)
     {
         char flag[160];
