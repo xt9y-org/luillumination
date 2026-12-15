@@ -40,24 +40,11 @@ namespace model
         {
             if (_nanite) return;
 
-            float spatial_chunk_size = 2.0f;
-            if (const char *value = std::getenv(
-                    "NANITE_DEBUG_SPATIAL_CHUNK_SIZE")) {
-                char *end = nullptr;
-                spatial_chunk_size = std::strtof(value, &end);
-                if (end == value || *end != '\0' ||
-                    !std::isfinite(spatial_chunk_size) ||
-                    spatial_chunk_size <= 0.0f)
-                    throw std::runtime_error(
-                        "NANITE_DEBUG_SPATIAL_CHUNK_SIZE must be a finite positive number");
-            }
-
-            NaniteScene built(nanite_scene_create(), nanite_scene_destroy);
+            NaniteScene built(nanite_scene_create_resident(), nanite_scene_destroy);
             check(bool(built));
 
             std::vector<uint32_t> meshIds;
             std::vector<uint32_t> assemblyIds;
-            uint64_t streamed_instances = 0u;
             openusd::stream_scene_hierarchical(_path.c_str(),
                 [&](uint32_t source_id, scene::Mesh &&source,
                     const scene::Material &material) {
@@ -83,15 +70,8 @@ namespace model
                 if (source_mesh_id >= meshIds.size())
                     throw std::runtime_error(
                         "USD importer produced an invalid streamed mesh reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_instance(
-                    built.get(), meshIds[source_mesh_id], transform,
-                    spatial_chunk_size));
-                ++streamed_instances;
+                check(nanite_add_resident_instance(
+                    built.get(), meshIds[source_mesh_id], m.data()));
             }, [&](uint32_t assembly_id,
                    std::vector<openusd::AssemblyPart> &&source_parts) {
                 if (assembly_id != assemblyIds.size())
@@ -116,19 +96,10 @@ namespace model
                 if (source_assembly_id >= assemblyIds.size())
                     throw std::runtime_error(
                         "USD importer produced an invalid assembly reference");
-                const float transform[16] = {
-                    m[0], m[4], m[8], 0.f,
-                    m[1], m[5], m[9], 0.f,
-                    m[2], m[6], m[10], 0.f,
-                    m[3], m[7], m[11], 1.f};
-                check(nanite_add_spatial_assembly_instance(
-                    built.get(), assemblyIds[source_assembly_id],
-                    transform, spatial_chunk_size));
-                ++streamed_instances;
+                check(nanite_add_resident_assembly_instance(
+                    built.get(), assemblyIds[source_assembly_id], m.data()));
             });
-            if (meshIds.empty() || streamed_instances == 0u)
-                throw std::runtime_error(
-                    "USD scene contains no supported mesh instances");
+            check(nanite_prepare_scene(built.get()));
             _nanite = std::move(built);
             _path.clear();
         }
