@@ -21,12 +21,12 @@ namespace research::reflections
 {
     // Public API: no experiment history, reference image or application state.
     struct Settings {
-        bool model_materials=false;
-        float reflectivity=.673f;
+        bool model_materials=true;
+        float reflectivity=.009f;
         bool sun_enabled=true,sky_enabled=true;
         std::array<float,3> sun_color{1.f,1.f,1.f},sky_color{1.f,1.f,1.f};
         float sun_strength=2.f,sun_azimuth=35.f,sun_elevation=65.f;
-        float environment=.3f;
+        float environment=.284f;
 
         bool operator==(const Settings &) const=default;
     };
