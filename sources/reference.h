@@ -190,8 +190,8 @@ namespace research
                 }
                 indices.push_back(luisa::make_uint2(packed_indices,triangle.mesh_id));
                 normals.insert(normals.end(),triangle.normals.begin(),triangle.normals.end());
-                t.push_back(pack(triangle.color, triangle.metallic));
-                t.push_back(pack(triangle.emission, triangle.roughness));
+                t.push_back(pack(triangle.color));
+                t.push_back(pack(triangle.emission));
                 if (texture_count)
                 {
                     uint32_t tex = triangle.material_id < material_textures.size() ?
@@ -313,19 +313,16 @@ namespace research
                         auto iy=(k&2u)?y1:y0;
                         UInt packed = scene.texture_pixels->read(desc.x + iy * desc.y + ix);
                         auto red=packed&255u,green=(packed>>8u)&255u,blue=(packed>>16u)&255u;
-                        Float3 tex=make_float3(0.f);
+                        Float3 tex=make_float3(cast<float>(red),cast<float>(green),cast<float>(blue))/255.f;
                         if_(desc.w!=0u,[&]{
                             if(srgb_lut){
                                 tex=make_float3((*srgb_lut)->read(red),(*srgb_lut)->read(green),(*srgb_lut)->read(blue));
                             }else{
-                                tex=make_float3(cast<float>(red),cast<float>(green),cast<float>(blue))/255.f;
                                 for(uint32_t channel=0;channel<3u;++channel){
                                     Float v=tex[channel];
                                     tex[channel]=ite(v<=.04045f,v/12.92f,pow((v+.055f)/1.055f,2.4f));
                                 }
                             }
-                        }).else_([&]{
-                            tex=make_float3(cast<float>(red),cast<float>(green),cast<float>(blue))/255.f;
                         });
                         Float w = (k & 1u ? frac.x : 1.f - frac.x) * (k & 2u ? frac.y : 1.f - frac.y);
                         rgb += tex * w;
