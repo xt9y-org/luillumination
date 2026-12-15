@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <vector>
 #include <bit>
-#include <cstdlib>
 #include <cstdio>
 #include <unordered_map>
 #include <cmath>
@@ -111,12 +110,6 @@ namespace research::reflections
                 return cast<float>(bits) * 2.3283064365386963e-10f;
             }
 
-            static Float3 fresnel(Float3 f0,Float cosine)
-            {
-                Float x=1.f-clamp(cosine,0.f,1.f),x2=x*x;
-                return f0+(1.f-f0)*(x2*x2*x);
-            }
-
             struct Surface {
                 Float3 normal,geometric;
                 Float u,v,area2;
@@ -161,9 +154,8 @@ namespace research::reflections
         // CPU triangles used to upload GpuScene; no duplicated triangle buffers.
         struct SceneData {
             lcompute::Buffer<luisa::uint4> wide_nodes;
-            uint32_t wide_count=0u,wide_width=8u;
+            static constexpr uint32_t wide_width=8u;
             static constexpr uint32_t wide_invalid=0xffffffffu,wide_leaf=0x80000000u;
-            size_t bytes{};
             float extent{};
             // Fixed power-stratified quadrature of the original emissive triangles.
             // RGB flux includes the inverse triangle probability and sample count.
@@ -255,19 +247,16 @@ namespace research::reflections
                 sky_points=gpu.create_buffer<luisa::float4>(points.size());
                 stream<<sky_receivers.copy_from(receivers.data())<<sky_indices.copy_from(indices.data())
                     <<sky_points.copy_from(points.data())<<lcompute::synchronize();
-                bytes+=receivers.size()*sizeof(receivers[0])+indices.size()*sizeof(indices[0])+points.size()*sizeof(points[0]);
                 std::fprintf(stderr,"[sky] %u surface samples | spacing %.3f | %zu lattice references\n",
                     sky_count,spacing,indices.size());
             }
 
-            // Collapse the SAH tree into quantized BVH4 or BVH8 groups.
+            // Collapse the SAH tree into quantized BVH8 groups.
             // Triangle IDs are unchanged: raster, reference and probes share them.
             void build_wide(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
             {
                 using U=uint32_t;
-                if(const char *v=std::getenv("LUILLUMINATION_BVH_WIDTH"))
-                    wide_width=(*v=='4')?4u:8u;
-                U stride=2u+3u*(wide_width/4u);
+                constexpr U stride=2u+3u*(wide_width/4u);
                 std::vector<luisa::uint4> words;
                 auto bits=[](float v){return std::bit_cast<U>(v);};
                 auto area=[](const Node &n){
@@ -320,12 +309,10 @@ namespace research::reflections
                     return group;
                 };
                 emit(emit,0u);
-                wide_count=U(words.size()/stride);
                 wide_nodes=gpu.create_buffer<luisa::uint4>(words.size());
                 stream<<wide_nodes.copy_from(words.data())<<lcompute::synchronize();
-                bytes+=words.size()*sizeof(words[0]);
                 std::fprintf(stderr,"[reflection BVH%u] %u groups | %.2f MiB quantized bounds\n",
-                    wide_width,wide_count,double(words.size()*sizeof(words[0]))/1048576.);
+                    wide_width,U(words.size()/stride),double(words.size()*sizeof(words[0]))/1048576.);
             }
 
             void build_direct(const Geometry &geometry)
@@ -953,7 +940,7 @@ namespace research::reflections
                 std::array<UInt,8> refs;
                 std::array<Float,8> distances;
                 UInt sp=0u,group=0u;
-                const U width=_acceleration.wide_width,stride=2u+3u*(width/4u);
+                constexpr U width=SceneData::wide_width,stride=2u+3u*(width/4u);
                 loop([&]{
                     if_(group==INVALID,[&]{break_();});
                     UInt next=INVALID;
@@ -1032,18 +1019,12 @@ namespace research::reflections
                                 distances[i]=ite(swap,b,a);distances[j]=ite(swap,a,b);
                                 refs[i]=ite(swap,right,left);refs[j]=ite(swap,left,right);
                             };
-                            if(width==4u){
-                                compare_exchange(0u,1u);compare_exchange(2u,3u);
-                                compare_exchange(0u,2u);compare_exchange(1u,3u);
-                                compare_exchange(1u,2u);
-                            }else{
-                                constexpr U network[19][2]={
-                                    {0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7},
-                                    {0,1},{2,3},{4,5},{6,7},{2,4},{3,5},{1,4},{3,6},
-                                    {1,2},{3,4},{5,6}
-                                };
-                                for(const auto &pair:network)compare_exchange(pair[0],pair[1]);
-                            }
+                            constexpr U network[19][2]={
+                                {0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7},
+                                {0,1},{2,3},{4,5},{6,7},{2,4},{3,5},{1,4},{3,6},
+                                {1,2},{3,4},{5,6}
+                            };
+                            for(const auto &pair:network)compare_exchange(pair[0],pair[1]);
                             // The nearest child is visited directly. Push only
                             // the other live children in reverse distance order.
                             next=refs[0u];
@@ -1080,7 +1061,7 @@ namespace research::reflections
         using Image=lcompute::Image<float>;
         using HitImage=lcompute::Image<U>;
         using MainShader=lcompute::Shader2D<Image,HitImage,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
-        using TraceShader=lcompute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3,U>;
+        using TraceShader=lcompute::Shader2D<HitImage,HitImage,F3,F3,F3,F3,F3,U,U>;
         using RepairShader=lcompute::Shader2D<Image,HitImage,F3,F3,F3,F3,F3,U,float,U,F3,F3,F3,F3,F3,U>;
         using PreviewTrace=lcompute::Shader2D<Image,HitImage,HitImage,F3,F3,F3,F3,F3,U,U,F3,F3,F3,F3,U,F3,F3,F3,F3,F3,U>;
         using PreviewResolve=lcompute::Shader2D<Image,Image,HitImage,F3,F3,F3,F3,float,U,F3,F3,F3,F3,F3,U>;
@@ -1140,7 +1121,6 @@ namespace research::reflections
         std::vector<uint8_t> _raster_merge;
         std::optional<View> _visibility_view;
         bool _reflection_valid=false;
-        bool _reflection_history=false;
         bool _capture_turn=false;
         bool _bake_deferred=false;
         std::optional<Settings> _shaded_settings;
@@ -1294,10 +1274,10 @@ namespace research::reflections
                         auto old_xy=make_uint2(cast<U>(uv.x*cast<float>(size.x)),
                             cast<U>(uv.y*cast<float>(size.y)));
                         old_xy=min(old_xy,size-1u);
-                        previous=previous_hits.read(old_xy/history).x;
+                        previous=previous_hits.read(old_xy/STEP).x;
                     });
                 });
-                if_(previous==INVALID,[&]{previous=previous_hits.read(xy/history).x;});
+                if_(previous==INVALID,[&]{previous=previous_hits.read(xy/STEP).x;});
             });
             return previous;
         }
@@ -1330,14 +1310,13 @@ namespace research::reflections
             const auto full=_primary_visibility.size();
             return _gpu.compile<2>([&,full](ImageUInt previous_hits,ImageUInt current_hits,
                 Float3 eye,Float3 forward,Float3 right,Float3 up,Float3 probe,
-                UInt ready,UInt history,Float3 old_eye,Float3 old_forward,Float3 old_right,Float3 old_up,UInt row_offset){
+                UInt ready,UInt row_offset){
                 set_block_size(8u,TRACE_GROUP_Y);
                 auto xy=dispatch_id().xy()+make_uint2(0u,row_offset);
                 auto size=make_uint2(full.x,full.y);
                 UInt hit=INVALID;Float dist=1e30f;
                 primary_reflection(xy,size,eye,forward,right,up,[&](UInt2 q,Float3 p,Float3 gn,Float3 l,Float eps,const detail::probes::Surface &){
-                    auto result=trace_sample(q.x,p,p+gn*eps,l,probe,ready,
-                        reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up));
+                    auto result=trace_sample(q.x,p,p+gn*eps,l,probe,ready,previous_hits.read(xy/STEP).x);
                     dist=result.first;hit=result.second;
                 });
                 current_hits.write(xy,make_uint4(hit,as<U>(dist),0u,0u));
@@ -1799,10 +1778,6 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _preview_resolve=make_preview_resolve();
         }
 
-        Renderer(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,
-            const Geometry &geometry,luisa::uint2 resolution)
-            : Renderer(gpu,stream,scene,geometry,resolution,(scene.scene_min+scene.scene_max)*.5f){}
-
         bool preview_active() const noexcept{return _preview_active;}
 
         // CPU submission counters: never stall the graphics stream for UI readback.
@@ -1903,24 +1878,22 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     const auto old=_hit_view.value_or(view);
                     const auto old_right=old.right/(old.tan_half_fov*float(size.x)/float(size.y));
                     const auto old_up=old.up/old.tan_half_fov;
-                    auto &history_image=_preview_active?_preview_hits[_preview_index]:_reflection_hits;
-                    const U history=_reflection_history?(_preview_active?STEP:1u):0u;
+                    auto &history_image=_preview_hits[_preview_index];
                     const U next=_preview_index^1u;
                     stream<<_preview_trace(_preview_color,history_image,_preview_hits[next],
-                        view.position,view.forward,ray_right,ray_up,_probe_origin,_face,history,
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,_face,U(_hit_view.has_value()),
                         old.position,old.forward,old_right,old_up,U(settings.model_materials),
                         lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(_preview_color.size());
                     _preview_index=next;_hit_view=view;
-                    _preview_active=true;_reflection_history=true;
+                    _preview_active=true;
                     resolve_preview();
                     return published();
                 }
                 if(settled&&background_ready&&_refine_row<size.y){
                     const U rows=std::min(std::max(1u,size.y/32u),size.y-_refine_row);
                     stream<<_trace_raster(_preview_hits[_preview_index],_reflection_hits,
-                        view.position,view.forward,ray_right,ray_up,_probe_origin,_face,STEP,
-                        view.position,view.forward,view.right/(view.tan_half_fov*float(size.x)/float(size.y)),
-                        view.up/view.tan_half_fov,_refine_row).dispatch(luisa::make_uint2(size.x,rows));
+                        view.position,view.forward,ray_right,ray_up,_probe_origin,_face,_refine_row)
+                        .dispatch(luisa::make_uint2(size.x,rows));
                     stream<<_background_done.signal();
                     _background_inflight=true;_refine_row+=rows;
                 }
@@ -1933,7 +1906,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 changed=true;
             }
             if(settings.reflectivity<=0.f&&_preview_active){
-                _preview_active=false;_reflection_history=false;_refine_row=0u;
+                _preview_active=false;_refine_row=0u;
             }
             if(retain_output&&!changed&&!refresh)return false;
             stream<<_raster(output,_reflection_hits,view.position,view.forward,ray_right,ray_up,
