@@ -21,6 +21,23 @@ namespace research
 {
     namespace lcompute = luisa::compute;
 
+    // Both renderers sample the same area- and luminance-weighted emitters.
+    static std::vector<float> emitter_cdf(const Geometry &geometry)
+    {
+        std::vector<float> cdf;
+        cdf.reserve(geometry.lights.size());
+        double sum=0.;
+        for(auto id:geometry.lights){
+            const auto &t=geometry.triangles[id];
+            auto n=cross(sub(t.b,t.a),sub(t.c,t.a));
+            sum+=.5*std::sqrt(double(dot(n,n)))*
+                double(.2126f*t.emission[0]+.7152f*t.emission[1]+.0722f*t.emission[2]);
+            cdf.push_back(float(sum));
+        }
+        if(sum>0.){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
+        return cdf;
+    }
+
     struct GpuScene {
         lcompute::Buffer<luisa::float4> positions,triangle_attributes,bounds;
         lcompute::Buffer<luisa::uint2> triangle_indices;
@@ -202,16 +219,7 @@ namespace research
             light_count = static_cast<uint32_t>(geometry.lights.size());
 
             auto light_ids = geometry.lights;
-            std::vector<float> cdf;
-            double sum=0.0;
-            for(uint32_t id: light_ids){
-                const auto &t=geometry.triangles[id];
-                auto n=cross(sub(t.b,t.a),sub(t.c,t.a));
-                double area=.5*std::sqrt(double(dot(n,n)));
-                sum+=area*double(.2126f*t.emission[0]+.7152f*t.emission[1]+.0722f*t.emission[2]);
-                cdf.push_back(float(sum));
-            }
-            if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
+            auto cdf=emitter_cdf(geometry);
             if(cdf.empty())cdf.push_back(1.f);
             if (light_ids.empty()) light_ids.push_back(0);
 
