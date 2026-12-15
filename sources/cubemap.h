@@ -2731,7 +2731,7 @@ public:
     }
 
     // Call inside a kernel passed to init::shader(), after constructing Cubemap.
-    void draw(luisa::compute::ImageFloat image, luisa::compute::Float exposure = 0.f) const
+    void draw(luisa::compute::ImageFloat &image, luisa::compute::Float exposure = 0.f) const
     {
         auto xy = luisa::compute::dispatch_id().xy();
         luisa::compute::Float3 rgb = cubemap::safe_radiance(_image->read(xy).xyz(),
