@@ -1109,7 +1109,6 @@ namespace research::reflections
         Image _preview_color;
         HitImage _repair_mask;
         U _preview_index=0u,_preview_step=4u;
-        std::optional<View> _preview_view;
         bool _preview_active=false;
         lcompute::Event _background_done;
         bool _background_inflight=false;
@@ -1336,6 +1335,28 @@ namespace research::reflections
             return previous;
         }
 
+        template<typename Sample>
+        void primary_reflection(lcompute::UInt2 xy,lcompute::UInt2 size,lcompute::Float3 eye,
+            lcompute::Float3 forward,lcompute::Float3 right,lcompute::Float3 up,Sample sample)
+        {
+            using namespace lcompute;
+            auto q=_primary_visibility->read(xy).xy();
+            if_(valid_primary(q),[&]{
+                auto d=camera_ray(xy,size,forward,right,up);
+                auto t=primary_distance(q,d,forward);
+                if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
+                    auto p=eye+d*t;
+                    auto surface=detail::probes::surface(_scene,q.x,d,p,Bool(true));
+                    auto gn=surface.geometric,n=reflection_normal(surface.normal,gn,d);
+                    auto l=normalize(2.f*dot(-d,n)*n+d);
+                    if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
+                        Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
+                        sample(q,p,gn,l,eps,surface);
+                    });
+                });
+            });
+        }
+
         TraceShader make_trace()
         {
             using namespace lcompute;using namespace detail::probes;
@@ -1346,25 +1367,11 @@ namespace research::reflections
                 set_block_size(8u,_trace_group_y);
                 auto xy=dispatch_id().xy()+make_uint2(0u,row_offset);
                 auto size=make_uint2(full.x,full.y);
-                auto q=_primary_visibility->read(xy).xy();
                 UInt hit=INVALID;Float dist=1e30f;
-                if_(valid_primary(q),[&]{
-                    auto d=camera_ray(xy,size,forward,right,up);
-                    auto t=primary_distance(q,d,forward);
-                    UInt id=q.x;
-                    if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
-                        auto p=eye+d*t;
-                        auto surface=detail::probes::surface(_scene,id,d,p,Bool(true));
-                        auto gn=surface.geometric;
-                        auto n=reflection_normal(surface.normal,gn,d);
-                        auto l=normalize(2.f*dot(-d,n)*n+d);
-                        if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                            Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,
-                                reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up));
-                            dist=result.first;hit=result.second;
-                        });
-                    });
+                primary_reflection(xy,size,eye,forward,right,up,[&](UInt2 q,Float3 p,Float3 gn,Float3 l,Float eps,const detail::probes::Surface &){
+                    auto result=trace_sample(q.x,p,p+gn*eps,l,probe,ready,
+                        reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up));
+                    dist=result.first;hit=result.second;
                 });
                 current_hits.write(xy,make_uint4(hit,as<U>(dist),0u,0u));
             });
@@ -1697,15 +1704,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 Bool active=repair==0u;
                 if_(repair!=0u,[&]{active=_repair_mask->read(xy).x!=0u;});
                 if_(active,[&]{
-                UInt hit=INVALID;Float dist=1e30f;
-                shade_pixel<>(output,eye,forward,right,up,mirror,materials,sun,sky,light_f,light_r,light_u,light_valid,
-                    [&](UInt2 xy,UInt2 size,UInt id,Float3 p,Float3 gn,Float3 l,Float eps){
-                        auto previous=reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up);
-                        auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,previous);
-                        hit=result.second;dist=result.first;
-                        return make_uint4(hit,as<U>(dist),0u,0u);
-                    });
-                if_(repair==0u,[&]{current_hits.write(xy,make_uint4(hit,as<U>(dist),0u,0u));});
+                    UInt hit=INVALID;Float dist=1e30f;
+                    shade_pixel<>(output,eye,forward,right,up,mirror,materials,sun,sky,light_f,light_r,light_u,light_valid,
+                        [&](UInt2 xy,UInt2 size,UInt id,Float3 p,Float3 gn,Float3 l,Float eps){
+                            auto previous=reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up);
+                            auto result=trace_sample(id,p,p+gn*eps,l,probe,ready,previous);
+                            hit=result.second;dist=result.first;
+                            return make_uint4(hit,as<U>(dist),0u,0u);
+                        });
+                    if_(repair==0u,[&]{current_hits.write(xy,make_uint4(hit,as<U>(dist),0u,0u));});
                 });
             });
         }
@@ -1725,34 +1732,20 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 auto cell=dispatch_id().xy();
                 auto size=make_uint2(full.x,full.y);
                 auto xy=min(cell*step+step/2u,size-1u);
-                auto q=_primary_visibility->read(xy).xy();
                 UInt hit=INVALID,receiver=INVALID,mesh=INVALID;
                 Float depth=1e30f,encoded=0.f;
                 Float3 rgb=sky;
-                if_(valid_primary(q),[&]{
-                    auto d=camera_ray(xy,size,forward,right,up);
-                    auto t=primary_distance(q,d,forward);
-                    if_(finite_scalar(t)&(t>0.f)&(t<1e29f),[&]{
-                        auto p=eye+d*t;
-                        auto surface=detail::probes::surface(_scene,q.x,d,p,Bool(true));
-                        auto gn=surface.geometric;
-                        auto n=reflection_normal(surface.normal,gn,d);
-                        auto l=normalize(2.f*dot(-d,n)*n+d);
-                        if_((dot(n,l)>0.f)&(dot(gn,l)>0.f),[&]{
-                            receiver=q.x;mesh=surface.mesh;depth=as<float>(q.y);
-                            // 24-bit normal key is represented exactly by FP32.
-                            auto normalized=clamp(surface.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
-                            auto packed=make_uint3(cast<U>(normalized.x),cast<U>(normalized.y),cast<U>(normalized.z));
-                            encoded=cast<float>(1u+packed.x+(packed.y<<8u)+(packed.z<<16u));
-                            Float eps=max(1e-5f,1e-6f*max(abs(p.x),max(abs(p.y),abs(p.z))));
-                            auto previous=reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up);
-                            auto result=trace_sample(q.x,p,p+gn*eps,l,probe,ready,previous);
-                            hit=result.second;
-                            if_(hit!=INVALID,[&]{
-                                auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
-                                rgb=hit_radiance(hit,p+gn*eps+l*result.first,l,materials,lights);
-                            });
-                        });
+                primary_reflection(xy,size,eye,forward,right,up,[&](UInt2 q,Float3 p,Float3 gn,Float3 l,Float eps,const detail::probes::Surface &surface){
+                    receiver=q.x;mesh=surface.mesh;depth=as<float>(q.y);
+                    // The RGB8 normal key is exactly representable in FP32.
+                    auto v=clamp(surface.normal*.5f+.5f,make_float3(0.f),make_float3(1.f))*255.f+.5f;
+                    encoded=cast<float>(1u+cast<U>(v.x)+(cast<U>(v.y)<<8u)+(cast<U>(v.z)<<16u));
+                    auto result=trace_sample(q.x,p,p+gn*eps,l,probe,ready,
+                        reproject_hint(previous_hits,xy,size,p,history,old_eye,old_forward,old_right,old_up));
+                    hit=result.second;
+                    if_(hit!=INVALID,[&]{
+                        auto lights=detail::DirectLighting::state(sun,sky,light_f,light_r,light_u,light_valid);
+                        rgb=hit_radiance(hit,p+gn*eps+l*result.first,l,materials,lights);
                     });
                 });
                 current_hits.write(cell,make_uint4(hit,receiver,mesh,as<U>(depth)));
@@ -1979,9 +1972,9 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Static geometry, fixed camera: the exact hit IDs and distances
             // do not depend on lighting, material colors or reflection weight.
             const auto lights=_lighting.uniforms(settings);
-            const auto hint_view=(_preview_active&&_preview_view)?*_preview_view:(_hit_view?*_hit_view:view);
+            const auto hint_view=_hit_view?*_hit_view:view;
             auto &hint_image=_preview_active?_preview_hits[_preview_index]:_reflection_hits[_hit_index];
-            const U history=_preview_active&&_preview_view?_preview_step:(_reflection_history?1u:0u);
+            const U history=_reflection_history?(_preview_active?_preview_step:1u):0u;
             const float old_aspect=float(size.x)/float(size.y);
             const auto old_right=hint_view.right/(hint_view.tan_half_fov*old_aspect),old_up=hint_view.up/hint_view.tan_half_fov;
             // Resolve and repair share the same current-view sample grid.
@@ -2014,7 +2007,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 resolve_preview(next,step);
                 mark(_profile_sample.resolve);
                 finish_profile();
-                _preview_index=next;_preview_step=step;_preview_view=view;_preview_active=true;
+                _preview_index=next;_preview_step=step;_hit_view=view;
+                _preview_active=true;_reflection_history=true;
                 _reflection_valid=false;
                 _shaded_settings=settings;_shaded_output=&output;
                 return true;
@@ -2050,6 +2044,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _reflection_valid=true;_reflection_history=true;
                 _refine_row=0u;_preview_active=false;changed=true;
             }
+            if(_preview_active&&settings.reflectivity<=0.f)_reflection_history=false;
             _preview_active=false;
             _refine_row=0u;
             if(settings.reflectivity>0.f&&!_reflection_valid){
