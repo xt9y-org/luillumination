@@ -1785,11 +1785,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     float(_lighting.total_sky_receivers()),_bake_deferred?" (paused while moving)":"");
         }
 
-        // retain_output is only for a persistent image not written by any other pass.
-        // The default API always writes the requested output.
-        // Returns whether the HDR image was rewritten.
-        bool render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output,
-            bool retain_output=false)
+        // Output is persistent between calls. Return whether it was rewritten.
+        bool render(lcompute::Stream &stream,const View &view,const Settings &settings,Image &output)
         {
             const auto size=output.size(),allocated=_primary_visibility.size();
             if(size.x!=allocated.x||size.y!=allocated.y)
@@ -1837,15 +1834,6 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             }
             const auto lights=_lighting.uniforms(settings);
             const bool refresh=changed||_shaded_output!=&output||!_shaded_settings||*_shaded_settings!=settings;
-            auto resolve_preview=[&]{
-                auto &samples=_preview_hits[_preview_index];
-                stream<<_preview_resolve(output,_preview_color,samples,
-                    view.position,view.forward,ray_right,ray_up,settings.reflectivity,U(settings.model_materials),
-                    lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
-                stream<<_repair(output,samples,view.position,view.forward,ray_right,ray_up,_probe_origin,_face,
-                    settings.reflectivity,U(settings.model_materials),
-                    lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
-            };
             auto published=[&]{
                 _shaded_settings=settings;_shaded_output=&output;
                 return true;
@@ -1864,7 +1852,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(_preview_color.size());
                     _preview_index=next;_hit_view=view;
                     _preview_active=true;
-                    resolve_preview();
+                    auto &samples=_preview_hits[_preview_index];
+                    stream<<_preview_resolve(output,_preview_color,samples,
+                        view.position,view.forward,ray_right,ray_up,settings.reflectivity,U(settings.model_materials),
+                        lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
+                    stream<<_repair(output,samples,view.position,view.forward,ray_right,ray_up,_probe_origin,_face,
+                        settings.reflectivity,U(settings.model_materials),
+                        lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
                     return published();
                 }
                 if(settled&&background_ready&&_refine_row<size.y){
@@ -1875,18 +1869,14 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                     stream<<_background_done.signal();
                     _background_inflight=true;_refine_row+=rows;
                 }
-                if(_refine_row<size.y||_background_inflight){
-                    if(retain_output)return false;
-                    resolve_preview();
-                    return published();
-                }
+                if(_refine_row<size.y||_background_inflight)return false;
                 _reflection_valid=true;_preview_active=false;_refine_row=0u;
                 changed=true;
             }
             if(settings.reflectivity<=0.f&&_preview_active){
                 _preview_active=false;_refine_row=0u;
             }
-            if(retain_output&&!changed&&!refresh)return false;
+            if(!changed&&!refresh)return false;
             stream<<_raster(output,_reflection_hits,view.position,view.forward,ray_right,ray_up,
                 settings.reflectivity,U(settings.model_materials),
                 lights.sun,lights.sky,lights.f,lights.r,lights.u,lights.valid).dispatch(size);
