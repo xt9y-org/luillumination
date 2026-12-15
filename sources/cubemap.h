@@ -46,7 +46,7 @@ namespace cubemap
         float sun_strength = 2.f, sun_azimuth = 35.f, sun_elevation = 65.f;
         float environment = .284f;
 
-        bool operator == (const Settings &) const = default;
+        bool operator==(const Settings &) const = default;
     } Settings;
 
     typedef struct View
@@ -68,7 +68,8 @@ namespace cubemap
         changed |= ImGui::SliderFloat("Environment radiance", &s.environment, 0.f, 4.f);
         changed |= ImGui::SliderFloat("Reflectivity", &s.reflectivity, 0.f, 1.f);
         int material = s.model_materials?0:1;
-        if (ImGui::Combo("Materials", &material, "Model materials\0Random materials\0")) {{
+        if (ImGui::Combo("Materials", &material, "Model materials\0Random materials\0"))
+        {
             s.model_materials = material == 0;
             changed = true;
         }
@@ -193,7 +194,8 @@ namespace cubemap
             {
                 V lo, hi;
                 uint32_t count = 0;
-                void include(const Box &b) {{
+                void include(const Box &b)
+                {
                     if (!b.count)return;
                     lo = lower(lo, b.lo); hi = upper(hi, b.hi); count += b.count;
                 }
@@ -201,61 +203,70 @@ namespace cubemap
             auto empty = [&] {return Box{{inf, inf, inf}, {-inf, -inf, -inf}, 0u}; };
             uint32_t id = uint32_t(nodes.size());
             Box bounds = empty(), centers = empty();
-            for (uint32_t i = begin; i<end; ++i) {{
+            for (uint32_t i = begin; i<end; ++i)
+            {
                 const auto &t = triangles[i];
                 auto c = t.center();
                 bounds.include({lower(t.a, lower(t.b, t.c)), upper(t.a, upper(t.b, t.c)), 1u});
                 centers.include({c, c, 1u});
             }
             nodes.push_back({bounds.lo, bounds.hi, 0u, begin, end-begin});
-            if (end-begin>4u) {{
+            if (end-begin>4u)
+            {
                 auto extent = sub(centers.hi, centers.lo);
                 int axis = extent[1]>extent[0]?1:0;
                 if (extent[2]>extent[axis])axis = 2;
                 uint32_t mid = begin+(end-begin)/2u;
                 double best = std::numeric_limits<double>::infinity();
                 int best_axis = -1; uint32_t best_bin = 0u;
-                auto bin = [&](const Triangle &t, int a) {{
+                auto bin = [&](const Triangle &t, int a) {
                     return std::min(bins-1u, uint32_t(std::max(0.f,
                         (t.center()[a]-centers.lo[a])/extent[a]*float(bins))));
                 };
                 // Bound recursion for pathological overlapping geometry.
                 // Binned SAH on all three axes minimizes expected ray work.
-                if (depth<32u) {{
-                    for (int a = 0; a<3; ++a) {{
+                if (depth<32u)
+                {
+                    for (int a = 0; a<3; ++a)
+                    {
                         if (!(extent[a]>1e-12f))continue;
                         std::array<Box, bins> bucket, left, right;
                         bucket.fill(empty());
-                        for (uint32_t i = begin; i<end; ++i) {{
+                        for (uint32_t i = begin; i<end; ++i)
+                        {
                             const auto &t = triangles[i];
                             auto k = bin(t, a);
                             bucket[k].include({lower(t.a, lower(t.b, t.c)), upper(t.a, upper(t.b, t.c)), 1u});
                         }
                         Box l = empty(), r = empty();
-                        for (uint32_t k = 0; k<bins; ++k) {{
+                        for (uint32_t k = 0; k<bins; ++k)
+                        {
                             l.include(bucket[k]); left[k] = l;
                             r.include(bucket[bins-1u-k]); right[bins-1u-k] = r;
                         }
-                        for (uint32_t k = 0; k+1u<bins; ++k) {{
+                        for (uint32_t k = 0; k+1u<bins; ++k)
+                        {
                             auto &l = left[k]; auto &r = right[k+1u];
                             if (!l.count || !r.count)continue;
                             double cost = surface_area(l.lo, l.hi)*l.count+surface_area(r.lo, r.hi)*r.count;
-                            if (cost<best) {{best = cost; best_axis = a; best_bin = k; }
+                            if (cost<best) {best = cost; best_axis = a; best_bin = k; }
                         }
                     }
                 }
                 bool split = false;
-                if (best_axis >= 0) {{
-                    auto it = std::partition(triangles.begin()+begin, triangles.begin()+end, [&](const Triangle &t) {{
+                if (best_axis >= 0)
+                {
+                    auto it = std::partition(triangles.begin()+begin, triangles.begin()+end, [&](const Triangle &t) {
                         return bin(t, best_axis) <= best_bin;
                     });
                     mid = uint32_t(it-triangles.begin());
                     split = mid>begin && mid<end;
                 }
-                if (!split) {{
+                if (!split)
+                {
                     mid = begin+(end-begin)/2u;
                     std::nth_element(triangles.begin()+begin, triangles.begin()+mid, triangles.begin()+end,
-                        [axis](const Triangle &a, const Triangle &b) {{return a.center()[axis]<b.center()[axis]; });
+                        [axis](const Triangle &a, const Triangle &b) {return a.center()[axis]<b.center()[axis]; });
                 }
                 nodes[id].count = 0u;
                 build(begin, mid, depth+1u); build(mid, end, depth+1u);
@@ -410,14 +421,15 @@ namespace cubemap
         std::vector<float> cdf;
         cdf.reserve(geometry.lights.size());
         double sum = 0.;
-        for (auto id:geometry.lights) {{
+        for (auto id:geometry.lights)
+        {
             const auto &t = geometry.triangles[id];
             auto n = cross(sub(t.b, t.a), sub(t.c, t.a));
             sum += .5*std::sqrt(double(dot(n, n)))*
                 double(.2126f*t.emission[0]+.7152f*t.emission[1]+.0722f*t.emission[2]);
             cdf.push_back(float(sum));
         }
-        if (sum>0.) {{for (auto &v:cdf)v = float(double(v)/sum); cdf.back() = 1.f; }
+        if (sum>0.) {for (auto &v:cdf)v = float(double(v)/sum); cdf.back() = 1.f; }
         return cdf;
     }
 
@@ -557,12 +569,14 @@ namespace cubemap
             {
                 // Share exact FP32 vertex positions within 64-triangle
                 // blocks. Three local 8-bit indices fit in a single word.
-                if (indices.size()%vertex_block_size == 0u) {{
+                if (indices.size()%vertex_block_size == 0u)
+                {
                     local.clear(); blocks.push_back(uint32_t(vertices.size()));
                 }
                 uint32_t packed_indices = 0u;
                 const V corners[3] = {triangle.a, triangle.b, triangle.c};
-                for (uint32_t k = 0; k<3u; ++k) {{
+                for (uint32_t k = 0; k<3u; ++k)
+                {
                     auto p = corners[k];
                     std::array<uint32_t, 3> key{std::bit_cast<uint32_t>(p[0]), std::bit_cast<uint32_t>(p[1]), std::bit_cast<uint32_t>(p[2])};
                     auto [it, inserted] = local.emplace(key, uint32_t(local.size()));
@@ -648,7 +662,8 @@ namespace cubemap
     {
         using namespace luisa::compute;
         Float3 color = scene.field(id, 3u).xyz();
-        if (scene.texture_count) {{
+        if (scene.texture_count)
+        {
             auto uv1 = scene.triangle_uv->read(id*2u+1u);
             if_((uv1.z >= 0.f)&(uv1.z<float(scene.texture_count)), [&] {
                 if_(denom>1e-20f, [&] {
@@ -676,10 +691,14 @@ namespace cubemap
                         auto red = packed&255u, green = (packed>>8u)&255u, blue = (packed>>16u)&255u;
                         Float3 tex = make_float3(cast<float>(red), cast<float>(green), cast<float>(blue))/255.f;
                         if_(desc.w != 0u, [&] {
-                            if (srgb_lut) {{
+                            if (srgb_lut)
+                            {
                                 tex = make_float3((*srgb_lut)->read(red), (*srgb_lut)->read(green), (*srgb_lut)->read(blue));
-                            } else {
-                                for (uint32_t channel = 0; channel<3u; ++channel) {{
+                            }
+                            else
+                            {
+                                for (uint32_t channel = 0; channel<3u; ++channel)
+                                {
                                     Float v = tex[channel];
                                     tex[channel] = ite(v <= .04045f, v/12.92f, pow((v+.055f)/1.055f, 2.4f));
                                 }
@@ -847,7 +866,7 @@ namespace cubemap
                 Float v = clamp(dot(cross(e1, delta), g)/den, 0.f, 1.f-u);
                 Float3 n = gn;
                 if_(need_smooth, [&] {
-                    auto decode = [&](UInt k) {{
+                    auto decode = [&](UInt k) {
                         UInt q = scene.corner_normals->read(id*3u+k);
                         return make_float3(cast<float>(q&1023u), cast<float>((q>>10u)&1023u),
                             cast<float>((q>>20u)&1023u))*(2.f/1023.f)-1.f;
@@ -892,7 +911,8 @@ namespace cubemap
                 using Key = std::array<int64_t, 8>;
                 struct Hash
                 {
-                    size_t operator()(const Key &k) const noexcept {
+                    size_t operator()(const Key &k) const noexcept
+                    {
                         size_t h = 0;
                         for (auto v:k)h ^= std::hash<int64_t>{}(v)+size_t(0x9e3779b9u)+(h<<6u)+(h>>2u);
                         return h;
@@ -904,13 +924,14 @@ namespace cubemap
                 std::vector<luisa::float4> points;
                 float spacing = std::max(extent/160.f, .015f);
                 constexpr U target = 262144u;
-                for (U attempt = 0; attempt<5u; ++attempt) {{
+                for (U attempt = 0; attempt<5u; ++attempt)
+                {
                     receivers.clear(); indices.clear(); points.clear();
                     receivers.reserve(geometry.triangles.size());
                     std::unordered_map<Key, U, Hash> samples;
                     samples.reserve(target);
                     const float cell = spacing*.5f, plane = std::max(spacing*.04f, 1e-5f);
-                    auto sample = [&](V p, V n, U mesh, const std::array<int64_t, 3> &normal_key) {{
+                    auto sample = [&](V p, V n, U mesh, const std::array<int64_t, 3> &normal_key) {
                         V q = sub(p, geometry.lo);
                         // Position and plane quantization are distinct: parallel
                         // opposing surfaces or nearby thin walls should not merge.
@@ -925,7 +946,8 @@ namespace cubemap
                         return id;
                     };
                     bool retry = false;
-                    for (const auto &t:geometry.triangles) {{
+                    for (const auto &t:geometry.triangles)
+                    {
                         auto e1 = sub(t.b, t.a), e2 = sub(t.c, t.a), e3 = sub(t.c, t.b);
                         auto g = cross(e1, e2);
                         float len = std::sqrt(dot(g, g));
@@ -936,11 +958,15 @@ namespace cubemap
                             int64_t(std::round(n[2]*8.f))};
                         float edge = std::sqrt(std::max({dot(e1, e1), dot(e2, e2), dot(e3, e3)}));
                         U grid = edge <= spacing?0u:U(std::clamp(std::ceil(edge/spacing), 2.f, 48.f));
-                        if (grid == 0u) {{
+                        if (grid == 0u)
+                        {
                             receivers.push_back(luisa::make_uint2(sample(center, n, t.mesh_id, normal_key), 0u));
-                        } else {
+                        }
+                        else
+                        {
                             receivers.push_back(luisa::make_uint2(U(indices.size()), grid));
-                            for (U y = 0; y <= grid; ++y)for (U x = 0; x <= grid; ++x) {{
+                            for (U y = 0; y <= grid; ++y)for (U x = 0; x <= grid; ++x)
+                            {
                                 float u = float(x)/float(grid), v = float(y)/float(grid)*(1.f-u);
                                 auto p = add(t.a, add(scale(e1, u), scale(e2, v)));
                                 // Keep edge samples on the originating triangle.
@@ -948,7 +974,7 @@ namespace cubemap
                                 indices.push_back(sample(p, n, t.mesh_id, normal_key));
                             }
                         }
-                        if (attempt<4u && points.size()/2u>target) {{retry = true; break; }
+                        if (attempt<4u && points.size()/2u>target) {retry = true; break; }
                     }
                     if (!retry)break;
                     spacing *= 1.6f;
@@ -973,8 +999,8 @@ namespace cubemap
                 using U = uint32_t;
                 constexpr U stride = 2u+3u*(wide_width/4u);
                 std::vector<luisa::uint4> words;
-                auto bits = [](float v) {{return std::bit_cast<U>(v); };
-                auto area = [](const Node &n) {{
+                auto bits = [](float v) {return std::bit_cast<U>(v); };
+                auto area = [](const Node &n) {
                     auto d = sub(n.hi, n.lo); return double(d[0])*d[1]+double(d[1])*d[2]+double(d[2])*d[0];
                 };
                 auto emit = [&](auto && self, U root)->U{
@@ -982,11 +1008,13 @@ namespace cubemap
                     words.resize(words.size()+stride, luisa::make_uint4(0u));
                     std::array<U, 8> frontier{};
                     U count = 1u; frontier[0] = root;
-                    while (count<wide_width) {{
+                    while (count<wide_width)
+                    {
                         U choice = wide_invalid; double best = -1.;
-                        for (U k = 0; k<count; ++k) {{
+                        for (U k = 0; k<count; ++k)
+                        {
                             const auto &n = geometry.nodes[frontier[k]];
-                            if (!n.count && area(n)>best) {{choice = k; best = area(n); }
+                            if (!n.count && area(n)>best) {choice = k; best = area(n); }
                         }
                         if (choice == wide_invalid)break;
                         U left = frontier[choice]+1u, right = geometry.nodes[left].escape;
@@ -995,7 +1023,8 @@ namespace cubemap
                     }
                     const auto &parent = geometry.nodes[root];
                     V base{}, step{};
-                    for (U a = 0; a<3; ++a) {{
+                    for (U a = 0; a<3; ++a)
+                    {
                         double pad = std::max(1e-7, (std::abs(double(parent.lo[a]))+std::abs(double(parent.hi[a])))*2e-6);
                         base[a] = std::nextafter(float(double(parent.lo[a])-pad), -INFINITY);
                         step[a] = std::nextafter(float((double(parent.hi[a])+pad-double(base[a]))/255.), INFINITY);
@@ -1005,11 +1034,14 @@ namespace cubemap
                     // original binary subtree. No additional storage or hierarchy.
                     words[address] = luisa::make_uint4(bits(base[0]), bits(base[1]), bits(base[2]), root);
                     words[address+1u] = luisa::make_uint4(bits(step[0]), bits(step[1]), bits(step[2]), parent.escape);
-                    for (U k = 0; k<wide_width; ++k) {{
+                    for (U k = 0; k<wide_width; ++k)
+                    {
                         U ref = wide_invalid, ql = 0u, qh = 0u;
-                        if (k<count) {{
+                        if (k<count)
+                        {
                             const auto &n = geometry.nodes[frontier[k]];
-                            for (U a = 0; a<3; ++a) {{
+                            for (U a = 0; a<3; ++a)
+                            {
                                 double x = (double(n.lo[a])-base[a])/step[a], y = (double(n.hi[a])-base[a])/step[a];
                                 ql |= U(std::clamp(std::floor(x)-1., 0., 255.))<<(8u*a);
                                 qh |= U(std::clamp(std::ceil(y)+1., 0., 255.))<<(8u*a);
@@ -1034,8 +1066,10 @@ namespace cubemap
             {
                 const auto &light_ids = geometry.lights;
                 const auto cdf = emitter_cdf(geometry);
-                if (!cdf.empty() && cdf.back()>0.f) {{
-                    for (uint32_t k = 0; k<direct_samples; ++k) {{
+                if (!cdf.empty() && cdf.back()>0.f)
+                {
+                    for (uint32_t k = 0; k<direct_samples; ++k)
+                    {
                         float u = (float(k)+.5f)/float(direct_samples);
                         size_t j = std::min(size_t(std::upper_bound(cdf.begin(), cdf.end(), u)-cdf.begin()), light_ids.size()-1u);
                         const auto &t = geometry.triangles[light_ids[j]];
@@ -1123,7 +1157,7 @@ namespace cubemap
                 Float value = 0.f, weights = 0.f;
                 Int cx = cast<int>(cell.x), cy = cast<int>(cell.y);
                 auto offset = cell-pixel;
-                auto compare = [&](Int x, Int y, Float dx, Float dy) {{
+                auto compare = [&](Int x, Int y, Float dx, Float dy) {
                     auto q = (*_sun_raster)->read(make_uint2(cast<U>(x), cast<U>(y)));
                     Float stored = ite(q.x != 0xffffffffu, as<float>(q.y), 1e30f);
                     return ite(depth+dot(make_float2(dx, dy), slopes) <= stored+bias()*3.f, 1.f, 0.f);
@@ -1136,22 +1170,26 @@ namespace cubemap
                 if_(interior, [&] {
                     Float3 dx = make_float3(offset.x-1.f, offset.x, offset.x+1.f);
                     auto wx = max(make_float3(0.f), 1.5f-abs(dx));
-                    for (auto j:dynamic_range(3u)) {{
+                    for (auto j:dynamic_range(3u))
+                    {
                         Int y = cy+cast<int>(j)-1;
                         Float dy = offset.y+cast<float>(j)-1.f;
                         Float wy = max(0.f, 1.5f-abs(dy));
-                        for (U i = 0u; i<3u; ++i) {{
+                        for (U i = 0u; i<3u; ++i)
+                        {
                             Float w = wx[i]*wy;
                             value += compare(cx+int(i)-1, y, dx[i], dy)*w;
                             weights += w;
                         }
                     }
                 }).else_([&] {
-                    for (auto j:dynamic_range(3u)) {{
+                    for (auto j:dynamic_range(3u))
+                    {
                         Int y = cy+cast<int>(j)-1;
                         Float dy = offset.y+cast<float>(j)-1.f;
                         Float wy = max(0.f, 1.5f-abs(dy));
-                        for (auto i:dynamic_range(3u)) {{
+                        for (auto i:dynamic_range(3u))
+                        {
                             Int x = cx+cast<int>(i)-1;
                             Float dx = offset.x+cast<float>(i)-1.f;
                             Float w = max(0.f, 1.5f-abs(dx))*wy;
@@ -1185,7 +1223,8 @@ namespace cubemap
                         Float2 q = make_float2(u, clamp(v/max(1.f-u, 1e-6f), 0.f, 1.f))*cast<float>(desc.y);
                         auto cell = floor(q), frac = q-cell;
                         UInt x = min(cast<U>(cell.x), desc.y), y = min(cast<U>(cell.y), desc.y);
-                        for (U k = 0; k<4u; ++k) {{
+                        for (U k = 0; k<4u; ++k)
+                        {
                             UInt ix = min(x+(k&1u), desc.y), iy = min(y+(k>>1u), desc.y);
                             Float w = (k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
                             if_(w>0.f, [&] {
@@ -1212,7 +1251,8 @@ namespace cubemap
                     Float plane = dot(v, gn);
                     Float tolerance = max(bias()*4.f, len*.0005f);
                     UInt atlas_x = face*SIDE, atlas_y = index*SIDE;
-                    for (U k = 0; k<4u; ++k) {{
+                    for (U k = 0; k<4u; ++k)
+                    {
                         Int x = cast<int>(cell.x)+int(k&1u), y = cast<int>(cell.y)+int(k>>1u);
                         UInt ix = cast<U>(clamp(x, 0, int(SIDE-1u))), iy = cast<U>(clamp(y, 0, int(SIDE-1u)));
                         Float w = (k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
@@ -1240,7 +1280,7 @@ namespace cubemap
 
         public:
             static constexpr U SIDE = 512u, SUN_SIDE = 2048u, SKY_SPP = 64u, SKY_BATCH = 128u, SKY_MOVING_BATCH = 64u;
-            DirectLighting(const GpuScene &scene, const SceneData &acceleration):_scene(scene), _acceleration(acceleration) {{}
+            DirectLighting(const GpuScene &scene, const SceneData &acceleration):_scene(scene), _acceleration(acceleration) {}
             static F3 face_axis(U face, U axis)
             {
                 static constexpr float basis[6][3][3] = {
@@ -1272,7 +1312,7 @@ namespace cubemap
                     _sky_pattern->write(k, make_float4(s*cos(phi), s*sin(phi), sqrt(1.f-u), 2.f*s));
                 });
                 {
-                    _copy = gpu.compile<1>([&, raster = &raster](UInt map) {{
+                    _copy = gpu.compile<1>([&, raster = &raster](UInt map) {
                         UInt i = dispatch_id().x;
                         auto q = (*raster)->read(make_uint2(i%SIDE, i/SIDE));
                         Float z = 1e30f;
@@ -1291,7 +1331,7 @@ namespace cubemap
                 // independent traversals inside each receiver invocation.
                 // Every receiver shares one frame across both hemispheres.
                 // Reversing the normal reverses the tangent, but not the bitangent.
-                _prepare_sky_receivers = gpu.compile<1>([&](UInt start) {{
+                _prepare_sky_receivers = gpu.compile<1>([&](UInt start) {
                     UInt i = dispatch_id().x, source = (start+i)*2u;
                     auto p = _acceleration.sky_points->read(source).xyz();
                     auto gn = _acceleration.sky_points->read(source+1u).xyz();
@@ -1323,10 +1363,11 @@ namespace cubemap
                     _sky_ray_results->write(index, ite(hit.second == 0xffffffffu, sample.w, 0.f));
                 });
                 // Keep the original sample weights and summation order.
-                _reduce_sky = gpu.compile<1>([&](UInt start) {{
+                _reduce_sky = gpu.compile<1>([&](UInt start) {
                     UInt i = dispatch_id().x, base = i*2u*SKY_SPP;
                     Float front = 0.f, back = 0.f;
-                    for (auto k:dynamic_range(SKY_SPP)) {{
+                    for (auto k:dynamic_range(SKY_SPP))
+                    {
                         front += _sky_ray_results->read(base+k);
                         back += _sky_ray_results->read(base+SKY_SPP+k);
                     }
@@ -1357,7 +1398,8 @@ namespace cubemap
             bool update(luisa::compute::Stream &stream, const Settings &settings, Draw draw, bool bake, bool moving)
             {
                 const bool need_sun = needs_sun(settings), need_sky = needs_sky(settings);
-                if (settings.sun_azimuth != _azimuth || settings.sun_elevation != _elevation) {{
+                if (settings.sun_azimuth != _azimuth || settings.sun_elevation != _elevation)
+                {
                     _azimuth = settings.sun_azimuth; _elevation = settings.sun_elevation;
                     sun_basis(_azimuth, _elevation);
                     _sun_ready = false;
@@ -1365,21 +1407,25 @@ namespace cubemap
                 // The caller already compares Settings for cached output.
                 // This function reports only newly published bake data.
                 if (!bake)return false;
-                if (need_sun && !_sun_ready) {{
+                if (need_sun && !_sun_ready)
+                {
                     auto eye = center()-_sun_f*(2.f*radius());
                     draw(eye, _sun_f, _sun_r, _sun_u, radius(), 4.f*radius(), true);
                     _sun_ready = true;
                     return true;
                 }
-                if (_next<6u*_acceleration.direct_count) {{
+                if (_next<6u*_acceleration.direct_count)
+                {
                     U map = _next++, face = map%6u;
                     auto f = face_axis(face, 0u), r = face_axis(face, 1u), u = face_axis(face, 2u);
                     auto eye = _acceleration.direct[map/6u].position;
                     draw(eye, f, r, u, 1.f, 0.f, false); stream<<_copy(map).dispatch(SIDE*SIDE);
                     return _next == 6u*_acceleration.direct_count;
                 }
-                if (need_sky && _sky_next<_acceleration.sky_count) {{
-                    if (!_pattern_ready) {{
+                if (need_sky && _sky_next<_acceleration.sky_count)
+                {
+                    if (!_pattern_ready)
+                    {
                         stream<<_prepare_sky_pattern().dispatch(SKY_SPP);
                         _pattern_ready = true;
                     }
@@ -1408,10 +1454,10 @@ namespace cubemap
             };
             Uniforms uniforms(const Settings &settings) const
             {
-                auto color = [](const std::array<float, 3> &v) {{return luisa::make_float3(v[0], v[1], v[2]); };
+                auto color = [](const std::array<float, 3> &v) {return luisa::make_float3(v[0], v[1], v[2]); };
                 auto sun = color(settings.sun_color)*(settings.sun_enabled?settings.sun_strength:0.f);
                 auto sky = color(settings.sky_color)*(settings.sky_enabled?settings.environment:0.f);
-                auto nonzero = [](F3 c) {{return c.x != 0.f || c.y != 0.f || c.z != 0.f; };
+                auto nonzero = [](F3 c) {return c.x != 0.f || c.y != 0.f || c.z != 0.f; };
                 U valid = (_sun_ready && nonzero(sun)?1u:0u)|
                     (_acceleration.sky_count && _sky_next == _acceleration.sky_count && nonzero(sky)?2u:0u)|
                     (_acceleration.direct_count && _next == 6u*_acceleration.direct_count?4u:0u);
@@ -1456,14 +1502,16 @@ namespace cubemap
                 });
                 if (_acceleration.direct_count)if_(lights.emit_valid, [&]
                 {
-                    for (auto k:dynamic_range(_acceleration.direct_count)) {{
+                    for (auto k:dynamic_range(_acceleration.direct_count))
+                    {
                         // Only four immutable power-stratified sources exist.
                         // Select literal values, not three dependent buffer reads.
                         Float3 source = constant(_acceleration.direct[0].position);
                         Float3 sn = constant(_acceleration.direct[0].normal);
                         Float3 flux = constant(_acceleration.direct[0].flux);
                         Float area = _acceleration.direct[0].area;
-                        for (U j = 1u; j<_acceleration.direct_count; ++j) {{
+                        for (U j = 1u; j<_acceleration.direct_count; ++j)
+                        {
                             const auto &v = _acceleration.direct[j];
                             if_(k == j, [&] {
                                 source = constant(v.position); sn = constant(v.normal);
@@ -1502,13 +1550,13 @@ namespace cubemap
             luisa::compute::Shader1D<U> _capture;
 
         public:
-            ReflectionGeometry(const GpuScene &scene, const SceneData &acceleration):_scene(scene), _acceleration(acceleration) {{}
+            ReflectionGeometry(const GpuScene &scene, const SceneData &acceleration):_scene(scene), _acceleration(acceleration) {}
 
             void init(luisa::compute::Device &gpu, const luisa::compute::Image<U> &visibility)
             {
                 using namespace luisa::compute;
                 _ids = gpu.create_image<U>(PixelStorage::INT1, luisa::make_uint2(SIDE*6u, SIDE));
-                _capture = gpu.compile<1>([&, visibility = &visibility](UInt face) {{
+                _capture = gpu.compile<1>([&, visibility = &visibility](UInt face) {
                     UInt i = dispatch_id().x;
                     auto q = (*visibility)->read(make_uint2(i%SIDE, i/SIDE));
                     Float t = as<float>(q.y);
@@ -1553,15 +1601,15 @@ namespace cubemap
                 UInt kx = ite(kz == 2u, 0u, kz+1u), ky = ite(kz == 0u, 2u, kz-1u);
                 if_(direction[kz]<0.f, [&] {UInt q = kx; kx = ky; ky = q; });
                 Float sx = direction[kx]/direction[kz], sy = direction[ky]/direction[kz], sz = 1.f/direction[kz];
-                auto project = [&](Float3 p) {{
+                auto project = [&](Float3 p) {
                     Float z = p[kz]; return make_float3(p[kx]-sx*z, p[ky]-sy*z, z*sz);
                 };
-                auto edge = [](Float a, Float b, Float c, Float d) {{
+                auto edge = [](Float a, Float b, Float c, Float d) {
                     Float cd = c*d; return fma(a, b, -cd)+fma(-c, d, cd);
                 };
                 // The leaf's triangle IDs are contiguous in the existing
                 // compressed vertex layout. Hoist the dependent block-base read.
-                auto test_with_base = [&](UInt id, UInt base) {{
+                auto test_with_base = [&](UInt id, UInt base) {
                     if_((id != receiver)&(id<U(_scene.triangle_count)), [&] {
                         UInt q = _scene.triangle_indices->read(id).x;
                         auto a = project(_scene.positions->read(base+(q&255u)).xyz()-origin);
@@ -1577,7 +1625,7 @@ namespace cubemap
                         });
                     });
                 };
-                auto test = [&](UInt id) {{
+                auto test = [&](UInt id) {
                     if_((id != receiver)&(id<U(_scene.triangle_count)), [&] {
                         test_with_base(id, _scene.vertex_blocks->read(id/GpuScene::vertex_block_size));
                     });
@@ -1592,7 +1640,7 @@ namespace cubemap
                 // This triangle was already tested against this exact ray.
                 // Its distance has already tightened best; revisiting it cannot improve it.
                 UInt tested_hit = hit;
-                auto test_leaf = [&](UInt first, UInt count) {{
+                auto test_leaf = [&](UInt first, UInt count) {
                     UInt block = first/GpuScene::vertex_block_size;
                     UInt base = _scene.vertex_blocks->read(block), other = base;
                     // Current source BVH leaves contain at most four triangles.
@@ -1609,14 +1657,15 @@ namespace cubemap
                 // A short per-ray stack reduces local-memory pressure. If a
                 // particular group would exceed it, finish just that original
                 // binary subtree and resume the already-pending siblings.
-                auto finish_subtree = [&](UInt root, UInt stop) {{
+                auto finish_subtree = [&](UInt root, UInt stop) {
                     UInt node = root;
                     loop([&] {
                         if_(node >= stop, [&] {break_(); });
                         auto lo = _scene.bounds->read(node*2u).xyz(), hi = _scene.bounds->read(node*2u+1u).xyz();
                         auto meta = _scene.nodes->read(node);
                         Float near_t = 0.f, far_t = best; Bool valid = true;
-                        for (U a = 0u; a<3u; ++a) {{
+                        for (U a = 0u; a<3u; ++a)
+                        {
                             Float pad = max(1e-6f, (abs(lo[a])+abs(hi[a])+abs(origin[a]))*4e-7f);
                             Float l = lo[a]-pad, h = hi[a]+pad;
                             if_(parallel[a], [&] {
@@ -1672,13 +1721,15 @@ namespace cubemap
                         auto pad = max(make_float3(1e-6f), (2.f*max(abs(base), abs(extent_hi))+abs(origin))*4.1e-7f);
                         auto guard = max(abs((base-pad-origin)*inverse),
                             abs((extent_hi+pad-origin)*inverse))*4.1e-7f;
-                        for (U k = 0; k<width/4u; ++k) {{
+                        for (U k = 0; k<width/4u; ++k)
+                        {
                             auto ref = _acceleration.wide_nodes->read(address+2u+k*3u);
                             auto ql = _acceleration.wide_nodes->read(address+3u+k*3u);
                             auto qh = _acceleration.wide_nodes->read(address+4u+k*3u);
                             Float4 near_t = make_float4(0.f), far_t = make_float4(best);
                             Bool4 valid = ref != make_uint4(INVALID);
-                            for (U a = 0; a<3u; ++a) {{
+                            for (U a = 0; a<3u; ++a)
+                            {
                                 Float4 lo = base[a]+step[a]*cast<float4>((ql>>(8u*a))&make_uint4(255u));
                                 Float4 hi = base[a]+step[a]*cast<float4>((qh>>(8u*a))&make_uint4(255u));
                                 lo -= pad[a]; hi += pad[a];
@@ -1694,7 +1745,8 @@ namespace cubemap
                                 });
                             }
                             auto interval = near_t <= far_t;
-                            for (U j = 0; j<4u; ++j) {{
+                            for (U j = 0; j<4u; ++j)
+                            {
                                 auto live = valid[j]&interval[j]&(near_t[j]<1e29f);
                                 refs[k*4u+j] = ref[j];
                                 distances[k*4u+j] = ite(live, near_t[j], 1e30f);
@@ -1721,7 +1773,7 @@ namespace cubemap
                             next = ite(second_nearer, next, first_live);
                             stack[sp] = make_uint2(farther, as<U>(farther_t)); sp += 1u;
                         }).else_([&] {if_(child_count>2u, [&] {
-                            auto compare_exchange = [&](U i, U j) {{
+                            auto compare_exchange = [&](U i, U j) {
                                 Float a = distances[i], b = distances[j];
                                 UInt left = refs[i], right = refs[j];
                                 Bool swap = a>b;
@@ -1737,7 +1789,8 @@ namespace cubemap
                             // The nearest child is visited directly. Push only
                             // the other live children in reverse distance order.
                             next = refs[0u];
-                            for (U j = width-1u; j>0u; --j) {{
+                            for (U j = width-1u; j>0u; --j)
+                            {
                                 Float t = distances[j];
                                 if_(t<1e29f, [&] {
                                     stack[sp] = make_uint2(refs[j], as<U>(t)); sp += 1u;
@@ -1803,7 +1856,8 @@ namespace cubemap
         static constexpr U TRACE_GROUP_Y = 8u;
         void update_motion_rate(bool moving, std::chrono::steady_clock::time_point now)
         {
-            if (moving && _last_frame_moving) {{
+            if (moving && _last_frame_moving)
+            {
                 const float dt = std::chrono::duration<float, std::milli>(now-_last_render).count();
                 _moving_ms = _moving_ms>0.f?_moving_ms*.85f+dt*.15f:dt;
             }else if (moving)_moving_ms = 0.f;
@@ -1837,7 +1891,7 @@ namespace cubemap
 
         static bool same_view(const View &a, const View &b)
         {
-            auto same = [](F3 x, F3 y) {{return x.x == y.x && x.y == y.y && x.z == y.z; };
+            auto same = [](F3 x, F3 y) {return x.x == y.x && x.y == y.y && x.z == y.z; };
             return same(a.position, b.position) && same(a.forward, b.forward) && same(a.right, b.right) && 
                 same(a.up, b.up) && a.tan_half_fov == b.tan_half_fov;
         }
@@ -2019,12 +2073,12 @@ namespace cubemap
             const auto full = _primary_visibility.size();
             return _gpu.compile<2>([&, full](ImageUInt previous_hits, ImageUInt current_hits,
                 Float3 eye, Float3 forward, Float3 right, Float3 up, Float3 probe,
-                UInt ready, UInt row_offset) {{
+                UInt ready, UInt row_offset) {
                 set_block_size(8u, TRACE_GROUP_Y);
                 auto xy = dispatch_id().xy()+make_uint2(0u, row_offset);
                 auto size = make_uint2(full.x, full.y);
                 UInt hit = INVALID; Float dist = 1e30f;
-                primary_reflection(xy, size, eye, forward, right, up, [&](UInt2 q, Float3 p, Float3 gn, Float3 l, Float eps, const detail::probes::Surface &) {{
+                primary_reflection(xy, size, eye, forward, right, up, [&](UInt2 q, Float3 p, Float3 gn, Float3 l, Float eps, const detail::probes::Surface &) {
                     auto result = trace_sample(q.x, p, p+gn*eps, l, probe, ready, previous_hits.read(xy/STEP).x);
                     dist = result.first; hit = result.second;
                 });
@@ -2046,10 +2100,12 @@ namespace cubemap
             const U target_triangles = _scene.triangle_count >= 1000000u?2048u:1024u;
             const auto &nodes = geometry.nodes;
             const U total = U(geometry.triangles.size());
-            for (U i = 0u; i<nodes.size(); ) {{
+            for (U i = 0u; i<nodes.size(); )
+            {
                 const auto &node = nodes[i];
                 const U end = node.escape<nodes.size()?nodes[node.escape].first:total;
-                if (node.count || end-node.first <= target_triangles) {{
+                if (node.count || end-node.first <= target_triangles)
+                {
                     const double extent = std::max(std::abs(double(node.lo[0])), std::abs(double(node.hi[0])))+
                         std::max(std::abs(double(node.lo[1])), std::abs(double(node.hi[1])))+
                         std::max(std::abs(double(node.lo[2])), std::abs(double(node.hi[2])));
@@ -2158,16 +2214,18 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             const double eye_extent = std::abs(double(eye.x))+std::abs(double(eye.y))+std::abs(double(eye.z));
             struct Plane {double x, y, z, d; bool px, py, pz; };
             std::array<Plane, 5> planes{};
-            for (U k = 0; k<5u; ++k) {{
+            for (U k = 0; k<5u; ++k)
+            {
                 const auto n = normals[k];
                 planes[k] = {double(n.x), double(n.y), double(n.z),
                     constants[k]-double(n.x)*eye.x-double(n.y)*eye.y-double(n.z)*eye.z,
                     n.x >= 0.f, n.y >= 0.f, n.z >= 0.f};
             }
-            auto outside = [&](const RasterRange &range) {{
+            auto outside = [&](const RasterRange &range) {
                 const double extent = range.extent+eye_extent;
                 const double guard = 1e-5*(1.+extent*scale);
-                for (const auto &n:planes) {{
+                for (const auto &n:planes)
+                {
                     const double x = n.x*double(n.px?range.hi.x:range.lo.x);
                     const double y = n.y*double(n.py?range.hi.y:range.lo.y);
                     const double z = n.z*double(n.pz?range.hi.z:range.lo.z);
@@ -2179,7 +2237,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // IDs. Coalesce nearby visible ranges to bound CPU draw overhead.
             auto &spans = _raster_spans;
             spans.clear();
-            for (const auto &range:_raster_ranges) {{
+            for (const auto &range:_raster_ranges)
+            {
                 if (outside(range))continue;
                 if (!spans.empty() && range.first <= spans.back().end+128u)
                     spans.back().end = range.end;
@@ -2188,28 +2247,31 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // Bound draw-call overhead by filling the smallest rejected gaps
             // first. This can only submit extra geometry, never remove it.
             const size_t max_spans = _scene.triangle_count >= 1000000u?128u:64u;
-            if (spans.size()>max_spans) {{
+            if (spans.size()>max_spans)
+            {
                 auto &gaps = _raster_gaps;
                 gaps.clear();
                 for (size_t i = 1u; i<spans.size(); ++i)
                     gaps.push_back({spans[i].first-spans[i-1u].end, i});
                 const size_t merge_count = spans.size()-max_spans;
                 std::nth_element(gaps.begin(), gaps.begin()+merge_count, gaps.end(),
-                    [](const RasterGap &a, const RasterGap &b) {{return a.size<b.size; });
+                    [](const RasterGap &a, const RasterGap &b) {return a.size<b.size; });
                 auto &merge = _raster_merge;
                 merge.assign(spans.size(), 0u);
                 for (size_t i = 0u; i<merge_count; ++i)merge[gaps[i].index] = true;
                 size_t write = 0u;
-                for (size_t i = 1u; i<spans.size(); ++i) {{
+                for (size_t i = 1u; i<spans.size(); ++i)
+                {
                     if (merge[i])spans[write].end = spans[i].end;
                     else spans[++write] = spans[i];
                 }
                 spans.resize(write+1u);
             }
-            if (primary) {{_submitted_triangles = 0u; _submitted_spans = U(spans.size()); }
+            if (primary) {_submitted_triangles = 0u; _submitted_spans = U(spans.size()); }
             draws.reserve(spans.size()+1u);
             draws.emplace_back(luisa::span<VertexBufferView const>{}, 3u, 1u, 0u);
-            for (const auto &span:spans) {{
+            for (const auto &span:spans)
+            {
                 if (primary)_submitted_triangles += span.end-span.first;
                 draws.emplace_back(luisa::span<VertexBufferView const>{},
                     (span.end-span.first)*3u, 1u, 0u, int(span.first*3u+3u));
@@ -2234,7 +2296,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             {
                 if (bindings[i].kind != NativeShaderResourceKind::StructuredBuffer)
                     throw std::runtime_error("Unexpected static raster binding");
-                switch (bindings[i].register_index) {{
+                switch (bindings[i].register_index)
+                {
                     case 0u:launcher.add_buffer_by_index(i, _scene.positions.view(), Usage::READ); break;
                     case 1u:launcher.add_buffer_by_index(i, _scene.triangle_indices.view(), Usage::READ); break;
                     case 2u:launcher.add_buffer_by_index(i, _scene.vertex_blocks.view(), Usage::READ); break;
@@ -2300,9 +2363,12 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                             f = mirror+(1.f-mirror)*(x2*x2*x);
                             if_((dot(n, l)>0.f)&(dot(gn, l)>0.f), [&] {
                                 Float eps = max(1e-5f, 1e-6f*max(abs(p.x), max(abs(p.y), abs(p.z))));
-                                if constexpr(Preview) {{
+                                if constexpr(Preview)
+                                {
                                     reflected = hit_for_ray(xy, size, id, p, gn, l, eps, surface);
-                                } else {
+                                }
+                                else
+                                {
                                     auto q = hit_for_ray(xy, size, id, p, gn, l, eps);
                                     reflected = sky;
                                     if_(q.x != INVALID, [&] {
@@ -2329,10 +2395,10 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         {
             using namespace luisa::compute;
             return _gpu.compile<2>([&](ImageFloat output, ImageUInt reflection_hits, Float3 eye, Float3 forward, Float3 right, Float3 up,
-                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {{
+                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {
                 set_block_size(8u, 8u);
                 shade_pixel<>(output, eye, forward, right, up, mirror, materials, sun, sky, light_f, light_r, light_u, light_valid,
-                    [&](UInt2 xy, UInt2, UInt, Float3, Float3, Float3, Float) {{return reflection_hits.read(xy); });
+                    [&](UInt2 xy, UInt2, UInt, Float3, Float3, Float3, Float) {return reflection_hits.read(xy); });
             });
         }
 
@@ -2341,11 +2407,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace luisa::compute;
             return _gpu.compile<2>([&](ImageFloat output, ImageUInt samples,
                 Float3 eye, Float3 forward, Float3 right, Float3 up, Float3 probe, UInt ready,
-                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {{
+                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {
                 set_block_size(8u, TRACE_GROUP_Y);
                 if_(_repair_mask->read(dispatch_id().xy()).x != 0u, [&] {
                     shade_pixel<>(output, eye, forward, right, up, mirror, materials, sun, sky, light_f, light_r, light_u, light_valid,
-                        [&](UInt2 xy, UInt2, UInt id, Float3 p, Float3 gn, Float3 l, Float eps) {{
+                        [&](UInt2 xy, UInt2, UInt id, Float3 p, Float3 gn, Float3 l, Float eps) {
                             auto result = trace_sample(id, p, p+gn*eps, l, probe, ready, samples.read(xy/STEP).x);
                             return make_uint4(result.second, as<U>(result.first), 0u, 0u);
                         });
@@ -2363,7 +2429,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             return _gpu.compile<2>([&, full](ImageFloat color, ImageUInt previous_hits, ImageUInt current_hits,
                 Float3 eye, Float3 forward, Float3 right, Float3 up, Float3 probe, UInt ready, UInt history,
                 Float3 old_eye, Float3 old_forward, Float3 old_right, Float3 old_up,
-                UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {{
+                UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {
                 set_block_size(8u, TRACE_GROUP_Y);
                 auto cell = dispatch_id().xy();
                 auto size = make_uint2(full.x, full.y);
@@ -2371,7 +2437,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 UInt hit = INVALID, receiver = INVALID, mesh = INVALID;
                 Float depth = 1e30f, encoded = 0.f;
                 Float3 rgb = sky;
-                primary_reflection(xy, size, eye, forward, right, up, [&](UInt2 q, Float3 p, Float3 gn, Float3 l, Float eps, const detail::probes::Surface &surface) {{
+                primary_reflection(xy, size, eye, forward, right, up, [&](UInt2 q, Float3 p, Float3 gn, Float3 l, Float eps, const detail::probes::Surface &surface) {
                     receiver = q.x; mesh = surface.mesh; depth = as<float>(q.y);
                     // The RGB8 normal key is exactly representable in FP32.
                     auto v = clamp(surface.normal*.5f+.5f, make_float3(0.f), make_float3(1.f))*255.f+.5f;
@@ -2396,11 +2462,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             using namespace luisa::compute; using namespace detail::probes;
             return _gpu.compile<2>([&](ImageFloat output, ImageFloat color, ImageUInt meta,
                 Float3 eye, Float3 forward, Float3 right, Float3 up,
-                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {{
+                Float mirror, UInt materials, Float3 sun, Float3 sky, Float3 light_f, Float3 light_r, Float3 light_u, UInt light_valid) {
                 set_block_size(8u, 8u);
                 Bool repair = false;
                 shade_pixel<true>(output, eye, forward, right, up, mirror, materials, sun, sky, light_f, light_r, light_u, light_valid,
-                    [&](UInt2 xy, UInt2 size, UInt id, Float3 p, Float3, Float3, Float, const detail::probes::Surface &surface) {{
+                    [&](UInt2 xy, UInt2 size, UInt id, Float3 p, Float3, Float3, Float, const detail::probes::Surface &surface) {
                         auto grid = (size+STEP-1u)/STEP;
                         auto pos = (make_float2(cast<float>(xy.x), cast<float>(xy.y))-float(STEP/2u))/float(STEP);
                         auto base = floor(pos), frac = pos-base;
@@ -2408,7 +2474,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         Float3 sum = make_float3(0.f);
                         Float total = 0.f;
                         Bool seen_hit = false, seen_miss = false, rejected = false;
-                        for (U k = 0u; k<4u; ++k) {{
+                        for (U k = 0u; k<4u; ++k)
+                        {
                             Float w = (k&1u?frac.x:1.f-frac.x)*(k&2u?frac.y:1.f-frac.y);
                             if_(w>0.f, [&] {
                                 Int x = cast<int>(base.x)+int(k&1u), y = cast<int>(base.y)+int(k>>1u);
@@ -2456,7 +2523,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             for (auto &hits:_preview_hits)hits = gpu.create_image<U>(luisa::compute::PixelStorage::INT4, preview_size);
             _preview_color = gpu.create_image<float>(luisa::compute::PixelStorage::FLOAT4, preview_size);
             _repair_mask = gpu.create_image<U>(luisa::compute::PixelStorage::INT1, resolution);
-            if (_scene.texture_count) {{
+            if (_scene.texture_count)
+            {
                 using namespace luisa::compute;
                 _srgb_lut = gpu.create_buffer<float>(256u);
                 _prepare_srgb = gpu.compile<1>([&] {
@@ -2489,11 +2557,13 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             ImGui::ProgressBar(float(_face)/6.f, ImVec2(-1.f, 0.f), label);
             if (_moving_ms>0.f)ImGui::Text("Moving frame interval: %.2f ms (%.1f FPS)", _moving_ms, 1000.f/_moving_ms);
             ImGui::Text("Primary raster: %u triangles / %u spans", _submitted_triangles, _submitted_spans);
-            if (_preview_active) {{
+            if (_preview_active)
+            {
                 const auto size = _primary_visibility.size();
                 const U rays = ((size.x+STEP-1u)/STEP)*((size.y+STEP-1u)/STEP);
                 ImGui::Text("Moving reflections: 4x4 | %u grid samples + edge repair", rays);
-                if (_refine_row) {{
+                if (_refine_row)
+                {
                     const auto h = _primary_visibility.size().y;
                     ImGui::ProgressBar(float(_refine_row)/float(h), ImVec2(-1.f, 0.f), "Restoring exact reflections");
                 }
@@ -2521,7 +2591,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             // alongside interactive camera motion. Resume after a short
             // quiet period so intermittent input does not cause bake spikes.
             const auto now = std::chrono::steady_clock::now();
-            if (moving) {{_last_motion = now; _refine_row = 0u; }
+            if (moving) {_last_motion = now; _refine_row = 0u; }
             const bool settled = now-_last_motion >= MOTION_QUIET;
             update_motion_rate(moving, now);
             // Never stack up idle work behind the GPU. Query completion
@@ -2533,21 +2603,24 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             _bake_deferred = !allow_bake && (capture_pending || lighting_pending);
             const bool capture_now = allow_bake && capture_pending && (_capture_turn || !lighting_pending);
             if (allow_bake && capture_pending)_capture_turn = !_capture_turn;
-            bool changed = _lighting.update(stream, settings, [&](F3 eye, F3 f, F3 r, F3 u, float extent, float ortho, bool sun) {{
+            bool changed = _lighting.update(stream, settings, [&](F3 eye, F3 f, F3 r, F3 u, float extent, float ortho, bool sun) {
                 auto &visibility = sun?_sun_visibility:_shadow_visibility;
                 auto &depth = sun?_sun_depth:_shadow_depth;
                 U side = sun?detail::DirectLighting::SUN_SIDE:detail::DirectLighting::SIDE;
                 draw(stream, visibility, depth, eye, f, r, u, extent, .0001f, side, side, ortho);
             }, allow_bake && !capture_now, now-_last_motion<std::chrono::seconds(1));
-            if (capture_now) {{
+            if (capture_now)
+            {
                 raster_capture(stream, _probe_origin, _face);
                 ++_face;
             }
-            if (capture_now || (allow_bake && lighting_pending)) {{
+            if (capture_now || (allow_bake && lighting_pending))
+            {
                 stream<<_background_done.signal();
                 _background_inflight = true;
             }
-            if (moving) {{
+            if (moving)
+            {
                 draw(stream, _primary_visibility, _primary_depth, view.position, view.forward, view.right, view.up,
                     view.tan_half_fov, .0001f, size.x, size.y);
                 _visibility_view = view;
@@ -2560,9 +2633,11 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _shaded_settings = settings; _shaded_output = &output;
                 return true;
             };
-            if (settings.reflectivity>0.f && !_reflection_valid) {{
+            if (settings.reflectivity>0.f && !_reflection_valid)
+            {
                 // Always establish a 4x4 preview before starting exact refinement.
-                if (!_preview_active || refresh) {{
+                if (!_preview_active || refresh)
+                {
                     const auto old = _hit_view.value_or(view);
                     const auto old_right = old.right/(old.tan_half_fov*float(size.x)/float(size.y));
                     const auto old_up = old.up/old.tan_half_fov;
@@ -2583,7 +2658,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                         lights.sun, lights.sky, lights.f, lights.r, lights.u, lights.valid).dispatch(size);
                     return published();
                 }
-                if (settled && background_ready && _refine_row<size.y) {{
+                if (settled && background_ready && _refine_row<size.y)
+                {
                     const U rows = std::min(std::max(1u, size.y/32u), size.y-_refine_row);
                     stream<<_trace_raster(_preview_hits[_preview_index], _reflection_hits,
                         view.position, view.forward, ray_right, ray_up, _probe_origin, _face, _refine_row)
@@ -2595,7 +2671,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
                 _reflection_valid = true; _preview_active = false; _refine_row = 0u;
                 changed = true;
             }
-            if (settings.reflectivity <= 0.f && _preview_active) {{
+            if (settings.reflectivity <= 0.f && _preview_active)
+            {
                 _preview_active = false; _refine_row = 0u;
             }
             if (!changed && !refresh)return false;
@@ -2636,9 +2713,9 @@ public:
     {}
 
     Cubemap(const Cubemap &) = delete;
-    Cubemap &operator = (const Cubemap &) = delete;
-    Cubemap(Cubemap && ) = delete;
-    Cubemap &operator = (Cubemap && ) = delete;
+    Cubemap &operator=(const Cubemap &) = delete;
+    Cubemap(Cubemap &&) = delete;
+    Cubemap &operator=(Cubemap &&) = delete;
 
     bool render(luisa::compute::Stream &stream, const nanite_camera &camera)
     {
@@ -2657,7 +2734,7 @@ public:
     void draw(luisa::compute::ImageFloat image, luisa::compute::Float exposure = 0.f) const
     {
         auto xy = luisa::compute::dispatch_id().xy();
-        auto rgb = cubemap::safe_radiance(_image->read(xy).xyz(),
+        luisa::compute::Float3 rgb = cubemap::safe_radiance(_image->read(xy).xyz(),
             luisa::compute::make_float3(0.f)) * luisa::compute::exp2(exposure);
         rgb = rgb / (1.f + rgb);
 
