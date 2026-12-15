@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cctype>
 #include <cstdio>
@@ -63,8 +64,7 @@ typedef struct Reference {
 } Reference;
 
 typedef struct Experiment {
-    std::string name;
-    std::unique_ptr<research::Experiment> algorithm;
+    std::unique_ptr<research::ReflectionExperiment> algorithm;
     lcompute::Image<float> image;
     Shader<lcompute::Image<float>, float> shader;
     bool valid = false;
@@ -184,13 +184,11 @@ namespace renderer
     static nanite_scene_info SCENE_INFO{};
     static Camera *CAMERA = nullptr;
     static Reference REFERENCE;
-    static std::vector<std::unique_ptr<Experiment>> EXPERIMENTS;
+    static std::array<Experiment,2> EXPERIMENTS;
     static Comparison COMPARISON;
 
     static size_t TRIANGLES = 0, NODES = 0, UNSUPPORTED = 0;
     static uint32_t FRAME = 0, CHECK_SPP = 0;
-    static constexpr uint32_t REFERENCE_SETTLE_FRAMES=3u;
-    static uint32_t CAMERA_STILL_FRAMES=REFERENCE_SETTLE_FRAMES;
     static auto CAMERA_LAST_MOTION=std::chrono::steady_clock::now();
     static uint64_t REVISION = 1;
     static constexpr uint32_t REFERENCE_SEED = 0x9d872b31u;
@@ -212,14 +210,13 @@ namespace renderer
         ++REVISION;
 
         for (auto &experiment : EXPERIMENTS)
-            experiment->valid = false;
+            experiment.valid = false;
 
         COMPARISON.measured = false;
     }
 
     static void update_camera()
     {
-        CAMERA_STILL_FRAMES=std::min(CAMERA_STILL_FRAMES+1u,REFERENCE_SETTLE_FRAMES);
         if (!CAMERA_HOVERED) return;
 
         auto pos = CAMERA->pos;
@@ -233,7 +230,6 @@ namespace renderer
         if (pos.x != CAMERA->pos.x || pos.y != CAMERA->pos.y ||
             pos.z != CAMERA->pos.z || yaw != CAMERA->yaw || pitch != CAMERA->pitch)
         {
-            CAMERA_STILL_FRAMES=0u;
             CAMERA_LAST_MOTION=std::chrono::steady_clock::now();
             reset();
         }
@@ -260,15 +256,14 @@ namespace renderer
 
             ImGui::Separator();
             if(research::reflections::edit_settings(REFLECTIONS))reset();
-            for(const auto &experiment:EXPERIMENTS)
-                if(experiment->algorithm)experiment->algorithm->bake_progress();
+            EXPERIMENTS[1].algorithm->bake_progress();
             ImGui::Separator();
             ImGui::Checkbox("Show reference",&SHOW_REFERENCE);
             ImGui::Checkbox("Pause reference", &REFERENCE.paused);
             if (ImGui::Checkbox("Independent reference self-check", &SELF_CHECK))
             {
                 CHECK_SPP = 0;
-                EXPERIMENTS[0]->valid = false;
+                EXPERIMENTS[0].valid = false;
                 COMPARISON.measured = false;
             }
 
@@ -306,18 +301,14 @@ namespace renderer
         return {
             CAMERA->pos, forward, right, cross3(right, forward),
             CAMERA->view().tan_half_fov_y, REFLECTIONS.environment,
-            REVISION, FRAME, seed, static_cast<uint32_t>(REFERENCE.depth)
+            seed, static_cast<uint32_t>(REFERENCE.depth)
         };
     }
 
     static bool reference_deferred()
     {
-        if(CAMERA_STILL_FRAMES<REFERENCE_SETTLE_FRAMES||
-            std::chrono::steady_clock::now()-CAMERA_LAST_MOTION<std::chrono::milliseconds(160))
-            return true;
-        for(const auto &experiment:EXPERIMENTS)
-            if(experiment->algorithm&&experiment->algorithm->motion_preview_active())return true;
-        return false;
+        return std::chrono::steady_clock::now()-CAMERA_LAST_MOTION<std::chrono::milliseconds(160)||
+            EXPERIMENTS[1].algorithm->motion_preview_active();
     }
 
     static void path_trace(
@@ -369,18 +360,14 @@ namespace renderer
 
         if (SELF_CHECK)
         {
-            auto &check = *EXPERIMENTS[0];
+            auto &check = EXPERIMENTS[0];
             path_trace(check.image, CHECK_SPP, CANDIDATE_SEED);
             check.valid = CHECK_SPP != 0;
         }
 
-        for (size_t i = 1; i < EXPERIMENTS.size(); ++i)
-        {
-            auto &experiment = *EXPERIMENTS[i];
-
-            auto input=frame(CANDIDATE_SEED+uint32_t(i)*0x9e3779b9u);
-            experiment.valid=experiment.algorithm->render(init::STREAM,input,experiment.image);
-        }
+        auto &experiment=EXPERIMENTS[1];
+        experiment.algorithm->render(init::STREAM,frame(CANDIDATE_SEED),experiment.image);
+        experiment.valid=true;
     }
 
     template<typename... Args>
@@ -423,25 +410,16 @@ namespace renderer
 
     static const char *experiment_name(size_t index)
     {
-        return index == 0 ? "Reference self-check" : EXPERIMENTS[index]->algorithm->name();
+        return index == 0 ? "Reference self-check" : "Direct lighting + parallax reflections";
     }
 
     static void experiments()
     {
-        if (EXPERIMENTS.size() == 1)
-        {
-            ImGui::SetNextWindowPos({630, 5}, ImGuiCond_FirstUseEver);
-            ImGui::SetNextWindowSize({645, 335}, ImGuiCond_FirstUseEver);
-            if (ImGui::Begin("Realtime | Experiment"))
-                ImGui::TextUnformatted("No experiment available.");
-            ImGui::End();
-        }
-
         for (size_t i = 0; i < EXPERIMENTS.size(); ++i)
         {
             if (i == 0 && (!SHOW_REFERENCE || !SELF_CHECK)) continue;
 
-            auto &experiment = *EXPERIMENTS[i];
+            auto &experiment = EXPERIMENTS[i];
             auto &shader = experiment.shader;
 
             auto display = ImGui::GetIO().DisplaySize;
@@ -517,7 +495,7 @@ namespace renderer
                 ImGui::EndCombo();
             }
 
-            auto &experiment = *EXPERIMENTS[COMPARISON.selected];
+            auto &experiment = EXPERIMENTS[COMPARISON.selected];
 
             if (REFERENCE.spp && experiment.valid)
             {
@@ -612,33 +590,20 @@ namespace init
 
     static void experiments(const research::Geometry &geometry)
     {
-        auto algorithms = research::make_experiments(GPU,STREAM,*::renderer::GEOMETRY,geometry,RESOLUTION,
+        auto &experiments=::renderer::EXPERIMENTS;
+        experiments[1].algorithm=std::make_unique<research::ReflectionExperiment>(
+            GPU,STREAM,*::renderer::GEOMETRY,geometry,RESOLUTION,
             ::renderer::REFLECTIONS,::renderer::INITIAL_PROBE);
-        algorithms.insert(algorithms.begin(), std::unique_ptr<research::Experiment>{});
-
-        for (auto &algorithm : algorithms)
-        {
-            auto index = ::renderer::EXPERIMENTS.size();
-            if (index != 0 && !algorithm) continue;
-
-            auto experiment = std::make_unique<Experiment>();
-            experiment->algorithm = std::move(algorithm);
-            experiment->name = index == 0 ? "Validation | Reference self-check" :
-                std::string(index == 1 ? "Realtime | " : "Comparison | ") +
-                experiment->algorithm->name();
-
-            experiment->name += "###algorithm" + std::to_string(index);
-            experiment->image = GPU.create_image<float>(lcompute::PixelStorage::FLOAT4, RESOLUTION);
-
-            experiment->shader=shader<lcompute::Image<float>,float>(
-                experiment->name.c_str(),[](lcompute::ImageFloat image,lcompute::ImageFloat source,lcompute::Float exposure){
+        const char *names[]={"Validation | Reference self-check","Realtime | Direct lighting + parallax reflections"};
+        for(size_t i=0;i<experiments.size();++i){
+            auto &experiment=experiments[i];
+            experiment.image=GPU.create_image<float>(lcompute::PixelStorage::FLOAT4,RESOLUTION);
+            experiment.shader=shader<lcompute::Image<float>,float>(names[i],
+                [](lcompute::ImageFloat image,lcompute::ImageFloat source,lcompute::Float exposure){
                     research::display(image,source,exposure);
                 });
-
-            ::renderer::EXPERIMENTS.push_back(std::move(experiment));
         }
-
-        ::renderer::COMPARISON.selected = ::renderer::EXPERIMENTS.size() > 1 ? 1 : 0;
+        ::renderer::COMPARISON.selected=1;
     }
 
     static void nanite()
@@ -751,10 +716,10 @@ namespace init
             ERROR_SHADER.unregister(WINDOW);
 
             for (auto &experiment : ::renderer::EXPERIMENTS)
-                experiment->shader.unregister(WINDOW);
+                experiment.shader.unregister(WINDOW);
         }
 
-        ::renderer::EXPERIMENTS.clear();
+        for(auto &experiment : ::renderer::EXPERIMENTS)experiment={};
         for (auto &shader : SHADERS) shader = {};
         REFERENCE_SHADER = {};
         ERROR_SHADER = {};
