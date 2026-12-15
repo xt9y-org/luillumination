@@ -26,7 +26,7 @@ namespace research
         void render(lcompute::Stream &stream,const Frame &frame,lcompute::Image<float> &output)
         {
             if(_renderer.render(stream,{frame.position,frame.forward,frame.right,frame.up,frame.tan_half_fov},
-                _settings,output,true))++_output_revision;
+                _settings,output))++_output_revision;
         }
     };
 }
