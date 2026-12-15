@@ -22,7 +22,7 @@ namespace research
     namespace lcompute = luisa::compute;
 
     struct GpuScene {
-        lcompute::Buffer<luisa::float4> positions,triangle_attributes,bounds,materials;
+        lcompute::Buffer<luisa::float4> positions,triangle_attributes,bounds;
         lcompute::Buffer<luisa::uint2> triangle_indices;
         lcompute::Buffer<uint32_t> vertex_blocks;
         static constexpr uint32_t vertex_block_size=64u;
@@ -30,10 +30,10 @@ namespace research
         lcompute::Buffer<luisa::uint4> nodes, texture_info;
         lcompute::Buffer<luisa::float4> triangle_uv;
         lcompute::Buffer<uint32_t> texture_pixels, corner_normals;
-        uint32_t texture_count = 0u, mesh_count = 0u;
+        uint32_t texture_count = 0u;
         lcompute::Buffer<uint32_t> lights;
         lcompute::Buffer<float> light_cdf;
-        uint32_t node_count{}, light_count{}, material_count{};
+        uint32_t node_count{}, light_count{};
         float extent{};
         luisa::float3 scene_min{}, scene_max{};
         size_t bytes{};
@@ -51,16 +51,8 @@ namespace research
         lcompute::Float4 field(lcompute::UInt id,uint32_t k) const
         {
             using namespace lcompute;
-            if(k>=3u)return triangle_attributes->read(id*2u+k-3u);
-            UInt base=vertex_blocks->read(id/vertex_block_size);
-            auto info=triangle_indices->read(id);
-            auto a=positions->read(base+(info.x&255u)).xyz();
-            if(k==0u)return make_float4(a,cast<float>(info.y));
-            auto p=positions->read(base+((info.x>>(8u*k))&255u)).xyz();
-            return make_float4(p-a,0.f);
+            return triangle_attributes->read(id*2u+k-3u);
         }
-
-        lcompute::UInt mesh(lcompute::UInt id) const {return triangle_indices->read(id).y;}
 
         GpuScene(lcompute::Device &gpu, lcompute::Stream &stream, const Geometry &geometry)
         {
@@ -147,7 +139,6 @@ namespace research
                 material_textures[i] = id;
                 loaded_textures.emplace(std::move(key), id);
             }
-            mesh_count = geometry.mesh_count;
             texture_count = uint32_t(texture_desc.size());
             if (texture_count) uv.reserve(geometry.triangles.size() * 2u);
             triangle_count=uint32_t(geometry.triangles.size());
@@ -202,15 +193,6 @@ namespace research
                 n.push_back(luisa::make_uint4(node.escape, node.first, node.count, 0u));
             }
 
-            std::vector<luisa::float4> m;
-            for (const auto &material : geometry.materials)
-            {
-                m.push_back(pack(material.emission, std::clamp(material.roughness, .04f, 1.f)));
-                m.push_back(luisa::make_float4(std::clamp(material.metallic, 0.f, 1.f), 0.f, 0.f, 0.f));
-            }
-            material_count = static_cast<uint32_t>(geometry.materials.size());
-            if (m.empty()) m.resize(2);
-            materials = gpu.create_buffer<luisa::float4>(m.size());
             scene_min = luisa::make_float3(geometry.lo[0], geometry.lo[1], geometry.lo[2]);
             scene_max = luisa::make_float3(geometry.hi[0], geometry.hi[1], geometry.hi[2]);
             extent = std::max({geometry.hi[0] - geometry.lo[0],
@@ -252,13 +234,13 @@ namespace research
             light_cdf=gpu.create_buffer<float>(cdf.size());
 
             bytes = vertices.size()*sizeof(vertices[0])+indices.size()*sizeof(indices[0])+blocks.size()*sizeof(blocks[0])+t.size() * sizeof(t[0]) + b.size() * sizeof(b[0]) +
-                n.size() * sizeof(n[0]) + cdf.size()*sizeof(float) + light_ids.size() * sizeof(uint32_t) + m.size() * sizeof(m[0]) +
+                n.size() * sizeof(n[0]) + cdf.size()*sizeof(float) + light_ids.size() * sizeof(uint32_t) +
                 normals.size()*sizeof(uint32_t) + uv.size() * sizeof(uv[0]) + texture_desc.size() * sizeof(texture_desc[0]) + pixels.size() * sizeof(pixels[0]);
 
             stream << light_cdf.copy_from(cdf.data()) << corner_normals.copy_from(normals.data()) << positions.copy_from(vertices.data()) << triangle_indices.copy_from(indices.data())
                 <<vertex_blocks.copy_from(blocks.data())<<triangle_attributes.copy_from(t.data())<< bounds.copy_from(b.data())
                 << nodes.copy_from(n.data()) << lights.copy_from(light_ids.data())
-                << materials.copy_from(m.data()) << triangle_uv.copy_from(uv.data())
+                << triangle_uv.copy_from(uv.data())
                 << texture_info.copy_from(texture_desc.data()) << texture_pixels.copy_from(pixels.data())
                 << lcompute::synchronize();
             std::fprintf(stderr,"[geometry] %u triangles | %zu shared vertices | %.2f MiB triangle data\n",triangle_count,vertices.size(),
@@ -354,11 +336,11 @@ namespace research
         return sample_base_color(scene,id,[&]{return TextureCoordinates{b,c,denom};},srgb_lut);
     }
 
-    static auto base_color(const GpuScene &scene,lcompute::UInt id,lcompute::Float3 p)
+    static auto base_color(const GpuScene &scene,lcompute::UInt id,lcompute::Float3 p,
+        const GpuScene::TriangleVertices &vertices)
     {
         using namespace lcompute;
         return sample_base_color(scene,id,[&]{
-            auto vertices=scene.vertices(id);
             auto e1=vertices.b-vertices.a,e2=vertices.c-vertices.a;
             auto delta=p-vertices.a,g=cross(e1,e2);
             Float denom=dot(g,g),safe=max(denom,1e-20f);
@@ -374,71 +356,71 @@ namespace research
         const auto &boxes=scene.bounds;
         const auto &nodes=scene.nodes;
         const uint32_t nn=scene.node_count;
-                Float best = far_t;
-                UInt hit = 0xffffffffu;
-                UInt node = 0u;
+        Float best = far_t;
+        UInt hit = 0xffffffffu;
+        UInt node = 0u;
 
-                loop([&] {
-                    if_(node >= nn, [&] { break_(); });
-                    if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
+        loop([&] {
+            if_(node >= nn, [&] { break_(); });
+            if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
 
-                    auto meta = nodes->read(node);
-                    auto lo = boxes->read(node * 2u).xyz();
-                    auto hi = boxes->read(node * 2u + 1u).xyz();
+            auto meta = nodes->read(node);
+            auto lo = boxes->read(node * 2u).xyz();
+            auto hi = boxes->read(node * 2u + 1u).xyz();
 
-                    Float near_t = 0.f;
-                    Float end_t = best;
-                    Bool valid = true;
+            Float near_t = 0.f;
+            Float end_t = best;
+            Bool valid = true;
 
-                    for (uint32_t a = 0; a < 3; ++a)
+            for (uint32_t a = 0; a < 3; ++a)
+            {
+                if_(abs(direction[a]) < 1e-20f, [&] {
+                    valid = valid & (origin[a] >= lo[a]) & (origin[a] <= hi[a]);
+                }).else_([&] {
+                    Float a0 = (lo[a] - origin[a]) / direction[a];
+                    Float a1 = (hi[a] - origin[a]) / direction[a];
+
+                    near_t = max(near_t, min(a0, a1));
+                    end_t = min(end_t, max(a0, a1));
+                });
+            }
+
+            if_(valid & (near_t <= end_t), [&] {
+                if_(meta.z == 0u, [&] {
+                    node += 1u;
+                }).else_([&] {
+                    for (auto i : dynamic_range(meta.y, meta.y + meta.z))
                     {
-                        if_(abs(direction[a]) < 1e-20f, [&] {
-                            valid = valid & (origin[a] >= lo[a]) & (origin[a] <= hi[a]);
-                        }).else_([&] {
-                            Float a0 = (lo[a] - origin[a]) / direction[a];
-                            Float a1 = (hi[a] - origin[a]) / direction[a];
+                        auto vertices=scene.vertices(i);
+                        auto a=vertices.a,e1=vertices.b-a,e2=vertices.c-a;
+                        auto p = cross(direction, e2);
+                        Float det = dot(e1, p);
 
-                            near_t = max(near_t, min(a0, a1));
-                            end_t = min(end_t, max(a0, a1));
+                        if_(abs(det) > 1e-12f, [&] {
+                            Float inv = 1.f / det;
+                            auto q0 = origin - a;
+                            Float u = dot(q0, p) * inv;
+                            auto q = cross(q0, e1);
+                            Float v = dot(direction, q) * inv;
+                            Float t = dot(e2, q) * inv;
+
+                            if_((u >= 0.f) & (v >= 0.f) & (u + v <= 1.f) &
+                                (t > 0.f) & (t < best), [&] {
+                                best = t;
+                                hit = i;
+                            });
                         });
+                        if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
                     }
 
-                    if_(valid & (near_t <= end_t), [&] {
-                        if_(meta.z == 0u, [&] {
-                            node += 1u;
-                        }).else_([&] {
-                            for (auto i : dynamic_range(meta.y, meta.y + meta.z))
-                            {
-                                auto vertices=scene.vertices(i);
-                                auto a=vertices.a,e1=vertices.b-a,e2=vertices.c-a;
-                                auto p = cross(direction, e2);
-                                Float det = dot(e1, p);
-
-                                if_(abs(det) > 1e-12f, [&] {
-                                    Float inv = 1.f / det;
-                                    auto q0 = origin - a;
-                                    Float u = dot(q0, p) * inv;
-                                    auto q = cross(q0, e1);
-                                    Float v = dot(direction, q) * inv;
-                                    Float t = dot(e2, q) * inv;
-
-                                    if_((u >= 0.f) & (v >= 0.f) & (u + v <= 1.f) &
-                                        (t > 0.f) & (t < best), [&] {
-                                        best = t;
-                                        hit = i;
-                                    });
-                                });
-                                if(any_hit)if_(hit!=0xffffffffu,[&]{break_();});
-                            }
-
-                            node = meta.x;
-                        });
-                    }).else_([&] {
-                        node = meta.x;
-                    });
+                    node = meta.x;
                 });
+            }).else_([&] {
+                node = meta.x;
+            });
+        });
 
-                return std::pair{best, hit};
+        return std::pair{best, hit};
     }
 
     // Independent optional ground-truth renderer; never called by direct lighting.
@@ -472,142 +454,140 @@ namespace research
             });
             return lo;
         };
-            auto rng = [&]() {
-                state = state * 747796405u + 2891336453u;
-                UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-                word = (word >> 22u) ^ word;
+        auto rng = [&]() {
+            state = state * 747796405u + 2891336453u;
+            UInt word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+            word = (word >> 22u) ^ word;
 
-                return cast<float>(word >> 8u) * (1.f / 16777216.f);
-            };
+            return cast<float>(word >> 8u) * (1.f / 16777216.f);
+        };
 
-            auto power = [](Float a, Float b) {
-                return a * a / max(a * a + b * b, 1e-30f);
-            };
+        auto power = [](Float a, Float b) {
+            return a * a / max(a * a + b * b, 1e-30f);
+        };
 
-            Float3 throughput = make_float3(1.f);
-            Float3 radiance = make_float3(0.f);
+        Float3 throughput = make_float3(1.f);
+        Float3 radiance = make_float3(0.f);
 
-            Float3 previous_point = origin;
-            Float previous_pdf = 0.f;
+        Float3 previous_point = origin;
+        Float previous_pdf = 0.f;
 
-            for (auto bounce : dynamic_range(max_depth))
+        for (auto bounce : dynamic_range(max_depth))
+        {
+            Float t=first_t;UInt id=first_id;
+            if_(bounce!=0u,[&]{
+                auto hit=reference_trace(scene,origin,dir,1e30f);
+                t=hit.first;id=hit.second;
+            });
+
+            if_(id == 0xffffffffu, [&] {
+                radiance+=throughput*environment;
+                break_();
+            });
+
+            auto vertices=scene.vertices(id);
+            auto e1=vertices.b-vertices.a,e2=vertices.c-vertices.a;
+            Float3 color = base_color(scene,id,origin+dir*t,vertices);
+            auto emission = scene.field(id,4u).xyz();
+
+            Float3 point = origin + dir * t;
+            Float3 n = normalize(cross(e1, e2));
+
+            if_(dot(n, dir) > 0.f, [&] { n = -n; });
+
+            Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
+            Float weight = 1.f;
+
+            // MIS on light hits.
+            if (nl > 0)
             {
-                Float t=first_t;UInt id=first_id;
-                if_(bounce!=0u,[&]{
-                    auto hit=reference_trace(scene,origin,dir,1e30f);
-                    t=hit.first;id=hit.second;
+                if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
+                    auto delta = point - previous_point;
+                    Float area = .5f * length(cross(e1, e2));
+                    Float pdf=dot(delta,delta)*probability(light_index(id))/
+                         max(area*abs(dot(n,dir)),1e-30f);
+
+                    weight = power(previous_pdf, pdf);
                 });
-
-                if_(id == 0xffffffffu, [&] {
-                    radiance+=throughput*environment;
-                    break_();
-                });
-
-                auto e1 = scene.field(id,1u).xyz();
-                auto e2 = scene.field(id,2u).xyz();
-                Float3 color = base_color(scene, id, origin + dir * t);
-                auto emission = scene.field(id,4u).xyz();
-
-                Float3 point = origin + dir * t;
-                Float3 n = normalize(cross(e1, e2));
-
-                if_(dot(n, dir) > 0.f, [&] { n = -n; });
-
-                Float eps = max(1e-5f, 1e-7f * max(abs(point.x), max(abs(point.y), abs(point.z))));
-                Float weight = 1.f;
-
-                // MIS on light hits.
-                if (nl > 0)
-                {
-                    if_((bounce > 0u) & (dot(emission, make_float3(1.f)) > 0.f), [&] {
-                        auto delta = point - previous_point;
-                        Float area = .5f * length(cross(e1, e2));
-                        Float pdf=dot(delta,delta)*probability(light_index(id))/
-                             max(area*abs(dot(n,dir)),1e-30f);
-
-                        weight = power(previous_pdf, pdf);
-                    });
-                }
-
-                radiance+=throughput*emission*weight;
-                if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
-
-                // Next-event estimation and power-heuristic MIS.
-                if (nl > 0)
-                {
-                    UInt index=choose_light(rng());
-                     UInt light_id=lights->read(index);
-                    auto la = scene.field(light_id,0u).xyz();
-                    auto le1 = scene.field(light_id,1u).xyz();
-                    auto le2 = scene.field(light_id,2u).xyz();
-                    auto le = scene.field(light_id,4u).xyz();
-
-                    Float a = sqrt(rng()), b = rng();
-                    auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
-                    auto delta = lp - point;
-                    Float dist2 = dot(delta, delta);
-                    Float dist = sqrt(dist2);
-                    Float3 ldir = delta / max(dist, 1e-12f);
-
-                    Float cos_s = max(0.f, dot(n, ldir));
-                    Float cos_l = abs(dot(normalize(cross(le1, le2)), -ldir));
-                    Float area = .5f * length(cross(le1, le2));
-
-                    if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) & (area>1e-12f), [&] {
-                        Float pdf=dist2*probability(index)/max(area*cos_l,1e-30f);
-                        Float bsdf = cos_s * .31830988618f;
-
-                        auto shadow_o = point + n * eps;
-                        auto shadow_delta = lp - shadow_o;
-                        Float shadow_dist = length(shadow_delta);
-                        auto [st, blocker] = reference_trace(scene,
-                            shadow_o, shadow_delta / max(shadow_dist, 1e-12f),
-                            max(shadow_dist - eps, 0.f)
-                        );
-
-                        if_(blocker == 0xffffffffu, [&] {
-                            // At the last bounce there is no competing BSDF light sample.
-                            Float mis = 1.f;
-
-                            if_(bounce + 1u < max_depth, [&] {
-                                mis = power(pdf, bsdf);
-                            });
-
-                            auto value=throughput*color*le*(bsdf*mis/max(pdf,1e-30f));
-                             radiance+=value;
-                        });
-                    });
-                }
-
-                if_(bounce + 1u >= max_depth, [&] { break_(); });
-
-                throughput *= color;
-
-                // Roulette is applied after NEE; surviving paths carry inverse survival weight.
-                Float survival = 1.f;
-
-                if_(bounce >= 3u, [&] {
-                    survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
-                    if_(rng() >= survival, [&] { break_(); });
-                    throughput /= survival;
-                });
-
-                Float r = sqrt(rng()), phi = 6.28318530718f * rng();
-                Float3 axis = make_float3(0.f, 1.f, 0.f);
-
-                if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
-
-                auto tangent = normalize(cross(axis, n));
-                auto bitangent = cross(n, tangent);
-
-                dir = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
-                    n * sqrt(max(0.f, 1.f - r * r)));
-
-                // MIS uses the conditional direction PDF. Roulette is independent of direction.
-                previous_pdf = max(dot(n, dir), 0.f) * .31830988618f;
-                previous_point = point;
-                origin = point + n * eps;
             }
+
+            radiance+=throughput*emission*weight;
+            if_(max(color.x, max(color.y, color.z)) <= 0.f, [&] { break_(); });
+
+            // Next-event estimation and power-heuristic MIS.
+            if (nl > 0)
+            {
+                UInt index=choose_light(rng());
+                UInt light_id=lights->read(index);
+                auto light=scene.vertices(light_id);
+                auto la=light.a,le1=light.b-la,le2=light.c-la;
+                auto le = scene.field(light_id,4u).xyz();
+
+                Float a = sqrt(rng()), b = rng();
+                auto lp = la + le1 * (a * (1.f - b)) + le2 * (a * b);
+                auto delta = lp - point;
+                Float dist2 = dot(delta, delta);
+                Float dist = sqrt(dist2);
+                Float3 ldir = delta / max(dist, 1e-12f);
+
+                Float cos_s = max(0.f, dot(n, ldir));
+                Float cos_l = abs(dot(normalize(cross(le1, le2)), -ldir));
+                Float area = .5f * length(cross(le1, le2));
+
+                if_((cos_s > 0.f) & (cos_l > 1e-8f) & (dist > 2.f * eps) & (area>1e-12f), [&] {
+                    Float pdf=dist2*probability(index)/max(area*cos_l,1e-30f);
+                    Float bsdf = cos_s * .31830988618f;
+
+                    auto shadow_o = point + n * eps;
+                    auto shadow_delta = lp - shadow_o;
+                    Float shadow_dist = length(shadow_delta);
+                    auto [st, blocker] = reference_trace(scene,
+                        shadow_o, shadow_delta / max(shadow_dist, 1e-12f),
+                        max(shadow_dist - eps, 0.f)
+                    );
+
+                    if_(blocker == 0xffffffffu, [&] {
+                        // At the last bounce there is no competing BSDF light sample.
+                        Float mis = 1.f;
+
+                        if_(bounce + 1u < max_depth, [&] {
+                            mis = power(pdf, bsdf);
+                        });
+
+                        radiance+=throughput*color*le*(bsdf*mis/max(pdf,1e-30f));
+                    });
+                });
+            }
+
+            if_(bounce + 1u >= max_depth, [&] { break_(); });
+
+            throughput *= color;
+
+            // Roulette is applied after NEE; surviving paths carry inverse survival weight.
+            Float survival = 1.f;
+
+            if_(bounce >= 3u, [&] {
+                survival = clamp(max(throughput.x, max(throughput.y, throughput.z)), .05f, .95f);
+                if_(rng() >= survival, [&] { break_(); });
+                throughput /= survival;
+            });
+
+            Float r = sqrt(rng()), phi = 6.28318530718f * rng();
+            Float3 axis = make_float3(0.f, 1.f, 0.f);
+
+            if_(abs(n.y) > .9f, [&] { axis = make_float3(1.f, 0.f, 0.f); });
+
+            auto tangent = normalize(cross(axis, n));
+            auto bitangent = cross(n, tangent);
+
+            dir = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
+                n * sqrt(max(0.f, 1.f - r * r)));
+
+            // MIS uses the conditional direction PDF. Roulette is independent of direction.
+            previous_pdf = max(dot(n, dir), 0.f) * .31830988618f;
+            previous_point = point;
+            origin = point + n * eps;
+        }
 
         return radiance;
     }
