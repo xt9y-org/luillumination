@@ -156,7 +156,6 @@ namespace research::reflections
             lcompute::Buffer<luisa::uint4> wide_nodes;
             static constexpr uint32_t wide_width=8u;
             static constexpr uint32_t wide_invalid=0xffffffffu,wide_leaf=0x80000000u;
-            float extent{};
             // Fixed power-stratified quadrature of the original emissive triangles.
             // RGB flux includes the inverse triangle probability and sample count.
             static constexpr uint32_t direct_samples = 4u;
@@ -170,7 +169,7 @@ namespace research::reflections
             lcompute::Buffer<luisa::float4> sky_points;
             uint32_t sky_count=0u;
 
-            void build_sky_receivers(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry)
+            void build_sky_receivers(lcompute::Device &gpu,lcompute::Stream &stream,const Geometry &geometry,float extent)
             {
                 // Small triangles share nearby, similarly oriented surface samples.
                 // Large triangles get a subdivided barycentric lattice, so a floor
@@ -318,18 +317,8 @@ namespace research::reflections
             void build_direct(const Geometry &geometry)
             {
                 const auto &light_ids=geometry.lights;
-                std::vector<float> cdf;
-                double sum=0.0;
-                for(uint32_t id: light_ids){
-                    const auto &t=geometry.triangles[id];
-                    auto n=cross(sub(t.b,t.a),sub(t.c,t.a));
-                    double area=.5*std::sqrt(double(dot(n,n)));
-                    sum+=area*double(.2126f*t.emission[0]+.7152f*t.emission[1]+.0722f*t.emission[2]);
-                    cdf.push_back(float(sum));
-                }
-                if(sum>0.0){for(auto &v:cdf)v=float(double(v)/sum);cdf.back()=1.f;}
-                if(sum>0.0 && !light_ids.empty()){
-                    direct_count=0u;
+                const auto cdf=emitter_cdf(geometry);
+                if(!cdf.empty()&&cdf.back()>0.f){
                     for(uint32_t k=0;k<direct_samples;++k){
                         float u=(float(k)+.5f)/float(direct_samples);
                         size_t j=std::min(size_t(std::upper_bound(cdf.begin(),cdf.end(),u)-cdf.begin()),light_ids.size()-1u);
@@ -350,10 +339,9 @@ namespace research::reflections
             }
 
             SceneData(lcompute::Device &gpu,lcompute::Stream &stream,const GpuScene &scene,const Geometry &geometry)
-                : extent(scene.extent)
             {
                 build_wide(gpu,stream,geometry);
-                build_sky_receivers(gpu,stream,geometry);
+                build_sky_receivers(gpu,stream,geometry,scene.extent);
                 build_direct(geometry);
             }
         };
@@ -1550,25 +1538,15 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
         // Capture visible triangle IDs for the exact reflection distance hint.
         void raster_capture(lcompute::Stream &stream,F3 p,U face)
         {
-            static constexpr float forward[6][3] = {
-                {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
-            };
-            static constexpr float right[6][3] = {
-                {0,0,-1}, {0,0,1}, {1,0,0}, {1,0,0}, {1,0,0}, {-1,0,0}
-            };
-            static constexpr float up[6][3] = {
-                {0,1,0}, {0,1,0}, {0,0,-1}, {0,0,1}, {0,1,0}, {0,1,0}
-            };
-            auto f = luisa::make_float3(forward[face][0], forward[face][1], forward[face][2]);
-            auto r = luisa::make_float3(right[face][0], right[face][1], right[face][2]);
-            auto u = luisa::make_float3(up[face][0], up[face][1], up[face][2]);
+            auto f=detail::DirectLighting::face_axis(face,0u);
+            auto r=detail::DirectLighting::face_axis(face,1u);
+            auto u=detail::DirectLighting::face_axis(face,2u);
             draw(stream, _cube_visibility, _cube_depth, p, f, r, u,
                 1.f, .0001f, detail::probes::SIDE, detail::probes::SIDE);
             _reflection_geometry.capture(stream,face);
         }
 
-        // Both paths share the same shading and closest-hit equations. Only
-        // the moving kernel evaluates the ray instead of loading cached hits.
+        // Shared shading for cached exact hits, preview resolve and edge repair.
         template<bool Preview=false,typename Hit>
         void shade_pixel(lcompute::ImageFloat &output,lcompute::Float3 eye,lcompute::Float3 forward,
             lcompute::Float3 right,lcompute::Float3 up,lcompute::Float mirror,lcompute::UInt materials,
@@ -1832,8 +1810,8 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             if(_background_inflight&&_background_done.is_completed())_background_inflight=false;
             const bool background_ready=!_background_inflight;
             const bool allow_bake=settled&&background_ready&&!(settings.reflectivity>0.f&&!_reflection_valid);
-            _bake_deferred=!allow_bake&&(capture_pending||_lighting.pending(settings));
             const bool lighting_pending=_lighting.pending(settings);
+            _bake_deferred=!allow_bake&&(capture_pending||lighting_pending);
             const bool capture_now=allow_bake&&capture_pending&&(_capture_turn||!lighting_pending);
             if(allow_bake&&capture_pending)_capture_turn=!_capture_turn;
             bool changed=_lighting.update(stream,settings,[&](F3 eye,F3 f,F3 r,F3 u,float extent,float ortho,bool sun){
@@ -1874,7 +1852,7 @@ void main() { visibility = uvec2(triangle_id, floatBitsToUint(camera_z)); }
             };
             if(settings.reflectivity>0.f&&!_reflection_valid){
                 // Always establish a 4x4 preview before starting exact refinement.
-                if(!_preview_active||moving||refresh){
+                if(!_preview_active||refresh){
                     const auto old=_hit_view.value_or(view);
                     const auto old_right=old.right/(old.tan_half_fov*float(size.x)/float(size.y));
                     const auto old_up=old.up/old.tan_half_fov;
