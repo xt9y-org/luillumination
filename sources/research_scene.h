@@ -181,12 +181,10 @@ namespace research
         V lo{}, hi{};
         std::vector<scene::Material> materials;
         size_t unsupported_material_triangles = 0;
-        uint32_t mesh_count = 0u;
 
         explicit Geometry(const scene::Data &data, size_t limit = 4000000)
         {
             materials = data.materials;
-            mesh_count = static_cast<uint32_t>(data.meshes.size());
             if (!limit || limit > 10000000)
                 throw std::runtime_error("Invalid reference triangle limit");
 
@@ -229,6 +227,15 @@ namespace research
                     return v;
                 };
 
+                // The normal transform is invariant for an entire instance.
+                const auto &m=instance.transform;
+                V x{m[0],m[4],m[8]},y{m[1],m[5],m[9]},z{m[2],m[6],m[10]};
+                V cx=cross(y,z),cy=cross(z,x),cz=cross(x,y);
+                const float det=dot(x,cx);
+                const bool authored_normals=mesh.normals.size()==mesh.positions.size()&&std::abs(det)>1e-20f;
+                const bool authored_uvs=mesh.uvs.size()==mesh.positions.size()/3u*2u;
+                const bool vertex_colors=!mat.authored_color&&mat.albedo_path.empty()&&
+                    mesh.colors.size()==mesh.positions.size()/3u*4u;
                 for (size_t j = 0; j < mesh.indices.size(); j += 3)
                 {
                     Triangle t{
@@ -240,7 +247,7 @@ namespace research
                     };
 
                     t.mesh_id = instance.mesh_id;
-                    if (mesh.uvs.size() == mesh.positions.size() / 3u * 2u)
+                    if (authored_uvs)
                     {
                         t.material_id = mesh.material_id;
                         for (size_t corner = 0; corner < 3u; ++corner)
@@ -251,8 +258,7 @@ namespace research
                         }
                         for (float v : t.uv) if (!std::isfinite(v)) t.material_id = UINT32_MAX;
                     }
-                    if (!mat.authored_color && mat.albedo_path.empty() &&
-                        mesh.colors.size() == mesh.positions.size() / 3u * 4u)
+                    if (vertex_colors)
                     {
                         V rgb{};
                         for (size_t corner = 0; corner < 3u; ++corner)
@@ -263,18 +269,13 @@ namespace research
                                 t.color[channel] = std::clamp(rgb[channel], 0.f, 1.f);
                     }
                     auto normal = cross(sub(t.b, t.a), sub(t.c, t.a));
-                    if (dot(normal, normal) <= 1e-20f) continue;
-                    // Transform authored corner normals by the inverse transpose.
-                    // Pack 10 bits per axis; preserve hard edges from the importer.
-                    const auto &m = instance.transform;
-                    V x{m[0],m[4],m[8]}, y{m[1],m[5],m[9]}, z{m[2],m[6],m[10]};
-                    V cx = cross(y,z), cy = cross(z,x), cz = cross(x,y);
-                    float det = dot(x,cx);
-                    V geometric = scale(normal, 1.f / std::sqrt(dot(normal,normal)));
+                    const float area2=dot(normal,normal);
+                    if (area2 <= 1e-20f) continue;
+                    V geometric=scale(normal,1.f/std::sqrt(area2));
                     for (size_t k = 0; k < 3; ++k)
                     {
                         V n = geometric;
-                        if (mesh.normals.size() == mesh.positions.size() && std::abs(det) > 1e-20f)
+                        if (authored_normals)
                         {
                             size_t v = size_t(mesh.indices[j+k])*3u;
                             V q = add(add(scale(cx,mesh.normals[v]),scale(cy,mesh.normals[v+1])),scale(cz,mesh.normals[v+2]));
