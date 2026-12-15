@@ -69,7 +69,6 @@ namespace research
     struct Triangle {
         V a, b, c;
         V color, emission;
-        float metallic{}, roughness{1.f};
         std::array<float, 6> uv{};
         uint32_t material_id = UINT32_MAX;
         uint32_t mesh_id = 0u;
@@ -124,6 +123,10 @@ namespace research
                 uint32_t mid=begin+(end-begin)/2u;
                 double best=std::numeric_limits<double>::infinity();
                 int best_axis=-1;uint32_t best_bin=0u;
+                auto bin=[&](const Triangle &t,int a){
+                    return std::min(bins-1u,uint32_t(std::max(0.f,
+                        (t.center()[a]-centers.lo[a])/extent[a]*float(bins))));
+                };
                 // Bound recursion for pathological overlapping geometry.
                 // Binned SAH on all three axes minimizes expected ray work.
                 if(depth<32u){
@@ -133,9 +136,7 @@ namespace research
                         bucket.fill(empty());
                         for(uint32_t i=begin;i<end;++i){
                             const auto &t=triangles[i];
-                            auto c=t.center();
-                            auto k=std::min(bins-1u,uint32_t(std::max(0.f,
-                                (c[a]-centers.lo[a])/extent[a]*float(bins))));
+                            auto k=bin(t,a);
                             bucket[k].include({lower(t.a,lower(t.b,t.c)),upper(t.a,upper(t.b,t.c)),1u});
                         }
                         Box l=empty(),r=empty();
@@ -153,11 +154,8 @@ namespace research
                 }
                 bool split=false;
                 if(best_axis>=0){
-                    float lo=centers.lo[best_axis],span=extent[best_axis];
                     auto it=std::partition(triangles.begin()+begin,triangles.begin()+end,[&](const Triangle &t){
-                        auto k=std::min(bins-1u,uint32_t(std::max(0.f,
-                            (t.center()[best_axis]-lo)/span*float(bins))));
-                        return k<=best_bin;
+                        return bin(t,best_axis)<=best_bin;
                     });
                     mid=uint32_t(it-triangles.begin());
                     split=mid>begin&&mid<end;
@@ -242,8 +240,7 @@ namespace research
                         vertex(mesh.indices[j]),
                         vertex(mesh.indices[j + 1]),
                         vertex(mesh.indices[j + 2]),
-                        color, emission, std::clamp(mat.metallic, 0.f, 1.f),
-                        std::clamp(mat.roughness, .04f, 1.f)
+                        color, emission
                     };
 
                     t.mesh_id = instance.mesh_id;
